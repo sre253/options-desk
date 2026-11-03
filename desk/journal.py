@@ -94,6 +94,23 @@ class Journal:
         )
         self.conn.commit()
 
+    def ideas_on(self, day: date) -> dict[str, int]:
+        """Idea counts by decision for an ET calendar day."""
+        out = {"taken": 0, "blocked": 0, "skipped": 0}
+        for r in self.conn.execute("select created_at, decision from ideas"):
+            ts = datetime.fromisoformat(r["created_at"])
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if ts.astimezone(ET).date() == day:
+                out[r["decision"]] = out.get(r["decision"], 0) + 1
+        return out
+
+    def exit_attempts(self, pos_id: int) -> int:
+        """Number of exit orders attempted for a position (drives unique client_order_ids)."""
+        return sum(1 for r in self.conn.execute(
+            "select payload_json from events where kind='exit_submit'")
+            if json.loads(r["payload_json"]).get("pos_id") == pos_id)
+
     # ---- positions ----
     def add_pending(self, idea_id: int, order_id: str) -> int:
         cur = self.conn.execute(
