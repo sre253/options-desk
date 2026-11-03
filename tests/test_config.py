@@ -1,0 +1,30 @@
+import pytest
+
+from desk.config import Settings, get_settings
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def test_settings_defaults(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_API_SECRET", "s")
+    s = Settings(_env_file=None)
+    assert s.ACCOUNT_SIZE == 500.0
+    assert s.RULES_VERSION == "v0"
+    assert s.UNIVERSE == ["SPY", "QQQ", "IWM"]
+    assert "paper-api" in s.ALPACA_TRADING_URL
+
+
+def test_universe_from_env_json_and_cached(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_API_SECRET", "s")
+    monkeypatch.setenv("UNIVERSE", '["AAPL","MSFT"]')
+    assert Settings(_env_file=None).UNIVERSE == ["AAPL", "MSFT"]
+    assert get_settings() is get_settings()
