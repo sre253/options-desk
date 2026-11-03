@@ -8,6 +8,7 @@ type them into the `.env` file on the server yourself.
 - This bot needs its OWN Alpaca paper account (separate from the one TradeWise uses), so positions
   and orders never mix. Generate paper keys for that account.
 - The GitHub repo `sre253/options-desk` must be created by the owner and this code pushed to it first.
+- `UNIVERSE` in `.env` is a plain comma-separated list (`SPY,QQQ,IWM`); systemd strips quotes, so do not use JSON there.
 - Python 3.11 or newer is required. Check:
 
   ```
@@ -24,24 +25,36 @@ type them into the `.env` file on the server yourself.
 
   and use `python3.12` instead of `python3` in step 3.
 
-## 1. Create the service user (no login shell)
+## 1. Install packages and create the service user (no login shell)
 
 ```
-sudo useradd --system --create-home --shell /usr/sbin/nologin optionsdesk
+sudo apt update
+sudo apt install -y python3-venv git
+sudo useradd --system --create-home --home-dir /home/optionsdesk --shell /usr/sbin/nologin optionsdesk
 ```
 
-## 2. Clone the repo
+## 2. Read-only GitHub deploy key and clone (as the service user)
 
 ```
-sudo git clone git@github.com:sre253/options-desk.git /opt/options-desk
-sudo chown -R optionsdesk:optionsdesk /opt/options-desk
+sudo -u optionsdesk mkdir -p -m 700 /home/optionsdesk/.ssh
+sudo -u optionsdesk ssh-keygen -t ed25519 -N "" -C "options-desk deploy" -f /home/optionsdesk/.ssh/id_ed25519
+sudo cat /home/optionsdesk/.ssh/id_ed25519.pub
 ```
 
-The clone runs as root via sudo, so root needs a GitHub SSH key (a read-only deploy key is enough).
-Allow root to run git in the service-owned directory:
+Add that public key in GitHub: repo `sre253/options-desk` > Settings > Deploy keys > Add deploy key
+(leave "Allow write access" UNCHECKED). Then trust GitHub's host key and test:
 
 ```
-sudo git config --global --add safe.directory /opt/options-desk
+sudo -u optionsdesk sh -c 'ssh-keyscan github.com >> /home/optionsdesk/.ssh/known_hosts'
+sudo -u optionsdesk ssh -T git@github.com
+```
+
+(It should greet you by repo name, then say shell access is not provided.) Clone:
+
+```
+sudo mkdir /opt/options-desk
+sudo chown optionsdesk:optionsdesk /opt/options-desk
+sudo -u optionsdesk git clone git@github.com:sre253/options-desk.git /opt/options-desk
 ```
 
 ## 3. Create the virtualenv and install
@@ -107,13 +120,12 @@ the kill switch), run:
 sudo systemctl restart options-desk
 ```
 
-Set `KILL_SWITCH_RESET` back to `false` after the reset takes effect if you want the switch re-armed.
+Setting `KILL_SWITCH_RESET` back to `false` also needs another `sudo systemctl restart options-desk`.
 
 ## Updating
 
 ```
-sudo git -C /opt/options-desk pull
-sudo chown -R optionsdesk:optionsdesk /opt/options-desk
-sudo -u optionsdesk /opt/options-desk/venv/bin/pip install /opt/options-desk
+sudo -u optionsdesk git -C /opt/options-desk pull
+sudo -u optionsdesk /opt/options-desk/venv/bin/pip install --upgrade --force-reinstall --no-deps /opt/options-desk
 sudo systemctl restart options-desk
 ```

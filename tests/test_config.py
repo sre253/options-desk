@@ -28,3 +28,18 @@ def test_universe_from_env_json_and_cached(monkeypatch):
     monkeypatch.setenv("UNIVERSE", '["AAPL","MSFT"]')
     assert Settings(_env_file=None).UNIVERSE == ["AAPL", "MSFT"]
     assert get_settings() is get_settings()
+
+
+def test_universe_comma_separated(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_API_SECRET", "s")
+    monkeypatch.setenv("UNIVERSE", "SPY, qqq ,IWM,")
+    assert Settings(_env_file=None).UNIVERSE == ["SPY", "QQQ", "IWM"]
+    monkeypatch.setenv("UNIVERSE", "spy")
+    assert Settings(_env_file=None).UNIVERSE == ["SPY"]
+
+
+def test_universe_comma_separated_from_dotenv(tmp_path):
+    f = tmp_path / ".env"
+    f.write_text("ALPACA_API_KEY=k\nALPACA_API_SECRET=s\nUNIVERSE=SPY,QQQ,IWM\n")
+    assert Settings(_env_file=str(f)).UNIVERSE == ["SPY", "QQQ", "IWM"]

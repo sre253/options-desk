@@ -35,7 +35,7 @@ def _smoke_one(u: str, today: date, client, rules_version: str) -> bool:
     if idea is None:
         print(f"{u}: SKIP {reason}")
         return True
-    print(f"{u}: IDEA\n{alerts.format_entry(idea, 0)}")
+    print(f"{u}: IDEA (smoke preview, not stored)\n{alerts.format_entry(idea, 0)}")
     return True
 
 
