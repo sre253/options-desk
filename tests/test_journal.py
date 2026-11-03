@@ -111,3 +111,29 @@ def test_day_pnl_uses_et_date(j):
 def test_events(j):
     j.log_event("x", {"a": 1})
     assert j.conn.execute("select kind from events").fetchone()["kind"] == "x"
+
+
+def test_day_pnl_open_gain_counts_zero(j):
+    b = new_pos(j, 70.0, "o2")
+    j.mark_open(b, 0.30, T)
+    j.update_mark(b, 0.10)
+    assert j.day_pnl(date(2026, 11, 3)) == 0.0
+
+
+def test_revert_to_open_keeps_entry_clears_exit(j):
+    p = new_pos(j)
+    j.mark_open(p, 0.3, T)
+    j.mark_closing(p, "exit1", "stop")
+    j.revert_to_open(p)
+    row = j.conn.execute("select * from positions where id=?", (p,)).fetchone()
+    assert row["status"] == "open" and row["entry_price"] == 0.3 and row["opened_at"] is not None
+    assert row["exit_order_id"] is None and row["exit_reason"] is None
+
+
+def test_revert_to_open_only_from_closing(j):
+    p = new_pos(j)
+    with pytest.raises(ValueError):
+        j.revert_to_open(p)
+    j.mark_open(p, 0.3, T)
+    with pytest.raises(ValueError):
+        j.revert_to_open(p)

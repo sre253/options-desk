@@ -125,6 +125,13 @@ class Journal:
     def mark_closed(self, pos_id: int, price: float, ts, pnl: float) -> None:
         self._transition(pos_id, "closed", exit_price=price, closed_at=_iso(ts), pnl=pnl)
 
+    def revert_to_open(self, pos_id: int) -> None:
+        """Exit order ended unfilled: closing -> open, keeping entry data."""
+        row = self.conn.execute("select status from positions where id=?", (pos_id,)).fetchone()
+        if row is None or row["status"] != "closing":
+            raise ValueError(f"revert_to_open requires closing, got {row['status'] if row else None}")
+        self._transition(pos_id, "open", exit_order_id=None, exit_reason=None)
+
     def mark_cancelled(self, pos_id: int) -> None:
         self._transition(pos_id, "cancelled")
 
@@ -189,7 +196,7 @@ class Journal:
             "select entry_price, last_mark from positions"
             " where status in ('open','closing') and last_mark is not null and entry_price is not null"
         ):
-            total += round((r["entry_price"] - r["last_mark"]) * 100, 2)
+            total += min(0.0, round((r["entry_price"] - r["last_mark"]) * 100, 2))
         return round(total, 2)
 
     # ---- events ----
