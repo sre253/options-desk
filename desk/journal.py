@@ -1,5 +1,6 @@
 """SQLite journal: ideas, positions, events."""
 import json
+import secrets
 import sqlite3
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
@@ -28,6 +29,7 @@ create table if not exists positions (
 create table if not exists events (
     id integer primary key autoincrement, ts text, kind text, payload_json text
 );
+create table if not exists meta (key text primary key, value text);
 """
 
 
@@ -50,7 +52,12 @@ class Journal:
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
+        # Per-database salt keeps client_order_ids unique across DB resets (idea ids restart at 1).
+        self.conn.execute("insert or ignore into meta (key, value) values ('salt', ?)",
+                          (secrets.token_hex(3),))
         self.conn.commit()
+        self.salt: str = self.conn.execute(
+            "select value from meta where key='salt'").fetchone()["value"]
 
     # ---- ideas ----
     def log_idea(self, idea, *, underlying: str, decision: str, reasons: list[str],

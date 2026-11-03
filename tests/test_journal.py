@@ -137,3 +137,12 @@ def test_revert_to_open_only_from_closing(j):
     j.mark_open(p, 0.3, T)
     with pytest.raises(ValueError):
         j.revert_to_open(p)
+
+
+def test_salt_is_random_per_db_and_persistent(tmp_path):
+    import re
+    a, b = Journal(":memory:"), Journal(":memory:")
+    assert re.fullmatch(r"[0-9a-f]{6}", a.salt) and a.salt != b.salt
+    path = str(tmp_path / "desk.db")
+    first = Journal(path).salt
+    assert Journal(path).salt == first

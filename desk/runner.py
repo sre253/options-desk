@@ -152,7 +152,7 @@ def _scan_one(u: str, today: date, broker_orders, held, settings, client, journa
         {"symbol": idea.long.symbol, "side": "buy", "ratio_qty": "1",
          "position_intent": "buy_to_open"},
     ]
-    cid = f"desk-{ver}-{iid}"
+    cid = f"desk-{ver}-{journal.salt}-{iid}"
     order = client.submit_spread(legs, idea.limit_price, True, cid)
     if not isinstance(order, dict) or not order.get("id"):
         # The reply may have been lost after the broker accepted it: ask by client id.
@@ -223,7 +223,7 @@ def _close_legs(pos: dict) -> list[dict]:
 
 def _submit_exit(pos: dict, limit: float, reason: str, settings, client, journal):
     n = journal.exit_attempts(pos["id"]) + 1
-    cid = f"desk-{settings.RULES_VERSION}-{pos['idea_id']}-x{n}"
+    cid = f"desk-{settings.RULES_VERSION}-{journal.salt}-{pos['idea_id']}-x{n}"
     # Logged BEFORE submitting so a lost reply can still be looked up by client id later.
     journal.log_event("exit_submit", {"pos_id": pos["id"], "client_order_id": cid, "limit": limit,
                                       "reason": reason})
@@ -239,9 +239,10 @@ def _exit_blocked_alert(pos, why: str, today: date, journal, send) -> None:
     day = today.isoformat()
     if journal.events_of("exit_due_alert", pos_id=pos["id"], day=day):
         return
-    journal.log_event("exit_due_alert", {"pos_id": pos["id"], "day": day, "why": why})
-    send(f"Exit due for #{pos['idea_id']} {pos.get('underlying')} but could not be placed: "
-         f"{why} — check the broker")
+    sent = send(f"Exit due for #{pos['idea_id']} {pos.get('underlying')} but could not be "
+                f"placed: {why} — check the broker")
+    if sent:  # record only a delivered alert, so a failed send retries next cycle
+        journal.log_event("exit_due_alert", {"pos_id": pos["id"], "day": day, "why": why})
 
 
 def _recover_exit(pos, client, journal):
@@ -301,8 +302,9 @@ def _manage_open(pos, today, settings, client, journal, send) -> None:
         return
     limit = max(round(mid + EXIT_CONCESSION, 2), 0.01)
     order = _submit_exit(pos, limit, reason, settings, client, journal)
-    if order is None:
-        return  # retried next cycle with a new client id (after the lookup above)
+    if order is None:  # retried next cycle with a new client id (after the lookup above)
+        _exit_blocked_alert(pos, "exit submit failed", today, journal, send)
+        return
     journal.mark_closing(pos["id"], order["id"], reason)
     send(alerts.format_exit(pos, reason, limit, settings.RULES_VERSION))
 
@@ -335,8 +337,9 @@ def _manage_stale(pos, q, now, settings, client, journal, send) -> None:
     reason = pos.get("exit_reason") or "reprice"
     limit = round(min(prev + REPRICE_STEP, natural), 2)
     new = _submit_exit(pos, limit, reason, settings, client, journal)
-    if new is None:
-        return  # position is open again; the normal exit flow (with lookup) retries next cycle
+    if new is None:  # position is open again; the normal exit flow (with lookup) retries
+        _exit_blocked_alert(pos, "exit submit failed", now.astimezone(ET).date(), journal, send)
+        return
     journal.mark_closing(pos["id"], new["id"], reason)
     send(alerts.format_exit(pos, f"{reason} (repriced)", limit, settings.RULES_VERSION))
 
