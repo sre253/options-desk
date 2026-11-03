@@ -1,5 +1,6 @@
 """Thin Alpaca REST client. Every method returns None/False on any failure."""
 import logging
+import math
 import re
 from datetime import date, datetime, timedelta, timezone
 
@@ -10,6 +11,7 @@ from desk.models import OptionQuote
 log = logging.getLogger(__name__)
 
 TIMEOUT = 15
+MAX_PAGES = 50
 _OCC = re.compile(r"^([A-Z.]{1,6})(\d{6})([CP])(\d{8})$")
 
 
@@ -77,6 +79,7 @@ class AlpacaClient:
                      exp_to: date) -> list[OptionQuote] | None:
         snaps: dict = {}
         token = None
+        seen: set = set()
         while True:
             params = {"feed": "indicative", "type": right,
                       "expiration_date_gte": exp_from.isoformat(),
@@ -90,8 +93,13 @@ class AlpacaClient:
             token = data.get("next_page_token")
             if not token:
                 break
+            if token in seen or len(seen) >= MAX_PAGES:
+                log.warning("snapshots pagination loop/cap for %s", underlying)
+                return None
+            seen.add(token)
         oi: dict[str, int] = {}
         token = None
+        seen = set()
         while True:
             params = {"underlying_symbols": underlying, "type": right,
                       "expiration_date_gte": exp_from.isoformat(),
@@ -109,6 +117,10 @@ class AlpacaClient:
             token = data.get("next_page_token")
             if not token:
                 break
+            if token in seen or len(seen) >= MAX_PAGES:
+                log.warning("contracts pagination loop/cap for %s", underlying)
+                return None
+            seen.add(token)
         out = []
         for sym, snap in snaps.items():
             q = snap.get("latestQuote")
@@ -130,12 +142,16 @@ class AlpacaClient:
     # ---- orders ----
     def submit_spread(self, legs: list[dict], limit_price: float, is_credit: bool,
                       client_order_id: str) -> dict | None:
-        if limit_price <= 0:
-            log.error("refusing spread order %s: non-positive net %s", client_order_id, limit_price)
+        if not limit_price > 0:
+            log.error("refusing spread order %s: non-positive net", client_order_id)
             return None
         price = mleg_limit_price(limit_price, is_credit)
-        if is_credit and not price.startswith("-"):
-            log.error("refusing credit order %s: price sign not negative", client_order_id)
+        try:
+            v = float(price)
+        except (ValueError, TypeError):
+            v = float("nan")
+        if not (math.isfinite(v) and v != 0 and (v < 0 if is_credit else v > 0)):
+            log.error("refusing spread order %s: invalid price %s", client_order_id, price)
             return None
         body = {"order_class": "mleg", "type": "limit", "time_in_force": "day", "qty": "1",
                 "limit_price": price, "client_order_id": client_order_id, "legs": legs}

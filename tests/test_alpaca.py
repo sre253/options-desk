@@ -149,3 +149,31 @@ def test_option_chain_pages_and_merges_oi(client):
 def test_option_chain_none_on_error(client):
     with patch("desk.broker.alpaca.requests.request", return_value=resp(500, {})):
         assert client.option_chain("SPY", "put", date(2026, 12, 1), date(2026, 12, 10)) is None
+
+
+@pytest.mark.parametrize("net,is_credit", [(0.004, True), (0.004, False),
+                                           (float("inf"), True), (float("nan"), True),
+                                           (float("inf"), False)])
+def test_submit_spread_refuses_degenerate_price(client, net, is_credit):
+    with patch("desk.broker.alpaca.requests.request") as m:
+        assert client.submit_spread(LEGS, net, is_credit, "c") is None
+    m.assert_not_called()
+
+
+def test_option_chain_stops_on_repeated_token(client):
+    page = {"snapshots": {}, "next_page_token": "same"}
+    with patch("desk.broker.alpaca.requests.request", return_value=resp(200, page)) as m:
+        assert client.option_chain("SPY", "put", date(2026, 12, 1), date(2026, 12, 10)) is None
+    assert m.call_count <= 3
+
+
+def test_option_chain_caps_pages(client):
+    n = {"i": 0}
+
+    def fake(method, url, **kw):
+        n["i"] += 1
+        return resp(200, {"snapshots": {}, "next_page_token": f"t{n['i']}"})
+
+    with patch("desk.broker.alpaca.requests.request", side_effect=fake):
+        assert client.option_chain("SPY", "put", date(2026, 12, 1), date(2026, 12, 10)) is None
+    assert n["i"] <= 51
