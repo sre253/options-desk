@@ -57,6 +57,12 @@ def format_block(underlying: str, reasons: list[str], rules_version: str = "v0")
             f"No order sent. Paper trade — rules {rules_version}")
 
 
+def format_unknown(underlying: str, client_order_id: str, rules_version: str = "v0") -> str:
+    return (f"UNKNOWN {underlying}: entry order {client_order_id} state unknown (submit_unknown)."
+            f" The submit reply was lost and the broker lookup failed — check the broker.\n"
+            f"Paper trade — rules {rules_version}")
+
+
 def format_daily(summary: dict) -> str:
     ideas = summary.get("ideas", {})
     return "\n".join([

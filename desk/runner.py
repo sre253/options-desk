@@ -96,12 +96,19 @@ def _broker_has_underlying(orders, underlying: str) -> bool:
     return False
 
 
+def _broker_holds_underlying(held, underlying: str) -> bool:
+    if held is None:  # broker unreachable: same safety rule as open_orders None
+        return True
+    return any(_root(str(p.get("symbol") or "")) == underlying for p in held)
+
+
 def _journal_has_underlying(journal, underlying: str) -> bool:
     return any(p.get("underlying") == underlying
                for p in journal.pending_positions() + journal.open_positions())
 
 
-def _scan_one(u: str, today: date, broker_orders, settings, client, journal, send) -> int:
+def _scan_one(u: str, today: date, broker_orders, held, settings, client, journal,
+              send) -> int:
     ver = settings.RULES_VERSION
 
     def skipped(reason, idea=None):
@@ -129,7 +136,8 @@ def _scan_one(u: str, today: date, broker_orders, settings, client, journal, sen
         open_risk=journal.open_risk(),
         day_pnl=journal.day_pnl(today),
         has_position_on_underlying=(_journal_has_underlying(journal, u)
-                                    or _broker_has_underlying(broker_orders, u)),
+                                    or _broker_has_underlying(broker_orders, u)
+                                    or _broker_holds_underlying(held, u)),
         kill_switch_reset=settings.KILL_SWITCH_RESET,
     )
     if not decision.allowed:
@@ -144,11 +152,22 @@ def _scan_one(u: str, today: date, broker_orders, settings, client, journal, sen
         {"symbol": idea.long.symbol, "side": "buy", "ratio_qty": "1",
          "position_intent": "buy_to_open"},
     ]
-    order = client.submit_spread(legs, idea.limit_price, True, f"desk-{ver}-{iid}")
+    cid = f"desk-{ver}-{iid}"
+    order = client.submit_spread(legs, idea.limit_price, True, cid)
     if not isinstance(order, dict) or not order.get("id"):
-        journal.update_idea(iid, decision="blocked", reasons=["submit_failed"])
-        send(alerts.format_block(u, ["submit_failed"], ver))
-        return iid
+        # The reply may have been lost after the broker accepted it: ask by client id.
+        found = client.get_order_by_client_id(cid)
+        if found is None:
+            journal.update_idea(iid, decision="blocked", reasons=["submit_unknown"])
+            journal.log_event("entry_unknown", {"idea_id": iid, "client_order_id": cid})
+            send(alerts.format_unknown(u, cid, ver))
+            return iid
+        if not found.get("id") or found.get("status") in _TERMINAL_UNFILLED:
+            journal.update_idea(iid, decision="blocked", reasons=["submit_failed"])
+            send(alerts.format_block(u, ["submit_failed"], ver))
+            return iid
+        journal.log_event("entry_recovered", {"idea_id": iid, "order_id": found["id"]})
+        order = found
     journal.update_idea(iid, decision="taken", reasons=[], order_id=order["id"])
     journal.add_pending(iid, order["id"])
     send(alerts.format_entry(idea, iid))
@@ -161,10 +180,12 @@ def scan_once(now: datetime, *, settings=None, client=None, journal=None, send=N
         return []
     today = now.astimezone(ET).date()
     broker_orders = client.open_orders()
+    held = client.positions()
     ids: list[int] = []
     for u in settings.UNIVERSE:
         try:
-            ids.append(_scan_one(u, today, broker_orders, settings, client, journal, send))
+            ids.append(_scan_one(u, today, broker_orders, held, settings, client, journal,
+                                 send))
         except Exception as e:  # one bad underlying must not stop the others
             _record_error(journal, f"scan:{u}", e)
     return ids
@@ -200,10 +221,12 @@ def _close_legs(pos: dict) -> list[dict]:
     ]
 
 
-def _submit_exit(pos: dict, limit: float, settings, client, journal):
+def _submit_exit(pos: dict, limit: float, reason: str, settings, client, journal):
     n = journal.exit_attempts(pos["id"]) + 1
     cid = f"desk-{settings.RULES_VERSION}-{pos['idea_id']}-x{n}"
-    journal.log_event("exit_submit", {"pos_id": pos["id"], "client_order_id": cid, "limit": limit})
+    # Logged BEFORE submitting so a lost reply can still be looked up by client id later.
+    journal.log_event("exit_submit", {"pos_id": pos["id"], "client_order_id": cid, "limit": limit,
+                                      "reason": reason})
     order = client.submit_spread(_close_legs(pos), limit, False, cid)
     if not isinstance(order, dict) or not order.get("id"):
         journal.log_event("exit_submit_failed", {"pos_id": pos["id"], "client_order_id": cid})
@@ -211,36 +234,80 @@ def _submit_exit(pos: dict, limit: float, settings, client, journal):
     return order
 
 
-def _manage_open(pos, today, broker_orders, settings, client, journal, send) -> None:
+def _exit_blocked_alert(pos, why: str, today: date, journal, send) -> None:
+    """One owner alert per position per ET day when a due exit cannot be placed."""
+    day = today.isoformat()
+    if journal.events_of("exit_due_alert", pos_id=pos["id"], day=day):
+        return
+    journal.log_event("exit_due_alert", {"pos_id": pos["id"], "day": day, "why": why})
+    send(f"Exit due for #{pos['idea_id']} {pos.get('underlying')} but could not be placed: "
+         f"{why} — check the broker")
+
+
+def _recover_exit(pos, client, journal):
+    """Look up every prior exit attempt by client_order_id.
+
+    Returns ("recovered", order, attempt) if one is live or filled at the broker,
+    ("unknown", None, None) if any lookup failed, else ("clear", None, None)."""
+    for att in reversed(journal.exit_attempt_list(pos["id"])):
+        o = client.get_order_by_client_id(att["client_order_id"])
+        if o is None:
+            return "unknown", None, None
+        if not o:
+            continue  # 404: definitely not at the broker
+        if not o.get("id"):
+            return "unknown", None, None
+        if o.get("status") not in _TERMINAL_UNFILLED:
+            return "recovered", o, att
+    return "clear", None, None
+
+
+def _manage_open(pos, today, settings, client, journal, send) -> None:
+    state, found, att = _recover_exit(pos, client, journal)
+    basis = pos.get("credit_mid") or pos["entry_price"]  # same basis as the entry alert
+    short_sym, _ = _legs(pos)
+    expiry = parse_occ(short_sym)[1]
     q = _leg_quotes(client, pos)
     if q is None:
         journal.log_event("quotes_missing", {"pos_id": pos["id"]})
+        mark = pos.get("last_mark")
+        if mark is not None:
+            reason = exit_reason(basis, mark, expiry, today, RULES_V0)
+        else:
+            reason = "time_exit" if (expiry - today).days <= RULES_V0["time_exit_dte"] else None
+    else:
+        s, l = q
+        mid = round(s.mid - l.mid, 2)
+        journal.update_mark(pos["id"], mid)
+        reason = exit_reason(basis, mid, expiry, today, RULES_V0)
+
+    if state == "recovered":
+        why = att.get("reason") or reason or "recovered"
+        journal.mark_closing(pos["id"], found["id"], why)
+        journal.log_event("exit_recovered", {"pos_id": pos["id"], "order_id": found["id"],
+                                             "client_order_id": att["client_order_id"]})
+        send(alerts.format_exit(pos, f"{why} (recovered: earlier exit order found at broker)",
+                                float(att.get("limit") or 0.0), settings.RULES_VERSION))
         return
-    s, l = q
-    mid = round(s.mid - l.mid, 2)
-    journal.update_mark(pos["id"], mid)
-    reason = exit_reason(pos["entry_price"], mid, s.expiry, today, RULES_V0)
+    if state == "unknown":  # never send a new exit while a prior one may be live
+        journal.log_event("exit_lookup_failed", {"pos_id": pos["id"]})
+        if reason:
+            _exit_blocked_alert(pos, "broker order lookup failed", today, journal, send)
+        return
     if reason is None:
         return
-    if broker_orders is None:  # cannot rule out a live exit order: retry next cycle
-        journal.log_event("exit_deferred", {"pos_id": pos["id"], "why": "open_orders_unavailable"})
-        return
-    prefix = f"desk-{settings.RULES_VERSION}-{pos['idea_id']}-x"
-    live = [o for o in broker_orders
-            if str(o.get("client_order_id") or "").startswith(prefix) and o.get("id")]
-    if live:  # an earlier "failed" submit actually reached the broker: adopt it
-        journal.mark_closing(pos["id"], live[0]["id"], reason)
-        journal.log_event("exit_adopted", {"pos_id": pos["id"], "order_id": live[0]["id"]})
+    if q is None:
+        _exit_blocked_alert(pos, "quotes_missing", today, journal, send)
         return
     limit = max(round(mid + EXIT_CONCESSION, 2), 0.01)
-    order = _submit_exit(pos, limit, settings, client, journal)
+    order = _submit_exit(pos, limit, reason, settings, client, journal)
     if order is None:
-        return
+        return  # retried next cycle with a new client id (after the lookup above)
     journal.mark_closing(pos["id"], order["id"], reason)
     send(alerts.format_exit(pos, reason, limit, settings.RULES_VERSION))
 
 
-def _manage_stale(pos, now, settings, client, journal, send) -> None:
+def _manage_stale(pos, q, now, settings, client, journal, send) -> None:
     order = client.get_order(pos["exit_order_id"])
     if not order:
         return
@@ -250,7 +317,6 @@ def _manage_stale(pos, now, settings, client, journal, send) -> None:
     ts = order.get("submitted_at") or order.get("created_at")
     if not ts or now - datetime.fromisoformat(ts) <= STALE_EXIT:
         return
-    q = _leg_quotes(client, pos)
     if q is None:  # cannot compute the natural cap: leave the order working
         journal.log_event("quotes_missing", {"pos_id": pos["id"], "step": "stale_exit"})
         return
@@ -266,11 +332,11 @@ def _manage_stale(pos, now, settings, client, journal, send) -> None:
         return
     # Broker confirmed the exit ended unfilled: closing -> open (valid transition), then reprice.
     journal.revert_to_open(pos["id"])
-    limit = round(min(prev + REPRICE_STEP, natural), 2)
-    new = _submit_exit(pos, limit, settings, client, journal)
-    if new is None:
-        return  # position is open again; the normal exit flow retries next cycle
     reason = pos.get("exit_reason") or "reprice"
+    limit = round(min(prev + REPRICE_STEP, natural), 2)
+    new = _submit_exit(pos, limit, reason, settings, client, journal)
+    if new is None:
+        return  # position is open again; the normal exit flow (with lookup) retries next cycle
     journal.mark_closing(pos["id"], new["id"], reason)
     send(alerts.format_exit(pos, f"{reason} (repriced)", limit, settings.RULES_VERSION))
 
@@ -280,19 +346,25 @@ def manage_once(now: datetime, *, settings=None, client=None, journal=None, send
     if not _market_open(client):
         return
     today = now.astimezone(ET).date()
-    sync_orders(journal, client)
+    try:
+        sync_orders(journal, client)
+    except Exception as e:  # exits must still be managed
+        _record_error(journal, "manage:sync", e)
     opens = [p for p in journal.open_positions() if p["status"] == "open"]
-    broker_orders = client.open_orders() if opens else []
     for pos in opens:
         try:
-            _manage_open(pos, today, broker_orders, settings, client, journal, send)
+            _manage_open(pos, today, settings, client, journal, send)
         except Exception as e:
             _record_error(journal, f"manage:{pos['id']}", e)
+    handled = {p["id"] for p in opens}
     for pos in journal.open_positions():
-        if pos["status"] != "closing" or pos["id"] in {p["id"] for p in opens}:
-            continue  # skip exits placed this very cycle
+        if pos["status"] != "closing" or pos["id"] in handled:
+            continue  # skip exits placed this very cycle (already marked)
         try:
-            _manage_stale(pos, now, settings, client, journal, send)
+            q = _leg_quotes(client, pos)
+            if q is not None:
+                journal.update_mark(pos["id"], round(q[0].mid - q[1].mid, 2))
+            _manage_stale(pos, q, now, settings, client, journal, send)
         except Exception as e:
             _record_error(journal, f"stale_exit:{pos['id']}", e)
 

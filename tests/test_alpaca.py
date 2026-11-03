@@ -177,3 +177,34 @@ def test_option_chain_caps_pages(client):
     with patch("desk.broker.alpaca.requests.request", side_effect=fake):
         assert client.option_chain("SPY", "put", date(2026, 12, 1), date(2026, 12, 10)) is None
     assert n["i"] <= 51
+
+
+def test_get_order_by_client_id_found(client):
+    with patch("desk.broker.alpaca.requests.request",
+               return_value=resp(200, {"id": "o9", "status": "new"})) as m:
+        assert client.get_order_by_client_id("desk-v0-3") == {"id": "o9", "status": "new"}
+    assert m.call_args.args[0] == "GET"
+    assert m.call_args.args[1].endswith("/v2/orders:by_client_order_id")
+    assert m.call_args.kwargs["params"] == {"client_order_id": "desk-v0-3"}
+
+
+def test_get_order_by_client_id_404_is_empty_dict(client):
+    with patch("desk.broker.alpaca.requests.request", return_value=resp(404, {"message": "x"})):
+        assert client.get_order_by_client_id("desk-v0-3") == {}
+
+
+def test_get_order_by_client_id_other_errors_are_none(client):
+    with patch("desk.broker.alpaca.requests.request", return_value=resp(500, {})):
+        assert client.get_order_by_client_id("desk-v0-3") is None
+    with patch("desk.broker.alpaca.requests.request", side_effect=OSError("boom")):
+        assert client.get_order_by_client_id("desk-v0-3") is None
+    with patch("desk.broker.alpaca.requests.request", return_value=resp(200, bad_json=True)):
+        assert client.get_order_by_client_id("desk-v0-3") is None
+
+
+def test_open_orders_requests_nested_legs(client):
+    body = [{"id": "p", "client_order_id": "desk-v0-1", "symbol": "", "order_class": "mleg",
+             "legs": [{"symbol": "SPY261204P00505000"}, {"symbol": "SPY261204P00504000"}]}]
+    with patch("desk.broker.alpaca.requests.request", return_value=resp(200, body)) as m:
+        assert client.open_orders() == body
+    assert m.call_args.kwargs["params"] == {"status": "open", "limit": 500, "nested": "true"}

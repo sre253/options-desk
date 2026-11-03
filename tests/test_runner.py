@@ -41,6 +41,9 @@ class FakeClient:
         self.cancel_sets = {}
         self.chain_calls = []
         self.held = []
+        self.by_cid = {}
+        self.lookup_down = False
+        self.lookups = []
 
     def clock(self):
         return self._clock
@@ -78,6 +81,15 @@ class FakeClient:
 
     def positions(self):
         return self.held
+
+    def get_order_by_client_id(self, cid):
+        self.lookups.append(cid)
+        if self.lookup_down:
+            return None
+        for o in self.orders.values():
+            if o.get("client_order_id") == cid:
+                return o
+        return self.by_cid.get(cid, {})
 
 
 @pytest.fixture
@@ -181,8 +193,9 @@ def test_scan_logs_blocked_idea_and_sends_no_order(j, settings):
 
 
 def test_scan_skips_underlying_with_open_broker_order(j, settings):
-    order = {"id": "b7", "client_order_id": "desk-v0-7", "status": "new",
-             "legs": [{"symbol": SHORT}, {"symbol": LONG}]}
+    order = {"id": "b7", "client_order_id": "desk-v0-7", "status": "new", "order_class": "mleg",
+             "symbol": "", "legs": [{"symbol": SHORT, "side": "sell"},
+                                    {"symbol": LONG, "side": "buy"}]}
     c, out = FakeClient(chains={"SPY": entry_chain()}, open_orders=[order]), Outbox()
     scan(j, settings, c, out)
     [row] = ideas(j)
@@ -292,10 +305,11 @@ def test_manage_exit_submit_failure_retries_with_new_id(j, settings):
 
 def test_manage_adopts_existing_exit_order_instead_of_duplicating(j, settings):
     iid, p = open_position(j)
+    j.log_event("exit_submit", {"pos_id": p, "client_order_id": f"desk-v0-{iid}-x1",
+                                "limit": 0.63, "reason": "stop"})
     existing = {"id": "xo", "client_order_id": f"desk-v0-{iid}-x1", "status": "new",
                 "legs": [{"symbol": SHORT}, {"symbol": LONG}]}
-    c = FakeClient(chains=quotes(0.80, 0.84, 0.18, 0.22), open_orders=[existing],
-                   orders={"xo": existing})
+    c = FakeClient(chains=quotes(0.80, 0.84, 0.18, 0.22), orders={"xo": existing})
     manage(j, settings, c, Outbox())
     assert c.submitted == []
     row = positions(j)[0]
@@ -427,3 +441,147 @@ def test_ideas_on_counts_by_decision(j):
     j.conn.execute("update ideas set created_at='2026-11-03T15:00:00+00:00' where underlying!='IWM'")
     assert j.ideas_on(date(2026, 11, 3)) == {"taken": 0, "blocked": 1, "skipped": 2}
     assert j.ideas_on(date(2026, 11, 4)) == {"taken": 0, "blocked": 0, "skipped": 0}
+
+
+# ---------------- review fixes ----------------
+
+def events(j, kind):
+    return [json.loads(r["payload_json"]) for r in
+            j.conn.execute("select payload_json from events where kind=? order by id", (kind,))]
+
+
+def test_scan_entry_reply_lost_but_order_at_broker(j, settings):
+    c, out = FakeClient(chains={"SPY": entry_chain()}, submit_result=None), Outbox()
+    c.by_cid["desk-v0-1"] = {"id": "late", "status": "accepted", "client_order_id": "desk-v0-1"}
+    [iid] = scan(j, settings, c, out)
+    assert c.lookups == [f"desk-v0-{iid}"]
+    row = ideas(j)[0]
+    assert row["decision"] == "taken" and row["entry_order_id"] == "late"
+    assert json.loads(row["reasons_json"]) == []
+    [p] = positions(j)
+    assert p["status"] == "pending" and p["entry_order_id"] == "late"
+    assert len(out) == 1 and "SELL 2026-12-11 640P" in out[0]
+
+
+def test_scan_entry_reply_lost_order_rejected_is_submit_failed(j, settings):
+    c = FakeClient(chains={"SPY": entry_chain()}, submit_result=None)
+    c.by_cid["desk-v0-1"] = {"id": "r", "status": "rejected", "client_order_id": "desk-v0-1"}
+    scan(j, settings, c, Outbox())
+    assert json.loads(ideas(j)[0]["reasons_json"]) == ["submit_failed"] and positions(j) == []
+
+
+def test_scan_entry_reply_lost_and_lookup_fails_is_unknown(j, settings):
+    c, out = FakeClient(chains={"SPY": entry_chain()}, submit_result=None), Outbox()
+    c.lookup_down = True
+    scan(j, settings, c, out)
+    row = ideas(j)[0]
+    assert row["decision"] == "blocked" and json.loads(row["reasons_json"]) == ["submit_unknown"]
+    assert positions(j) == []
+    assert len(out) == 1 and "unknown" in out[0].lower() and "check the broker" in out[0]
+
+
+def test_scan_blocks_when_broker_holds_option_on_underlying(j, settings):
+    c = FakeClient(chains={"SPY": entry_chain()})
+    c.held = [{"symbol": "SPY", "qty": "10"}, {"symbol": "QQQ261211P00500000", "qty": "-1"}]
+    scan(j, settings, c, Outbox())
+    assert ideas(j)[0]["decision"] == "taken"  # SPY stock and QQQ options don't count
+    c2 = FakeClient(chains={"SPY": entry_chain()})
+    c2.held = [{"symbol": SHORT, "qty": "-1"}]
+    j2 = Journal(":memory:")
+    scan(j2, settings, c2, Outbox())
+    r = ideas(j2)[0]
+    assert r["decision"] == "blocked" and json.loads(r["reasons_json"]) == ["duplicate_underlying"]
+
+
+def test_scan_blocks_when_positions_unreachable(j, settings):
+    c = FakeClient(chains={"SPY": entry_chain()})
+    c.held = None
+    scan(j, settings, c, Outbox())
+    r = ideas(j)[0]
+    assert r["decision"] == "blocked" and "duplicate_underlying" in json.loads(r["reasons_json"])
+    assert c.submitted == []
+
+
+def test_manage_recovers_lost_exit_reply_then_sync_closes(j, settings):
+    iid, p = open_position(j)
+    c, out = FakeClient(chains=quotes(0.80, 0.84, 0.18, 0.22), submit_result=None), Outbox()
+    manage(j, settings, c, out)  # exit x1 submitted, reply lost
+    assert positions(j)[0]["status"] == "open" and len(c.submitted) == 1
+    c.orders["xo"] = {"id": "xo", "status": "filled", "client_order_id": f"desk-v0-{iid}-x1",
+                      "filled_avg_price": "0.63", "filled_at": "2026-11-03T15:20:00Z"}
+    manage(j, settings, c, out)
+    assert len(c.submitted) == 1  # no second exit
+    row = positions(j)[0]
+    assert row["status"] == "closing" and row["exit_order_id"] == "xo"
+    assert row["exit_reason"] == "stop"
+    assert len(out) == 1 and "recovered" in out[0].lower()
+    manage(j, settings, c, out)  # sync closes it
+    row = positions(j)[0]
+    assert row["status"] == "closed" and row["pnl"] == round((0.30 - 0.63) * 100, 2)
+    assert len(c.submitted) == 1
+
+
+def test_manage_lookup_failure_never_sends_new_exit(j, settings):
+    iid, p = open_position(j)
+    c, out = FakeClient(chains=quotes(0.80, 0.84, 0.18, 0.22), submit_result=None), Outbox()
+    manage(j, settings, c, out)
+    c.lookup_down = True
+    c.submit_result = "auto"
+    manage(j, settings, c, out)
+    assert len(c.submitted) == 1 and positions(j)[0]["status"] == "open"
+    assert events(j, "exit_lookup_failed")
+    assert len(out) == 1 and "could not be placed" in out[0] and f"#{iid} SPY" in out[0]
+    manage(j, settings, c, out)  # same ET day: no second owner alert
+    assert len(out) == 1
+
+
+def test_manage_terminal_prior_attempt_allows_new_exit(j, settings):
+    iid, p = open_position(j)
+    c = FakeClient(chains=quotes(0.80, 0.84, 0.18, 0.22), submit_result=None)
+    manage(j, settings, c, Outbox())
+    c.by_cid[f"desk-v0-{iid}-x1"] = {"id": "dead", "status": "canceled"}
+    c.submit_result = "auto"
+    manage(j, settings, c, Outbox())
+    assert [s["cid"] for s in c.submitted] == [f"desk-v0-{iid}-x1", f"desk-v0-{iid}-x2"]
+    assert positions(j)[0]["status"] == "closing"
+
+
+@pytest.mark.parametrize("long_bid,long_ask,expect_stop", [(0.21, 0.25, False),
+                                                           (0.20, 0.24, True)])
+def test_stop_basis_is_idea_credit_mid_not_fill(j, settings, long_bid, long_ask, expect_stop):
+    open_position(j, entry=0.29)  # idea credit_mid 0.30 -> alert says stop at $0.60
+    c = FakeClient(chains=quotes(0.80, 0.84, long_bid, long_ask))  # debit 0.59 / 0.60
+    manage(j, settings, c, Outbox())
+    assert (positions(j)[0]["status"] == "closing") is expect_stop
+
+
+def test_manage_survives_sync_exception(j, settings, monkeypatch):
+    open_position(j)
+
+    def boom(journal, client):
+        raise KeyError("filled_avg_price")
+
+    monkeypatch.setattr(runner, "sync_orders", boom)
+    c = FakeClient(chains=quotes(0.80, 0.84, 0.18, 0.22))
+    manage(j, settings, c, Outbox())
+    assert positions(j)[0]["status"] == "closing"
+    assert events(j, "job_error")[0]["job"] == "manage:sync"
+
+
+def test_manage_updates_mark_for_closing_positions(j, settings):
+    iid, p, order = closing_position(j, age_min=2)
+    c = FakeClient(chains=quotes(0.80, 0.84, 0.30, 0.34), orders={"x1": order})
+    manage(j, settings, c, Outbox())
+    assert positions(j)[0]["last_mark"] == 0.50
+
+
+def test_exit_due_but_quotes_missing_alerts_once_per_day(j, settings):
+    iid, p = open_position(j)
+    late = datetime(2026, 11, 25, 10, 0, tzinfo=ET)  # 16 DTE -> time exit due
+    c, out = FakeClient(chains={"SPY": [oq(SHORT, 640.0, 0.80, 0.84, -0.4)]}), Outbox()
+    manage(j, settings, c, out, now=late)
+    manage(j, settings, c, out, now=late + timedelta(minutes=5))
+    assert c.submitted == [] and len(out) == 1
+    assert "Exit due" in out[0] and "quotes_missing" in out[0] and "check the broker" in out[0]
+    manage(j, settings, c, out, now=late + timedelta(days=1))
+    assert len(out) == 2

@@ -105,11 +105,23 @@ class Journal:
                 out[r["decision"]] = out.get(r["decision"], 0) + 1
         return out
 
+    def events_of(self, kind: str, **match) -> list[dict]:
+        """Payloads of events of `kind` whose payload contains every key=value in `match`."""
+        out = []
+        for r in self.conn.execute(
+                "select payload_json from events where kind=? order by id", (kind,)):
+            p = json.loads(r["payload_json"])
+            if all(p.get(k) == v for k, v in match.items()):
+                out.append(p)
+        return out
+
+    def exit_attempt_list(self, pos_id: int) -> list[dict]:
+        """Prior exit submits for a position: {pos_id, client_order_id, limit, reason}."""
+        return self.events_of("exit_submit", pos_id=pos_id)
+
     def exit_attempts(self, pos_id: int) -> int:
         """Number of exit orders attempted for a position (drives unique client_order_ids)."""
-        return sum(1 for r in self.conn.execute(
-            "select payload_json from events where kind='exit_submit'")
-            if json.loads(r["payload_json"]).get("pos_id") == pos_id)
+        return len(self.exit_attempt_list(pos_id))
 
     # ---- positions ----
     def add_pending(self, idea_id: int, order_id: str) -> int:

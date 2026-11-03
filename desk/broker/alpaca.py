@@ -37,14 +37,19 @@ class AlpacaClient:
             "APCA-API-SECRET-KEY": settings.ALPACA_API_SECRET,
         }
 
-    def _call(self, method: str, base: str, path: str, *, params=None, json=None):
-        """Returns (ok, parsed_json_or_None). Never raises, never logs secrets."""
+    def _call(self, method: str, base: str, path: str, *, params=None, json=None,
+              not_found=None):
+        """Returns (ok, parsed_json_or_None). Never raises, never logs secrets.
+
+        If `not_found` is given, an HTTP 404 returns (True, not_found)."""
         try:
             r = requests.request(method, base + path, headers=self.headers, params=params,
                                  json=json, timeout=TIMEOUT)
         except Exception as e:
             log.warning("alpaca %s %s failed: %s", method, path, type(e).__name__)
             return False, None
+        if r.status_code == 404 and not_found is not None:
+            return True, not_found
         if not 200 <= r.status_code < 300:
             log.warning("alpaca %s %s status %s", method, path, r.status_code)
             return False, None
@@ -161,7 +166,17 @@ class AlpacaClient:
         return self._trading("GET", f"/v2/orders/{order_id}")
 
     def open_orders(self) -> list[dict] | None:
-        return self._trading("GET", "/v2/orders", params={"status": "open", "limit": 500})
+        # nested=true: mleg parents carry their legs (parent "symbol" may be empty).
+        return self._trading("GET", "/v2/orders",
+                             params={"status": "open", "limit": 500, "nested": "true"})
+
+    def get_order_by_client_id(self, client_order_id: str) -> dict | None:
+        """Order dict if found; {} on 404 (definitely not at broker); None on any other error."""
+        ok, data = self._call("GET", self.s.ALPACA_TRADING_URL, "/v2/orders:by_client_order_id",
+                              params={"client_order_id": client_order_id}, not_found={})
+        if not ok or not isinstance(data, dict):
+            return None
+        return data
 
     def cancel_order(self, order_id: str) -> bool:
         ok, _ = self._call("DELETE", self.s.ALPACA_TRADING_URL, f"/v2/orders/{order_id}")
