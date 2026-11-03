@@ -1,0 +1,15 @@
+[Unit]
+Description=options-desk paper trading bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=optionsdesk
+WorkingDirectory=/opt/options-desk
+EnvironmentFile=/opt/options-desk/.env
+ExecStart=/opt/options-desk/venv/bin/python -m desk
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
