@@ -29,6 +29,9 @@ ET = ZoneInfo("America/New_York")
 STALE_EXIT = timedelta(minutes=10)
 EXIT_CONCESSION = 0.01
 REPRICE_STEP = 0.02
+QUOTE_SPREAD_ABS = 0.15   # a leg wider than max(abs, frac x mid) is not trusted for stop/TP
+QUOTE_SPREAD_FRAC = 0.25
+SUSPECT_ALERT_CYCLES = 3
 
 _DEFAULTS: dict = {}
 
@@ -142,7 +145,8 @@ def _scan_one(u: str, today: date, broker_orders, held, settings, client, journa
     )
     if not decision.allowed:
         iid = journal.log_idea(idea, underlying=u, decision="blocked", reasons=decision.reasons)
-        send(alerts.format_block(u, decision.reasons, ver))
+        if decision.reasons != ["duplicate_underlying"]:  # routine while a trade is on: no alert
+            send(alerts.format_block(u, decision.reasons, ver))
         return iid
 
     iid = journal.log_idea(idea, underlying=u, decision="taken", reasons=[])
@@ -245,22 +249,98 @@ def _exit_blocked_alert(pos, why: str, today: date, journal, send) -> None:
         journal.log_event("exit_due_alert", {"pos_id": pos["id"], "day": day, "why": why})
 
 
+def _mark_attempt_dead(journal, pos_id: int, cid: str, status) -> None:
+    """A prior exit attempt is confirmed not live at the broker: never look it up again."""
+    journal.log_event("exit_attempt_dead", {"pos_id": pos_id, "client_order_id": cid,
+                                            "status": status})
+
+
 def _recover_exit(pos, client, journal):
-    """Look up every prior exit attempt by client_order_id.
+    """Look up every prior exit attempt (not yet confirmed dead) by client_order_id.
 
     Returns ("recovered", order, attempt) if one is live or filled at the broker,
     ("unknown", None, None) if any lookup failed, else ("clear", None, None)."""
+    dead = {e.get("client_order_id")
+            for e in journal.events_of("exit_attempt_dead", pos_id=pos["id"])}
     for att in reversed(journal.exit_attempt_list(pos["id"])):
-        o = client.get_order_by_client_id(att["client_order_id"])
+        cid = att["client_order_id"]
+        if cid in dead:
+            continue
+        o = client.get_order_by_client_id(cid)
         if o is None:
             return "unknown", None, None
-        if not o:
-            continue  # 404: definitely not at the broker
+        if not o:  # 404: definitely not at the broker
+            _mark_attempt_dead(journal, pos["id"], cid, "not_found")
+            continue
         if not o.get("id"):
             return "unknown", None, None
         if o.get("status") not in _TERMINAL_UNFILLED:
             return "recovered", o, att
+        _mark_attempt_dead(journal, pos["id"], cid, o.get("status"))
     return "clear", None, None
+
+
+def _width(pos: dict) -> float:
+    short_sym, long_sym = _legs(pos)
+    return round(abs(parse_occ(short_sym)[3] - parse_occ(long_sym)[3]), 2)
+
+
+def _exit_limit(pos: dict, s, l, journal, prev_limit: float | None = None) -> float:
+    """Debit limit for a new exit attempt.
+
+    mid + 1c, but at least 2c above the last attempt for this position (the ladder is carried
+    by the journal, so it climbs even when cancels are confirmed a cycle later), then capped at
+    the natural price (short ask - long bid) and at the spread width."""
+    mid = round(s.mid - l.mid, 2)
+    limit = max(round(mid + EXIT_CONCESSION, 2), 0.01)
+    prior = [float(a["limit"]) for a in journal.exit_attempt_list(pos["id"])[-1:]
+             if a.get("limit") is not None]
+    if prev_limit is not None:
+        prior.append(prev_limit)
+    if prior:
+        limit = max(limit, round(max(prior) + REPRICE_STEP, 2))
+    natural = round(s.ask - l.bid, 2)
+    return round(min(limit, natural, _width(pos)), 2)
+
+
+def _quotes_suspect(s, l) -> str | None:
+    """Why the leg quotes cannot be trusted to trigger a stop/take-profit, or None."""
+    if s.bid <= 0:
+        return "short_bid_zero"
+    for name, q in (("short", s), ("long", l)):
+        if round(q.ask - q.bid, 4) > round(max(QUOTE_SPREAD_ABS, QUOTE_SPREAD_FRAC * q.mid), 4):
+            return f"{name}_leg_wide"
+    return None
+
+
+def _set_streak(journal, pos_id: int, n: int) -> None:
+    key = f"suspect_streak:{pos_id}"
+    if journal.counter(key) != n:
+        journal.set_counter(key, n)
+
+
+def _exit_alert(pos, reason: str, limit: float, settings, journal, send) -> None:
+    """Full exit alert once per exit episode; later attempts get a one-line reprice note."""
+    if journal.events_of("exit_alerted", pos_id=pos["id"]):
+        send(f"#{pos['idea_id']} {pos.get('underlying')} exit repriced to ${limit:.2f} "
+             f"({reason})")
+        return
+    if send(alerts.format_exit(pos, reason, limit, settings.RULES_VERSION)):
+        journal.log_event("exit_alerted", {"pos_id": pos["id"]})
+
+
+def _place_exit(pos, limit: float, reason: str, today: date, settings, client, journal,
+                send) -> None:
+    if limit <= 0:
+        journal.log_event("exit_limit_nonpositive", {"pos_id": pos["id"], "limit": limit,
+                                                     "reason": reason})
+        return
+    order = _submit_exit(pos, limit, reason, settings, client, journal)
+    if order is None:  # retried next cycle with a new client id (after the lookup)
+        _exit_blocked_alert(pos, "exit submit failed", today, journal, send)
+        return
+    journal.mark_closing(pos["id"], order["id"], reason)
+    _exit_alert(pos, reason, limit, settings, journal, send)
 
 
 def _manage_open(pos, today, settings, client, journal, send) -> None:
@@ -287,26 +367,36 @@ def _manage_open(pos, today, settings, client, journal, send) -> None:
         journal.mark_closing(pos["id"], found["id"], why)
         journal.log_event("exit_recovered", {"pos_id": pos["id"], "order_id": found["id"],
                                              "client_order_id": att["client_order_id"]})
-        send(alerts.format_exit(pos, f"{why} (recovered: earlier exit order found at broker)",
-                                float(att.get("limit") or 0.0), settings.RULES_VERSION))
+        if send(alerts.format_exit(pos, f"{why} (recovered: earlier exit order found at broker)",
+                                   float(att.get("limit") or 0.0), settings.RULES_VERSION)):
+            journal.log_event("exit_alerted", {"pos_id": pos["id"]})
         return
     if state == "unknown":  # never send a new exit while a prior one may be live
         journal.log_event("exit_lookup_failed", {"pos_id": pos["id"]})
         if reason:
             _exit_blocked_alert(pos, "broker order lookup failed", today, journal, send)
         return
+    if q is None:
+        if reason is not None:
+            _exit_blocked_alert(pos, "quotes_missing", today, journal, send)
+        return
+    if reason in ("stop", "take_profit"):
+        why = _quotes_suspect(s, l)
+        if why and (expiry - today).days <= RULES_V0["time_exit_dte"]:
+            reason = "time_exit"  # time exits are not quote-gated
+        elif why:
+            journal.log_event("quotes_suspect", {"pos_id": pos["id"], "reason": reason,
+                                                 "why": why})
+            n = journal.counter(f"suspect_streak:{pos['id']}") + 1 if reason == "stop" else 0
+            _set_streak(journal, pos["id"], n)
+            if n >= SUSPECT_ALERT_CYCLES:
+                _exit_blocked_alert(pos, "quotes suspect", today, journal, send)
+            return
+    _set_streak(journal, pos["id"], 0)
     if reason is None:
         return
-    if q is None:
-        _exit_blocked_alert(pos, "quotes_missing", today, journal, send)
-        return
-    limit = max(round(mid + EXIT_CONCESSION, 2), 0.01)
-    order = _submit_exit(pos, limit, reason, settings, client, journal)
-    if order is None:  # retried next cycle with a new client id (after the lookup above)
-        _exit_blocked_alert(pos, "exit submit failed", today, journal, send)
-        return
-    journal.mark_closing(pos["id"], order["id"], reason)
-    send(alerts.format_exit(pos, reason, limit, settings.RULES_VERSION))
+    _place_exit(pos, _exit_limit(pos, s, l, journal), reason, today, settings, client, journal,
+                send)
 
 
 def _manage_stale(pos, q, now, settings, client, journal, send) -> None:
@@ -323,25 +413,56 @@ def _manage_stale(pos, q, now, settings, client, journal, send) -> None:
         journal.log_event("quotes_missing", {"pos_id": pos["id"], "step": "stale_exit"})
         return
     s, l = q
-    natural = round(s.ask - l.bid, 2)
     prev = abs(float(order["limit_price"]))
     if not client.cancel_order(order["id"]):
         journal.log_event("cancel_failed", {"pos_id": pos["id"], "order_id": order["id"]})
     after = client.get_order(order["id"])
     if not after or after.get("status") not in _TERMINAL_UNFILLED:
+        # Not confirmed yet: sync_orders reverts it once the broker confirms, and the open-
+        # position flow then reprices from the journal's last attempt.
         journal.log_event("cancel_unconfirmed", {"pos_id": pos["id"], "order_id": order["id"],
                                                  "status": (after or {}).get("status")})
         return
     # Broker confirmed the exit ended unfilled: closing -> open (valid transition), then reprice.
+    if after.get("client_order_id"):
+        _mark_attempt_dead(journal, pos["id"], after["client_order_id"], after.get("status"))
     journal.revert_to_open(pos["id"])
     reason = pos.get("exit_reason") or "reprice"
-    limit = round(min(prev + REPRICE_STEP, natural), 2)
-    new = _submit_exit(pos, limit, reason, settings, client, journal)
-    if new is None:  # position is open again; the normal exit flow (with lookup) retries
-        _exit_blocked_alert(pos, "exit submit failed", now.astimezone(ET).date(), journal, send)
+    _place_exit(pos, _exit_limit(pos, s, l, journal, prev_limit=prev), reason,
+                now.astimezone(ET).date(), settings, client, journal, send)
+
+
+def _sync_message(kind: str, pos: dict | None) -> str | None:
+    if pos is None:
+        return None
+    tag = f"#{pos['idea_id']} {pos.get('underlying')}"
+    if kind == "filled":
+        return (f"{tag} paper entry FILLED at ${float(pos['entry_price']):.2f} credit — "
+                f"exits are now managed")
+    if kind == "cancelled":
+        return (f"{tag} paper entry EXPIRED/CANCELLED unfilled — the bot is not managing this; "
+                f"manage any manual trade yourself from the entry alert")
+    if kind == "closed":
+        return (f"{tag} closed at ${float(pos['exit_price']):.2f}, "
+                f"P&L ${float(pos['pnl'] or 0.0):.2f}")
+    return None
+
+
+def _sync_and_alert(journal, client, send, where: str) -> None:
+    """Settle broker-confirmed fills/cancels, then tell the owner about each one."""
+    try:
+        evs = sync_orders(journal, client)
+    except Exception as e:
+        _record_error(journal, where, e)
         return
-    journal.mark_closing(pos["id"], new["id"], reason)
-    send(alerts.format_exit(pos, f"{reason} (repriced)", limit, settings.RULES_VERSION))
+    for ev in evs:
+        kind, _, pid = ev.partition(":")
+        try:
+            msg = _sync_message(kind, journal.position(int(pid)))
+            if msg:
+                send(msg)
+        except Exception as e:  # one bad alert must not stop the others
+            _record_error(journal, f"{where}:alert", e)
 
 
 def manage_once(now: datetime, *, settings=None, client=None, journal=None, send=None) -> None:
@@ -349,10 +470,7 @@ def manage_once(now: datetime, *, settings=None, client=None, journal=None, send
     if not _market_open(client):
         return
     today = now.astimezone(ET).date()
-    try:
-        sync_orders(journal, client)
-    except Exception as e:  # exits must still be managed
-        _record_error(journal, "manage:sync", e)
+    _sync_and_alert(journal, client, send, "manage:sync")  # exits must still be managed
     opens = [p for p in journal.open_positions() if p["status"] == "open"]
     for pos in opens:
         try:
@@ -388,13 +506,21 @@ def daily_summary(journal, settings, today: date) -> dict:
 def nightly(now: datetime, *, settings=None, client=None, journal=None, send=None) -> None:
     settings, client, journal, send = _deps(settings, client, journal, send)
     today = now.astimezone(ET).date()
-    mismatches = reconcile(journal, client, settings.UNIVERSE)
-    journal.log_event("reconcile", {"mismatches": mismatches})
-    if mismatches == [{"error": "broker_unreachable"}]:
-        send("Reconcile: broker unreachable, positions not checked")
-    elif mismatches:
-        send("Reconcile mismatch (journal vs broker):\n" + "\n".join(
-            f"{m['symbol']}: expected {m['expected']}, broker {m['broker']}" for m in mismatches))
+    # Fills after the last manage run must be recorded first, or reconcile reports them.
+    _sync_and_alert(journal, client, send, "nightly:sync")
+    try:
+        mismatches = reconcile(journal, client, settings.UNIVERSE)
+    except Exception as e:  # the daily summary must still go out
+        _record_error(journal, "nightly:reconcile", e)
+        send(f"Reconcile failed ({type(e).__name__}), positions not checked")
+    else:
+        journal.log_event("reconcile", {"mismatches": mismatches})
+        if mismatches == [{"error": "broker_unreachable"}]:
+            send("Reconcile: broker unreachable, positions not checked")
+        elif mismatches:
+            send("Reconcile mismatch (journal vs broker):\n" + "\n".join(
+                f"{m['symbol']}: expected {m['expected']}, broker {m['broker']}"
+                for m in mismatches))
     send(alerts.format_daily(daily_summary(journal, settings, today)))
 
 

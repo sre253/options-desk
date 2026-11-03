@@ -120,3 +120,10 @@ def test_exit_reason_priority():
     assert exit_reason(0.30, 0.15, far, TODAY, RULES_V0) == "take_profit"
     assert exit_reason(0.30, 0.25, exp, TODAY, RULES_V0) == "time_exit"
     assert exit_reason(0.30, 0.25, far, TODAY, RULES_V0) is None
+
+
+def test_select_spread_rejects_credit_ge_width():
+    # mids 1.50 - 0.40 = 1.10 credit on a $1-wide spread: max loss would be negative.
+    chain = [q(95, 1.48, 1.52, -0.20), q(94, 0.38, 0.42, -0.15)]
+    idea, reason = select_spread(chain, "bull", TODAY, RULES_V0, "v0")
+    assert idea is None and reason == "credit_ge_width"

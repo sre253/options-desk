@@ -43,7 +43,10 @@ class Settings(BaseSettings):
     def _split_universe(cls, v):
         if isinstance(v, str):
             v = v.split(",")
-        return [str(x).strip().upper() for x in v if str(x).strip()]
+        out = [str(x).strip().upper() for x in v if str(x).strip()]
+        if not out:
+            raise ValueError("UNIVERSE must list at least one symbol")
+        return out
 
     @classmethod
     def settings_customise_sources(cls, settings_cls, init_settings, env_settings,

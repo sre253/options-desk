@@ -201,7 +201,7 @@ def test_scan_skips_underlying_with_open_broker_order(j, settings):
     [row] = ideas(j)
     assert row["decision"] == "blocked"
     assert json.loads(row["reasons_json"]) == ["duplicate_underlying"]
-    assert c.submitted == [] and len(out) == 1
+    assert c.submitted == [] and out == []  # duplicate-only blocks are logged, not alerted
 
 
 def test_scan_ignores_non_desk_and_other_underlying_orders(j, settings):
@@ -345,7 +345,8 @@ def test_manage_stale_exit_cancels_and_resubmits_capped(j, settings):
 
 def test_manage_stale_exit_bumps_by_two_cents(j, settings):
     iid, p, order = closing_position(j, age_min=15, limit="0.63")
-    c = FakeClient(chains=quotes(0.80, 0.84, 0.10, 0.14), orders={"x1": order})  # natural 0.74
+    # debit mid 0.85 - 0.24 = 0.61 (+0.01 = 0.62) < prev 0.63 + 0.02; natural 0.90 - 0.22 = 0.68
+    c = FakeClient(chains=quotes(0.80, 0.90, 0.22, 0.26), orders={"x1": order})
     c.cancel_sets["x1"] = "canceled"
     manage(j, settings, c, Outbox())
     assert c.submitted[0]["limit"] == 0.65
@@ -624,3 +625,183 @@ def test_exit_due_alert_retries_when_send_fails(j, settings):
     assert len(good) == 1 and len(events(j, "exit_due_alert")) == 1
     manage(j, settings, c, good)
     assert len(good) == 1
+
+
+# ---------------- final review fixes ----------------
+
+def test_exit_ladder_climbs_across_async_cancels_until_natural_cap(j, settings):
+    iid, p = open_position(j)
+    # debit mid 0.85 - 0.12 = 0.73 (stop); natural 0.90 - 0.10 = 0.80
+    c, out = FakeClient(chains=quotes(0.80, 0.90, 0.10, 0.14)), Outbox()
+    t = NOW
+    manage(j, settings, c, out, now=t)
+    assert [s["limit"] for s in c.submitted] == [0.74]
+    for step in range(1, 5):
+        oid = positions(j)[0]["exit_order_id"]
+        c.cancel_sets[oid] = "pending_cancel"
+        t += timedelta(minutes=11)
+        manage(j, settings, c, out, now=t)  # stale: cancel requested, not yet confirmed
+        assert len(c.submitted) == step and positions(j)[0]["status"] == "closing"
+        c.orders[oid]["status"] = "canceled"  # broker confirms asynchronously
+        t += timedelta(minutes=5)
+        manage(j, settings, c, out, now=t)  # sync reverts; next attempt climbs from journal
+        assert len(c.submitted) == step + 1
+    assert [s["limit"] for s in c.submitted] == [0.74, 0.76, 0.78, 0.80, 0.80]
+    assert [s["cid"][-2:] for s in c.submitted] == ["x1", "x2", "x3", "x4", "x5"]
+    # Confirmed-dead attempts are recorded and looked up only once.
+    for n in range(1, 5):
+        assert c.lookups.count(f"desk-v0-{j.salt}-{iid}-x{n}") == 1
+    assert len(events(j, "exit_attempt_dead")) == 4
+    # One full exit alert for the episode, short reprice lines afterwards.
+    assert len(out) == 5 and out[0].startswith("EXIT") and "$0.74" in out[0]
+    assert out[1:] == [f"#{iid} SPY exit repriced to ${x} (stop)"
+                       for x in ("0.76", "0.78", "0.80", "0.80")]
+
+
+def test_exit_limit_never_exceeds_spread_width(j, settings):
+    iid, p = open_position(j)
+    # Deep ITM: debit mid 5.10 - 4.00 = 1.10, natural 1.30, width 1.00.
+    c, out = FakeClient(chains=quotes(5.00, 5.20, 3.90, 4.10)), Outbox()
+    manage(j, settings, c, out)
+    assert [s["limit"] for s in c.submitted] == [1.00]
+    oid = positions(j)[0]["exit_order_id"]
+    c.cancel_sets[oid] = "canceled"
+    manage(j, settings, c, out, now=NOW + timedelta(minutes=11))  # immediate reprice path
+    assert [s["limit"] for s in c.submitted] == [1.00, 1.00]
+    oid = positions(j)[0]["exit_order_id"]
+    c.cancel_sets[oid] = "pending_cancel"
+    t = NOW + timedelta(minutes=22)
+    manage(j, settings, c, out, now=t)
+    c.orders[oid]["status"] = "canceled"
+    manage(j, settings, c, out, now=t + timedelta(minutes=5))  # open-flow reprice path
+    assert all(s["limit"] <= 1.00 for s in c.submitted) and len(c.submitted) == 3
+
+
+def test_exit_not_submitted_when_capped_limit_nonpositive(j, settings):
+    open_position(j)
+    # take profit (debit mid < 0.15) but natural = 0.05 - 0.06 < 0
+    c, out = FakeClient(chains=quotes(0.04, 0.05, 0.06, 0.07)), Outbox()
+    manage(j, settings, c, out)
+    assert c.submitted == [] and positions(j)[0]["status"] == "open"
+    assert events(j, "exit_limit_nonpositive")
+
+
+def test_stop_with_suspect_quotes_skips_and_alerts_after_three_cycles(j, settings):
+    iid, p = open_position(j)
+    # short bid 0 and 1.40 wide: debit mid 0.70 - 0.07 = 0.63 looks like a stop
+    c, out = FakeClient(chains=quotes(0.00, 1.40, 0.05, 0.09)), Outbox()
+    for k in range(2):
+        manage(j, settings, c, out, now=NOW + timedelta(minutes=5 * k))
+    assert c.submitted == [] and out == []
+    assert len(events(j, "quotes_suspect")) == 2
+    manage(j, settings, c, out, now=NOW + timedelta(minutes=10))
+    assert c.submitted == [] and len(out) == 1
+    assert "could not be placed: quotes suspect" in out[0] and f"#{iid} SPY" in out[0]
+    manage(j, settings, c, out, now=NOW + timedelta(minutes=15))
+    assert len(out) == 1  # once per day
+
+
+def test_suspect_streak_resets_on_good_quotes(j, settings):
+    open_position(j)
+    bad, good = quotes(0.00, 1.40, 0.05, 0.09), quotes(0.60, 0.64, 0.30, 0.34)
+    c, out = FakeClient(chains=bad), Outbox()
+    t = NOW
+    for chain in (bad, bad, good, bad, bad):
+        c.chains = chain
+        manage(j, settings, c, out, now=t)
+        t += timedelta(minutes=5)
+    assert c.submitted == [] and out == []
+
+
+def test_take_profit_with_suspect_quotes_is_skipped(j, settings):
+    open_position(j)
+    # debit mid 0.22 - 0.20 = 0.02 (take profit) but the long leg is 0.40 wide
+    c, out = FakeClient(chains=quotes(0.20, 0.24, 0.00, 0.40)), Outbox()
+    for k in range(4):
+        manage(j, settings, c, out, now=NOW + timedelta(minutes=5 * k))
+    assert c.submitted == [] and out == []
+    assert events(j, "quotes_suspect")[0]["reason"] == "take_profit"
+
+
+def test_time_exit_is_not_quote_gated(j, settings):
+    open_position(j)
+    late = datetime(2026, 11, 25, 10, 0, tzinfo=ET)  # 16 DTE
+    c, out = FakeClient(chains=quotes(0.00, 1.40, 0.05, 0.09)), Outbox()
+    manage(j, settings, c, out, now=late)
+    [sub] = c.submitted
+    assert sub["limit"] == 0.64
+    assert positions(j)[0]["exit_reason"] == "time_exit"
+
+
+def test_manage_alerts_entry_filled(j, settings):
+    from tests.test_alerts import idea
+    iid = j.log_idea(idea(), underlying="SPY", decision="taken", reasons=[], order_id="e1")
+    j.add_pending(iid, "e1")
+    c = FakeClient(chains=quotes(0.60, 0.64, 0.30, 0.34),
+                   orders={"e1": {"id": "e1", "status": "filled", "filled_avg_price": "-0.29",
+                                  "filled_at": "2026-11-03T15:00:00Z"}})
+    out = Outbox()
+    manage(j, settings, c, out)
+    assert out == [f"#{iid} SPY paper entry FILLED at $0.29 credit — exits are now managed"]
+
+
+def test_manage_alerts_entry_cancelled(j, settings):
+    from tests.test_alerts import idea
+    iid = j.log_idea(idea(), underlying="SPY", decision="taken", reasons=[], order_id="e1")
+    j.add_pending(iid, "e1")
+    c = FakeClient(orders={"e1": {"id": "e1", "status": "expired"}})
+    out = Outbox()
+    manage(j, settings, c, out)
+    assert out == [f"#{iid} SPY paper entry EXPIRED/CANCELLED unfilled — the bot is not "
+                   f"managing this; manage any manual trade yourself from the entry alert"]
+
+
+def test_manage_alerts_exit_closed(j, settings):
+    iid, p, order = closing_position(j, age_min=2)
+    order.update(status="filled", filled_avg_price="0.63", filled_at="2026-11-03T15:20:00Z")
+    c, out = FakeClient(orders={"x1": order}), Outbox()
+    manage(j, settings, c, out)
+    assert positions(j)[0]["status"] == "closed"
+    assert out == [f"#{iid} SPY closed at $0.63, P&L $-33.00"]
+
+
+def test_nightly_syncs_late_fill_before_reconcile(j, settings):
+    from tests.test_alerts import idea
+    iid = j.log_idea(idea(), underlying="SPY", decision="taken", reasons=[], order_id="e1")
+    j.add_pending(iid, "e1")
+    c = FakeClient(is_open=False,
+                   orders={"e1": {"id": "e1", "status": "filled", "filled_avg_price": "-0.29",
+                                  "filled_at": "2026-11-03T19:58:00Z"}})
+    c.held = [{"symbol": SHORT, "qty": "-1"}, {"symbol": LONG, "qty": "1"}]
+    out = Outbox()
+    runner.nightly(NOW.replace(hour=16, minute=30), settings=settings, client=c, journal=j,
+                   send=out)
+    assert positions(j)[0]["status"] == "open"
+    assert events(j, "reconcile") == [{"mismatches": []}]
+    assert not any("mismatch" in m.lower() for m in out)
+    assert "FILLED" in out[0] and "Daily summary" in out[-1]
+
+
+def test_nightly_summary_survives_sync_and_reconcile_errors(j, settings, monkeypatch):
+    def boom(*a, **k):
+        raise KeyError("qty")
+
+    monkeypatch.setattr(runner, "sync_orders", boom)
+    monkeypatch.setattr(runner, "reconcile", boom)
+    out = Outbox()
+    runner.nightly(NOW, settings=settings, client=FakeClient(is_open=False), journal=j, send=out)
+    assert "Daily summary" in out[-1]
+    assert {e["job"] for e in events(j, "job_error")} == {"nightly:sync", "nightly:reconcile"}
+
+
+def test_block_alert_sent_when_duplicate_plus_other_reason(j, settings):
+    iid = j.log_idea(None, underlying="IWM", decision="taken", reasons=[])
+    p = j.add_pending(iid, "old")
+    j.mark_open(p, 0.30, NOW)
+    j.mark_closing(p, "oldx", "stop")
+    j.mark_closed(p, 1.10, NOW, -80.0)
+    c, out = FakeClient(chains={"SPY": entry_chain()}, open_orders=None), Outbox()
+    scan(j, settings, c, out)
+    reasons = json.loads(ideas(j)[-1]["reasons_json"])
+    assert "duplicate_underlying" in reasons and "daily_loss_limit" in reasons
+    assert len(out) == 1 and "daily_loss_limit" in out[0]

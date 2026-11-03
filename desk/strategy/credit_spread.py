@@ -41,6 +41,8 @@ def _try_short(short: OptionQuote, by_strike: dict, direction: str, rules: dict,
     if credit < rules["min_credit"]:
         return None, f"credit_too_low_{credit:.2f}"
     limit = round(credit - rules["entry_concession"], 2)
+    if credit >= width or round((width - limit) * 100, 2) <= 0:
+        return None, "credit_ge_width"  # bad quotes: a real spread can't pay its width
     return SpreadIdea(
         underlying=short.underlying,
         strategy="bull_put_spread" if direction == "bull" else "bear_call_spread",

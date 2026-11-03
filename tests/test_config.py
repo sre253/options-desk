@@ -43,3 +43,15 @@ def test_universe_comma_separated_from_dotenv(tmp_path):
     f = tmp_path / ".env"
     f.write_text("ALPACA_API_KEY=k\nALPACA_API_SECRET=s\nUNIVERSE=SPY,QQQ,IWM\n")
     assert Settings(_env_file=str(f)).UNIVERSE == ["SPY", "QQQ", "IWM"]
+
+
+@pytest.mark.parametrize("raw", ["", " , ", ","])
+def test_universe_empty_is_rejected(monkeypatch, raw):
+    from pydantic import ValidationError
+    monkeypatch.setenv("ALPACA_API_KEY", "k")
+    monkeypatch.setenv("ALPACA_API_SECRET", "s")
+    monkeypatch.setenv("UNIVERSE", raw)
+    with pytest.raises(ValidationError, match="UNIVERSE"):
+        Settings(_env_file=None)
+    with pytest.raises(ValidationError, match="UNIVERSE"):
+        Settings(_env_file=None, UNIVERSE=[])

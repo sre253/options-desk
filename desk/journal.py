@@ -193,6 +193,26 @@ class Journal:
     def pending_positions(self) -> list[dict]:
         return self._by_status(("pending",))
 
+    def position(self, pos_id: int) -> dict | None:
+        """One position (any status) joined with its idea's underlying/legs."""
+        row = self.conn.execute(
+            "select p.*, i.underlying as underlying, i.legs_json as legs_json,"
+            " i.max_loss as max_loss, i.credit_mid as credit_mid"
+            " from positions p left join ideas i on i.id = p.idea_id where p.id=?",
+            (pos_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    # ---- small persistent counters (survive restarts) ----
+    def counter(self, key: str) -> int:
+        row = self.conn.execute("select value from meta where key=?", (key,)).fetchone()
+        return int(row["value"]) if row else 0
+
+    def set_counter(self, key: str, value: int) -> None:
+        self.conn.execute("insert or replace into meta (key, value) values (?, ?)",
+                          (key, str(value)))
+        self.conn.commit()
+
     # ---- risk inputs ----
     def _closed_pnls(self) -> list[float]:
         rows = self.conn.execute(
