@@ -146,3 +146,10 @@ def test_salt_is_random_per_db_and_persistent(tmp_path):
     path = str(tmp_path / "desk.db")
     first = Journal(path).salt
     assert Journal(path).salt == first
+
+
+def test_skipped_idea_records_rules_version(j):
+    iid = j.log_idea(None, underlying="QQQ", decision="skipped", reasons=["no_trend"],
+                     rules_version="v0.1")
+    row = j.conn.execute("select * from ideas where id=?", (iid,)).fetchone()
+    assert row["rules_version"] == "v0.1"

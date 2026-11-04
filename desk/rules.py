@@ -17,7 +17,9 @@ RULES_V0: dict = {
     "time_exit_dte": TIME_EXIT_DTE,
     "max_spread_frac": 0.15,
     "max_spread_abs": 0.05,
-    "min_open_interest": 100,
+    # v0.1 (2026-11-04): was 100. Adjacent $1 strikes on SPY/QQQ carry 10-100 OI while quoting
+    # a few cents wide; the spread-width check is what protects fills.
+    "min_open_interest": 10,
     "entry_concession": 0.01,
     "dont_chase": 0.03,
     "sma_fast": 20,

@@ -52,7 +52,7 @@ def test_startup_line_sent_before_scheduler_starts(monkeypatch):
     events = []
     _wire(monkeypatch, events, lambda text, settings=None: events.append(text) or True)
     entry.main()
-    assert events == ["options-desk started (rules v0, universe SPY,QQQ,IWM)", "start"]
+    assert events == ["options-desk started (rules v0.1, universe SPY,QQQ,IWM)", "start"]
 
 
 def test_startup_line_failure_is_ignored(monkeypatch):

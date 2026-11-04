@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
     ACCOUNT_SIZE: float = 500.0
-    RULES_VERSION: str = "v0"
+    RULES_VERSION: str = "v0.1"
     UNIVERSE: list[str] = ["SPY", "QQQ", "IWM"]
     DB_PATH: str = "desk.db"
     KILL_SWITCH_RESET: bool = False

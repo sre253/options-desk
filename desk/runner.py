@@ -115,7 +115,8 @@ def _scan_one(u: str, today: date, broker_orders, held, settings, client, journa
     ver = settings.RULES_VERSION
 
     def skipped(reason, idea=None):
-        return journal.log_idea(idea, underlying=u, decision="skipped", reasons=[reason])
+        return journal.log_idea(idea, underlying=u, decision="skipped", reasons=[reason],
+                                rules_version=ver)
 
     closes = client.daily_closes(u, days=80)
     if not closes:

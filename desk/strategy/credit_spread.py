@@ -81,13 +81,28 @@ def select_spread(chain: list[OptionQuote], direction: str, today: date, rules: 
         return None, "no_short_in_delta_band"
     candidates.sort(key=lambda c: (abs(abs(c.delta) - target), c.strike))
 
-    first_reason = ""
+    # Report the reason from the candidate that got furthest through the checks, so the log says
+    # what actually stopped the trade (ties keep the best-delta candidate's reason).
+    best_reason, best_stage = "", -1
     for short in candidates:
         idea, reason = _try_short(short, by_strike, direction, rules, rules_version)
         if idea is not None:
             return idea, ""
-        first_reason = first_reason or reason
-    return None, first_reason
+        stage = _stage(reason)
+        if stage > best_stage:
+            best_reason, best_stage = reason, stage
+    return None, best_reason
+
+
+_STAGES = ("short_leg_illiquid", "no_long_leg", "long_leg_illiquid", "credit_too_low",
+           "credit_ge_width")
+
+
+def _stage(reason: str) -> int:
+    for i, prefix in enumerate(_STAGES):
+        if reason.startswith(prefix):
+            return i
+    return -1
 
 
 def exit_reason(credit_mid_entry: float, close_debit_mid: float, short_expiry: date,

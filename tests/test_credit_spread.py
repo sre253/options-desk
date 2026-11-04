@@ -127,3 +127,21 @@ def test_select_spread_rejects_credit_ge_width():
     chain = [q(95, 1.48, 1.52, -0.20), q(94, 0.38, 0.42, -0.15)]
     idea, reason = select_spread(chain, "bull", TODAY, RULES_V0, "v0")
     assert idea is None and reason == "credit_ge_width"
+
+
+def test_open_interest_floor_is_10():
+    # v0.1: adjacent $1 strikes on SPY/QQQ often carry 10-100 OI while quoting tight.
+    assert RULES_V0["min_open_interest"] == 10
+    ok = [q(95, 0.80, 0.84, -0.19, oi=10), q(94, 0.50, 0.54, -0.15, oi=10)]
+    assert select_spread(ok, "bull", TODAY, RULES_V0, "v0.1")[0] is not None
+    thin = [q(95, 0.80, 0.84, -0.19, oi=9), q(94, 0.50, 0.54, -0.10, oi=10)]
+    assert select_spread(thin, "bull", TODAY, RULES_V0, "v0.1") == (None, "short_leg_illiquid")
+
+
+def test_skip_reason_is_furthest_check_reached():
+    # Best-delta short is illiquid, but the next candidate got as far as the credit check:
+    # the log must say credit, not illiquid.
+    chain = [q(95, 0.80, 0.84, -0.20, oi=1), q(94, 0.50, 0.54, -0.15),
+             q(90, 0.60, 0.64, -0.25), q(89, 0.40, 0.44, -0.2)]
+    idea, reason = select_spread(chain, "bull", TODAY, RULES_V0, "v0.1")
+    assert idea is None and reason.startswith("credit_too_low")

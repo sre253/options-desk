@@ -61,12 +61,12 @@ class Journal:
 
     # ---- ideas ----
     def log_idea(self, idea, *, underlying: str, decision: str, reasons: list[str],
-                 order_id: str | None = None) -> int:
+                 order_id: str | None = None, rules_version: str | None = None) -> int:
         if idea is None:
             cur = self.conn.execute(
-                "insert into ideas (created_at, underlying, decision, reasons_json, entry_order_id)"
-                " values (?,?,?,?,?)",
-                (_now(), underlying, decision, json.dumps(reasons), order_id),
+                "insert into ideas (created_at, rules_version, underlying, decision, reasons_json,"
+                " entry_order_id) values (?,?,?,?,?,?)",
+                (_now(), rules_version, underlying, decision, json.dumps(reasons), order_id),
             )
         else:
             legs = [
