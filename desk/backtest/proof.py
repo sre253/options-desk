@@ -122,6 +122,13 @@ class Ledger:
                       "metrics": asdict(metrics) if metrics is not None else None,
                       "passed": passed, "reasons": list(reasons), "note": note})
 
+    def record_settings(self, stage: str, settings: dict) -> None:
+        self._append({"stage": stage, **settings})
+
+    def latest(self, stage: str) -> dict | None:
+        lines = [l for l in self._lines() if l.get("stage") == stage]
+        return lines[-1] if lines else None
+
     def held_out_done(self) -> bool:
         return any(l.get("stage") == "held_out_run" for l in self._lines())
 
@@ -130,10 +137,15 @@ class Ledger:
                       "rerun_reason": rerun_reason})
 
 
-def guard_held_out(ledger: Ledger, rerun_reason: str | None) -> None:
-    """Refuse a second held-out evaluation unless a reason is given (and record it)."""
-    if not ledger.held_out_done():
+def guard_held_out(ledger: Ledger, rerun_reason: str | None, *others: Ledger) -> None:
+    """Refuse a second held-out evaluation unless a reason is given (and record it).
+
+    The held-out window counts as seen if any of the given ledgers records a run.
+    """
+    ledgers = (ledger, *others)
+    if not any(l.held_out_done() for l in ledgers):
         return
     if not rerun_reason:
         raise HeldOutAlreadyRun("held-out window already evaluated; a rerun_reason is required")
-    ledger._append({"stage": "held_out_rerun_approved", "rerun_reason": rerun_reason})
+    for l in ledgers:
+        l._append({"stage": "held_out_rerun_approved", "rerun_reason": rerun_reason})

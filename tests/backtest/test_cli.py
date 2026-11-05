@@ -182,8 +182,10 @@ def test_cli_stage1_then_stage2_on_fake_history(cli, tmp_path):
 def test_cli_fee_flag_changes_pnl(cli, tmp_path):
     assert cli("stage1", "--fee-per-contract", "0", "--out", "lo")[0] == 0
     assert cli("stage1", "--fee-per-contract", "0.5", "--out", "hi")[0] == 0
-    lo = {l["candidate_id"]: l["metrics"] for l in _ledger(tmp_path / "lo" / "ledger.jsonl")}
-    hi = {l["candidate_id"]: l["metrics"] for l in _ledger(tmp_path / "hi" / "ledger.jsonl")}
+    lo = {l["candidate_id"]: l["metrics"] for l in _ledger(tmp_path / "lo" / "ledger.jsonl")
+          if l["stage"] == "stage1"}
+    hi = {l["candidate_id"]: l["metrics"] for l in _ledger(tmp_path / "hi" / "ledger.jsonl")
+          if l["stage"] == "stage1"}
     traded = [cid for cid, m in lo.items() if m["n"] > 0]
     assert traded
     for cid in traded:
@@ -210,3 +212,147 @@ def test_cli_chart_renders_signal_day(cli, tmp_path):
     assert (tmp_path / "backtests" / "charts" / f"SPY-bb_lower-{day.isoformat()}.png").exists()
     code, cap = cli("chart", "SPY", "2024-06-01", "bb_lower")  # a Saturday: no bar
     assert code != 0
+
+
+# ---- held-out discipline -------------------------------------------------------------------
+def _runs(path):
+    p = Path(path)
+    return [l for l in _ledger(p) if l["stage"] == "held_out_run"] if p.exists() else []
+
+
+def test_held_out_marker_survives_a_fresh_out_dir(cli, tmp_path):
+    assert cli("stage1", "--out", "a")[0] == 0
+    code, cap = cli("stage2", "--out", "a")
+    assert code == 0, cap.err
+    assert len(_runs(tmp_path / "data" / "held_out.jsonl")) == 1
+    assert cli("stage1", "--out", "b")[0] == 0
+    code, cap = cli("stage2", "--out", "b")  # fresh ledger, no rerun reason: refused
+    assert code == 1 and "held-out already run" in cap.err
+    assert _runs(tmp_path / "b" / "ledger.jsonl") == []
+    assert len(_runs(tmp_path / "data" / "held_out.jsonl")) == 1
+    # An explicit marker path is honoured too.
+    code, cap = cli("stage2", "--out", "b", "--held-out-marker", "data/other.jsonl")
+    assert code == 0, cap.err
+    assert len(_runs(tmp_path / "data" / "other.jsonl")) == 1
+
+
+def test_stage2_with_no_passers_does_not_touch_held_out(cli, tmp_path, monkeypatch):
+    assert cli("stage1", "--fee-per-contract", "50", "--out", "z")[0] == 0
+    s1 = [l for l in _ledger(tmp_path / "z" / "ledger.jsonl") if l["stage"] == "stage1"]
+    assert s1 and not any(l["passed"] for l in s1)
+
+    def no_data(args):
+        raise AssertionError("held-out data loaded")
+    monkeypatch.setattr(bt, "make_history", no_data)
+    code, cap = cli("stage2", "--fee-per-contract", "50", "--out", "z")
+    assert code == 0, cap.err
+    assert "no candidates passed stage 1; held-out not touched" in cap.out
+    assert not (tmp_path / "data" / "held_out.jsonl").exists()
+    assert _runs(tmp_path / "z" / "ledger.jsonl") == []
+
+
+def test_stage1_writes_settings_header(cli, tmp_path):
+    assert cli("stage1")[0] == 0
+    head = [l for l in _ledger(tmp_path / "backtests" / "ledger.jsonl")
+            if l["stage"] == "stage1_settings"]
+    assert len(head) == 1
+    h = head[0]
+    assert h["tickers"] == sorted(TICKERS) and h["fee_per_contract"] == 0.03
+    assert h["earnings"] == "data/earnings.csv" and len(h["earnings_sha256"]) == 64
+    assert h["data_end"] == (date.today() - timedelta(days=1)).isoformat()
+    assert "git_commit" in h
+
+
+def test_stage2_refuses_settings_that_differ_from_stage1(cli, tmp_path):
+    assert cli("stage1")[0] == 0
+    marker = tmp_path / "data" / "held_out.jsonl"
+    code, cap = cli("stage2", "--fee-per-contract", "0.5")
+    assert code == 1 and "fee_per_contract" in cap.err and not marker.exists()
+    code, cap = cli("stage2", "--tickers", "SPY,QQQ")
+    assert code == 1 and "tickers" in cap.err and not marker.exists()
+    code, cap = cli("stage2", "--no-earnings")
+    assert code == 1 and "earnings" in cap.err and not marker.exists()
+    (tmp_path / "data" / "earnings.csv").write_text("symbol,date\nAAPL,2026-01-29\n")
+    code, cap = cli("stage2")
+    assert code == 1 and "earnings" in cap.err and not marker.exists()
+    code, cap = cli("stage2", "--rerun-reason", "calendar refreshed after stage1")
+    assert code == 0, cap.err
+    assert "WARNING: continuing despite the mismatch" in cap.err
+    assert _runs(marker)[0]["rerun_reason"] == "calendar refreshed after stage1"
+
+
+def test_stage2_refuses_ledger_without_settings_header(cli, tmp_path):
+    assert cli("stage1")[0] == 0
+    led = tmp_path / "backtests" / "ledger.jsonl"
+    led.write_text("\n".join(json.dumps(l) for l in _ledger(led)
+                             if l["stage"] != "stage1_settings") + "\n")
+    code, cap = cli("stage2")
+    assert code == 1 and "no stage1 settings" in cap.err
+
+
+def test_cli_warns_for_non_etf_without_earnings(capsys):
+    from desk.backtest.calendar import EarningsCalendar
+    cal = EarningsCalendar({"MSFT": [date(2026, 1, 28)]})
+    bt.warn_missing_earnings(["SPY", "MSFT", "AAPL", "NVDA"], cal)
+    err = capsys.readouterr().err
+    assert "AAPL" in err and "NVDA" in err
+    assert "MSFT" not in err and "SPY" not in err
+    bt.warn_missing_earnings(["AAPL"], None)  # --no-earnings already warned loudly
+    assert capsys.readouterr().err == ""
+
+
+def test_stage1_report_has_skip_and_stale_columns(cli, tmp_path):
+    assert cli("stage1")[0] == 0
+    report = (tmp_path / "backtests" / "report-stage1.md").read_text()
+    assert "| Stale exits | Top skips | Verdict |" in report
+    assert "Trades are assigned to windows by entry date" in report
+
+
+# ---- expiry prefetch -----------------------------------------------------------------------
+def test_build_context_prefetches_expiries_once_per_ticker(cli, monkeypatch):
+    calls = []
+
+    class Counting(FakeHistory):
+        def expiries(self, underlying, start, end):
+            calls.append((underlying, start, end))
+            return super().expiries(underlying, start, end)
+    monkeypatch.setattr(bt, "make_history", lambda args: Counting())
+    args = bt.parse_args(["stage1"])
+    bt.build_context(args, ["SPY", "QQQ"], None)
+    for t in ("SPY", "QQQ"):
+        spans = sorted((s, e) for u, s, e in calls if u == t)
+        assert spans[0][0] == bt.EXPIRY_PREFETCH[0] and spans[-1][1] == bt.EXPIRY_PREFETCH[1]
+        assert all(b[0] == a[1] + timedelta(days=1) for a, b in zip(spans, spans[1:]))
+
+
+def test_prefetched_expiries_serve_nearby_entry_days_without_refetch(tmp_path):
+    from types import SimpleNamespace
+
+    from desk.backtest.construct import _nearest_expiry
+    from desk.backtest.history import History
+
+    fridays = [ts.date().isoformat() for ts in pd.date_range("2024-01-05", "2027-01-29",
+                                                               freq="W-FRI")]
+
+    class Client:
+        def __init__(self):
+            self.calls = 0
+            self.s = SimpleNamespace(ALPACA_TRADING_URL="t", ALPACA_DATA_URL="d")
+
+        def _call(self, method, base, path, *, params=None, **kw):
+            self.calls += 1
+            lo, hi = params["expiration_date_gte"], params["expiration_date_lte"]
+            rows = [{"symbol": f"AAPL{e[2:4]}{e[5:7]}{e[8:10]}P00150000",
+                     "underlying_symbol": "AAPL", "expiration_date": e, "type": "put",
+                     "strike_price": "150"} for e in fridays if lo <= e <= hi]
+            return True, {"option_contracts": rows if params["status"] == "active" else [],
+                          "next_page_token": None}
+
+    client = Client()
+    h = History(client, str(tmp_path / "h.db"), today=lambda: date(2026, 11, 5))
+    bt.prefetch_expiries(h, "AAPL")
+    n = client.calls
+    assert n > 0
+    for entry in (date(2024, 2, 1), date(2025, 6, 2), date(2025, 6, 3), date(2026, 10, 30)):
+        assert _nearest_expiry(h, "AAPL", entry, 38) is not None
+    assert client.calls == n  # every lookup was a cache hit (file or this run's memory)

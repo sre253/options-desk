@@ -8,13 +8,20 @@ Usage:
 
 Common flags: --fee-per-contract (0.03), --cache (data/history.db), --out (backtests/),
 --tickers A,B,C (overrides data/watchlist.json), --earnings (data/earnings.csv),
---no-earnings (run without an earnings blackout; loud warning).
+--no-earnings (run without an earnings blackout; loud warning),
+--held-out-marker (data/held_out.jsonl: records every held-out look, whatever --out is).
+
+stage2 refuses to run (exit 1) if its tickers, fee or earnings calendar differ from the
+latest stage1 settings, unless --rerun-reason is given.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
+import math
+import subprocess
 import sys
 from collections import Counter
 from datetime import date, timedelta
@@ -23,19 +30,24 @@ from pathlib import Path
 import pandas as pd
 
 from desk.backtest import run
-from desk.backtest.calendar import EarningsCalendar, split_factor
+from desk.backtest.calendar import ETFS, EarningsCalendar, split_factor
 from desk.backtest.fills import FillModel
 from desk.backtest.metrics import Metrics, summarize
 from desk.backtest.proof import (HELD_OUT, IN_SAMPLE, KIND, HeldOutAlreadyRun, Ledger,
                                  combined_trim, final_pass, guard_held_out, in_sample_pass,
                                  select_for_held_out, structure_of)
-from desk.backtest.report import ReportRow, write_report
+from desk.backtest.report import ReportRow, stale_exit_share, top_skips, write_report
 from desk.backtest.simulate import DEFAULT_EXIT_PARAMS
 from desk.setups.candidates import enumerate_candidates, scan
 from desk.ta.indicators import features
 
 WARMUP_START = date(2023, 1, 1)  # sma200 is ready by IN_SAMPLE start (2024-02-01)
 FULL = (IN_SAMPLE[0], HELD_OUT[1])
+HELD_OUT_MARKER = "data/held_out.jsonl"
+# Expiries any entry in FULL can pick (DTE + tolerance), fetched once per ticker in chunks
+# small enough to stay under the contracts endpoint's page cap.
+EXPIRY_PREFETCH = (IN_SAMPLE[0], HELD_OUT[1] + timedelta(days=60))
+PREFETCH_CHUNK = timedelta(days=31)
 
 
 class CliError(Exception):
@@ -87,6 +99,24 @@ def load_earnings(args):
     return EarningsCalendar.from_csv(str(path))
 
 
+def warn_missing_earnings(tickers: list[str], earnings) -> None:
+    """A non-ETF with no calendar entry is blocked on every entry (unknown means unsafe)."""
+    if earnings is None:
+        return
+    for t in tickers:
+        if t not in ETFS and not earnings.has(t):
+            print(f"WARNING: {t}: no earnings calendar entry; every {t} entry will be skipped "
+                  "as earnings_blackout. Re-run scripts/fetch_earnings.py for it.", file=sys.stderr)
+
+
+def prefetch_expiries(history, ticker: str) -> None:
+    start, last = EXPIRY_PREFETCH
+    while start <= last:
+        end = min(start + PREFETCH_CHUNK - timedelta(days=1), last)
+        history.expiries(ticker, start, end)
+        start = end + timedelta(days=1)
+
+
 def build_context(args, tickers: list[str], earnings) -> tuple[run.Context, list[str]]:
     history = make_history(args)
     end = data_end()
@@ -98,6 +128,7 @@ def build_context(args, tickers: list[str], earnings) -> tuple[run.Context, list
             print(f"warning: {t}: no stock bars, skipped", file=sys.stderr)
             continue
         feats[t], raws[t], factors[t] = features(adj), raw, split_factor(adj, raw)
+        prefetch_expiries(history, t)
         ok.append(t)
     if not ok:
         raise CliError("no stock bars for any ticker")
@@ -114,6 +145,41 @@ def settings_lines(args, tickers, earnings, stage: str, skips: Counter | None = 
            "Data end": data_end().isoformat()}
     if skips:
         out["Skipped signals"] = ", ".join(f"{k}={v}" for k, v in sorted(skips.items()))
+    return out
+
+
+# ---- stage1/stage2 consistency ------------------------------------------------------------
+def git_commit() -> str | None:
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
+                             timeout=5, cwd=Path(__file__).resolve().parent)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() or None
+
+
+def run_settings(args, tickers: list[str], earnings) -> dict:
+    """What a stage-2 run must share with the stage-1 run that selected its candidates."""
+    path = None if earnings is None else Path(args.earnings)
+    return {"tickers": sorted(tickers), "fee_per_contract": args.fee_per_contract,
+            "earnings": "none" if path is None else str(path),
+            "earnings_sha256": None if path is None else hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def settings_mismatch(stage1: dict | None, now: dict) -> list[str]:
+    if stage1 is None:
+        return ["no stage1 settings in the ledger (stage1 predates them); re-run stage1"]
+    out = []
+    if stage1.get("tickers") != now["tickers"]:
+        out.append(f"tickers: stage1 {','.join(stage1.get('tickers') or [])} "
+                   f"vs now {','.join(now['tickers'])}")
+    fee = stage1.get("fee_per_contract")
+    if fee is None or not math.isclose(fee, now["fee_per_contract"], abs_tol=1e-12):
+        out.append(f"fee_per_contract: stage1 {fee} vs now {now['fee_per_contract']}")
+    if stage1.get("earnings_sha256") != now["earnings_sha256"]:
+        out.append(f"earnings: stage1 {stage1.get('earnings')} "
+                   f"(sha256 {str(stage1.get('earnings_sha256'))[:12]}) vs now {now['earnings']} "
+                   f"(sha256 {str(now['earnings_sha256'])[:12]})")
     return out
 
 
@@ -148,7 +214,12 @@ def _out(args, name: str) -> Path:
 def cmd_stage1(args, ledger: Ledger) -> int:
     tickers = load_tickers(args)
     earnings = load_earnings(args)
+    warn_missing_earnings(tickers, earnings)
+    settings = run_settings(args, tickers, earnings)
     ctx, tickers = build_context(args, tickers, earnings)
+    ledger.record_settings("stage1_settings", {**settings, "tickers_used": tickers,
+                                               "data_end": data_end().isoformat(),
+                                               "git_commit": git_commit()})
     cands = candidates()
     rows, all_skips = [], Counter()
     for i, c in enumerate(cands, 1):
@@ -158,7 +229,8 @@ def cmd_stage1(args, ledger: Ledger) -> int:
         structure = structure_of(c.setup)
         ok, reasons = in_sample_pass(m, KIND[structure])
         ledger.record("stage1", c, m, ok, reasons, note=json.dumps(dict(skips)))
-        rows.append(ReportRow(c, structure, m, None, None, _verdict(ok, reasons)))
+        rows.append(ReportRow(c, structure, m, None, None, _verdict(ok, reasons),
+                              stale_exit_share(trades), top_skips(skips)))
         print(f"[{i}/{len(cands)}] {c.id} {c.setup} n={m.n} win={m.win_rate:.0%} "
               f"{'PASS' if ok else 'fail'}", flush=True)
     path = _out(args, "report-stage1.md")
@@ -174,12 +246,18 @@ def cmd_stage2(args, ledger: Ledger) -> int:
         raise CliError("no stage1 results in the ledger; run stage1 first")
     tickers = load_tickers(args)
     earnings = load_earnings(args)
-    try:
-        guard_held_out(ledger, args.rerun_reason)
-    except HeldOutAlreadyRun:
-        print("held-out already run; pass --rerun-reason TEXT to evaluate it again",
+    warn_missing_earnings(tickers, earnings)
+    diffs = settings_mismatch(ledger.latest("stage1_settings"),
+                              run_settings(args, tickers, earnings))
+    if diffs:
+        for d in diffs:
+            print(f"settings differ from stage1: {d}", file=sys.stderr)
+        if not args.rerun_reason:
+            print("refusing stage2: re-run stage1 with these settings, or pass --rerun-reason",
+                  file=sys.stderr)
+            return 1
+        print(f"WARNING: continuing despite the mismatch (--rerun-reason {args.rerun_reason!r})",
               file=sys.stderr)
-        return 1
     by_id = {c.id: c for c in candidates()}
     results, is_metrics = [], {}
     for cid, line in stage1.items():
@@ -188,6 +266,16 @@ def cmd_stage2(args, ledger: Ledger) -> int:
             is_metrics[cid] = m
             results.append((c, m, KIND[structure_of(c.setup)]))
     selected = sorted(select_for_held_out(results), key=lambda c: (c.setup, c.id))
+    if not selected:
+        print("no candidates passed stage 1; held-out not touched")
+        return 0
+    marker = Ledger(Path(args.held_out_marker))
+    try:
+        guard_held_out(marker, args.rerun_reason, ledger)
+    except HeldOutAlreadyRun:
+        print(f"held-out already run (see {marker.path}); pass --rerun-reason TEXT to "
+              "evaluate it again", file=sys.stderr)
+        return 1
     print(f"{len(selected)} candidates selected for the held-out window")
 
     ctx, tickers = build_context(args, tickers, earnings)
@@ -195,7 +283,7 @@ def cmd_stage2(args, ledger: Ledger) -> int:
     try:
         for i, c in enumerate(selected, 1):
             structure = structure_of(c.setup)
-            ho, _ = run.signal_level(c, tickers, *HELD_OUT, ctx)
+            ho, ho_skips = run.signal_level(c, tickers, *HELD_OUT, ctx)
             full, _ = run.signal_level(c, tickers, *FULL, ctx)
             m_ho, m_all = summarize(ho), summarize(full)
             dd = run.portfolio(full)
@@ -204,12 +292,16 @@ def cmd_stage2(args, ledger: Ledger) -> int:
                     "kill_switch_day": dd.kill_switch_day}
             ledger.record("stage2", c, m_ho, ok, reasons, note=json.dumps(note, default=str))
             rows.append(ReportRow(c, structure, is_metrics[c.id], m_ho, dd.max_drawdown_frac,
-                                  _verdict(ok, reasons)))
+                                  _verdict(ok, reasons), stale_exit_share(ho),
+                                  top_skips(ho_skips)))
             print(f"[{i}/{len(selected)}] {c.id} {c.setup} HO n={m_ho.n} "
                   f"win={m_ho.win_rate:.0%} {_verdict(ok, reasons)}", flush=True)
     finally:
         # Mark even if the run dies part-way: any held-out result seen counts as a look.
-        ledger.mark_held_out([c.id for c in selected], args.rerun_reason)
+        # The marker sits at a fixed path so a fresh --out cannot reset it.
+        ids = [c.id for c in selected]
+        marker.mark_held_out(ids, args.rerun_reason)
+        ledger.mark_held_out(ids, args.rerun_reason)
     path = _out(args, "report-stage2.md")
     stage = "2 (held-out)" + (f"; rerun: {args.rerun_reason}" if args.rerun_reason else "")
     write_report(path, rows, settings_lines(args, tickers, earnings, stage))
@@ -236,6 +328,7 @@ def cmd_combined(args, ledger: Ledger) -> int:
         return 0
     tickers = load_tickers(args)
     earnings = load_earnings(args)
+    warn_missing_earnings(tickers, earnings)
     ctx, tickers = build_context(args, tickers, earnings)
     passers = []
     for line in passed:
@@ -300,6 +393,8 @@ def parse_args(argv):
     common.add_argument("--watchlist", default="data/watchlist.json")
     common.add_argument("--earnings", default="data/earnings.csv")
     common.add_argument("--no-earnings", action="store_true")
+    common.add_argument("--held-out-marker", default=HELD_OUT_MARKER,
+                        help="fixed record of held-out looks; independent of --out")
 
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
