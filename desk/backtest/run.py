@@ -16,6 +16,9 @@ from desk.setups.candidates import Candidate, scan
 
 # Construction-only params: they do not change which signals the detector emits.
 _CONSTRUCTION_PARAMS = {"buffer_atr", "dte", "candidate_id"}
+# A day-over-day move in the raw/adjusted factor above this is a split (or a special
+# dividend): the raw spot path no longer matches the raw levels fixed at entry.
+SPLIT_JUMP = 0.01
 
 
 @dataclass
@@ -51,6 +54,14 @@ def _entry_day(signal_day: date, days: list[date]) -> date | None:
     return days[i] if i < len(days) else None
 
 
+def split_in_window(factor: pd.Series, start: date, end: date) -> bool:
+    """True if the factor jumps by more than SPLIT_JUMP between two days in [start, end]."""
+    w = factor.loc[(factor.index >= pd.Timestamp(start)) & (factor.index <= pd.Timestamp(end))]
+    if len(w) < 2:
+        return False
+    return bool(((w / w.shift(1)).iloc[1:] - 1.0).abs().gt(SPLIT_JUMP).any())
+
+
 def signal_level(candidate: Candidate, tickers, start: date, end: date,
                  ctx: Context) -> tuple[list[TradeResult], Counter]:
     trades: list[TradeResult] = []
@@ -74,6 +85,9 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
                         earnings=ctx.earnings)
             if isinstance(pos, Skip):
                 skips[pos.reason] += 1
+                continue
+            if split_in_window(factor, entry, pos.expiry):
+                skips["split_in_window"] += 1
                 continue
             try:
                 trade = simulate(pos, ctx.history, raw_df, ctx.fills, ctx.exit_params)

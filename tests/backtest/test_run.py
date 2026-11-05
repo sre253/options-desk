@@ -1,4 +1,4 @@
-from collections import Counter
+from collections import Counter, namedtuple
 from datetime import date, timedelta
 
 import pandas as pd
@@ -35,11 +35,16 @@ def make_ctx(days=10, tickers=("AAA",)):
 
 
 CAND = Candidate("s", (), (("buffer_atr", 0), ("dte", 38)))
+FakePos = namedtuple("FakePos", "tag entry_day expiry")
+
+
+def fake_pos(e):
+    return FakePos("pos", e, e + timedelta(days=3))
 
 
 def patch(monkeypatch, signals, builder=None, sim=None):
     monkeypatch.setattr(R, "scan", lambda df, t, c: signals)
-    monkeypatch.setattr(R, "build", builder or (lambda s, e, *a, **k: ("pos", e)))
+    monkeypatch.setattr(R, "build", builder or (lambda s, e, *a, **k: fake_pos(e)))
     monkeypatch.setattr(R, "simulate", sim or (lambda pos, *a: trade((pos[1] - D0).days,
                                                                      (pos[1] - D0).days + 3, 5.0)))
 
@@ -54,7 +59,7 @@ def test_signal_level_no_self_stacking(monkeypatch):
 
 def test_signal_level_counts_skips(monkeypatch):
     def builder(s, e, *a, **k):
-        return Skip("no_expiry") if s.day == d(0) else ("pos", e)
+        return Skip("no_expiry") if s.day == d(0) else fake_pos(e)
 
     def sim(pos, *a):
         if pos[1] == d(5):
@@ -159,3 +164,26 @@ def test_signal_level_missing_entry_bar_is_its_own_skip(monkeypatch):
     patch(monkeypatch, [sig(d(0))], sim=sim)
     trades, skips = R.signal_level(CAND, ["AAA"], d(0), d(9), make_ctx())
     assert trades == [] and skips == Counter(no_entry_bar=1)
+
+
+def test_split_in_window_skips_entry():
+    ctx = make_ctx(days=14)
+    idx = ctx.factors["AAA"].index
+    # 2:1 split effective d(6): raw = 2 x adjusted before it, 1 x after.
+    ctx.factors["AAA"] = pd.Series([2.0 if ts < pd.Timestamp(d(6)) else 1.0 for ts in idx], index=idx)
+    assert R.split_in_window(ctx.factors["AAA"], d(4), d(8))
+    assert not R.split_in_window(ctx.factors["AAA"], d(6), d(12))
+    assert not R.split_in_window(ctx.factors["AAA"], d(0), d(5))
+    small = pd.Series([1.0 if ts < pd.Timestamp(d(6)) else 1.009 for ts in idx], index=idx)
+    assert not R.split_in_window(small, d(0), d(12))  # an ordinary dividend drift
+
+
+def test_signal_level_skips_split_in_window(monkeypatch):
+    ctx = make_ctx(days=14)
+    idx = ctx.factors["AAA"].index
+    ctx.factors["AAA"] = pd.Series([2.0 if ts < pd.Timestamp(d(6)) else 1.0 for ts in idx], index=idx)
+    # entries d1 (window d1..d4: clean), d5 (d5..d8: split on d6), d9 (clean)
+    patch(monkeypatch, [sig(d(0)), sig(d(4)), sig(d(8))])
+    trades, skips = R.signal_level(CAND, ["AAA"], d(0), d(13), ctx)
+    assert [t.entry_day for t in trades] == [d(1), d(9)]
+    assert skips == Counter(split_in_window=1)
