@@ -1,0 +1,134 @@
+import json
+from datetime import date
+
+import pytest
+
+from desk.backtest.metrics import Metrics
+from desk.backtest.proof import (
+    HeldOutAlreadyRun, Ledger, combined_trim, final_pass, guard_held_out,
+    in_sample_pass, select_for_held_out, structure_of, STRUCTURE_OF)
+from desk.backtest.report import ReportRow, write_report
+from desk.backtest.run import PortfolioResult
+from desk.setups.candidates import Candidate
+from desk.setups.registry import SETUPS
+
+
+def M(n=30, wr=0.7, pnl=100.0, y=None, exp=None):
+    y = {2024: 50.0, 2025: 50.0} if y is None else y
+    return Metrics(n, int(n * wr), wr, pnl, y, pnl / n if exp is None else exp, 5.0, -5.0, -20.0)
+
+
+def PR(ks=None):
+    return PortfolioResult(500.0, 500.0, 0.0, ks, 1, {})
+
+
+def C(setup="double_bottom", filters=("trend",), **p):
+    return Candidate(setup, tuple(filters), tuple(sorted(p.items())))
+
+
+def test_structure_of_covers_registry():
+    assert set(STRUCTURE_OF) == set(SETUPS)
+    assert structure_of("breakdown") == "put_debit"
+
+
+def test_in_sample_reasons_exact():
+    ok, r = in_sample_pass(M(), "credit")
+    assert ok and r == []
+    ok, r = in_sample_pass(M(n=19, wr=0.5, pnl=-1.0, y={2024: -1.0}), "credit")
+    assert not ok and r == ["few_trades", "win_rate", "pnl", "pnl_2024", "pnl_2025"]
+    ok, r = in_sample_pass(M(wr=0.5), "debit")
+    assert ok
+    ok, r = in_sample_pass(M(wr=0.64), "credit")
+    assert r == ["win_rate"]
+
+
+def test_select_one_per_setup_filters():
+    a, b = C(x=1), C(x=2)
+    c = C(filters=("rsi",), x=1)
+    d = C("hammer_support", x=1)
+    bad = C(x=3)
+    res = [(a, M(exp=1.0), "credit"), (b, M(exp=2.0), "credit"),
+           (c, M(exp=0.5), "credit"), (d, M(exp=0.1), "credit"),
+           (bad, M(n=5, exp=9.0), "credit")]
+    got = select_for_held_out(res)
+    assert {x.id for x in got} == {b.id, c.id, d.id}
+    # tie goes to lower id
+    t1, t2 = C(x=10), C(x=11)
+    got = select_for_held_out([(t1, M(exp=1.0), "credit"), (t2, M(exp=1.0), "credit")])
+    assert [g.id for g in got] == [min(t1.id, t2.id)]
+
+
+def test_final_pass_insufficient_evidence_when_ho_under_10():
+    ok, r = final_pass(M(n=40), M(n=9), PR(), "credit")
+    assert not ok and r == ["insufficient_evidence"]
+    ok, r = final_pass(M(n=29), M(n=10), PR(), "credit")
+    assert not ok and r == ["few_trades"]
+    ok, r = final_pass(M(n=40), M(n=10), PR(), "credit")
+    assert ok and r == []
+
+
+def test_final_pass_requires_no_kill_switch():
+    ok, r = final_pass(M(n=40), M(n=12), PR(date(2026, 3, 1)), "credit")
+    assert not ok and r == ["kill_switch"]
+    ok, r = final_pass(M(n=40), M(n=12, wr=0.5, pnl=-1.0), PR(), "credit")
+    assert r == ["win_rate", "pnl"]
+
+
+def test_combined_trim_drops_weakest_until_ok():
+    a, b, c = C(x=1), C(x=2), C(x=3)
+
+    class T:
+        def __init__(self, cid): self.candidate_id = cid
+
+    def run(trades):
+        ids = {t.candidate_id for t in trades}
+        return PR(date(2026, 1, 1) if len(ids) > 1 else None)
+
+    passers = [(a, [T(a.id)], 3.0), (b, [T(b.id)], 1.0), (c, [T(c.id)], 2.0)]
+    assert [x.id for x in combined_trim(passers, run)] == [a.id]
+    assert combined_trim(passers, lambda t: PR()) == [a, b, c]
+    assert combined_trim(passers, lambda t: PR(date(2026, 1, 1))) == []
+
+
+def test_held_out_second_run_refused(tmp_path):
+    led = Ledger(tmp_path / "ledger.jsonl")
+    assert not led.held_out_done()
+    guard_held_out(led, None)
+    led.mark_held_out(["a"], None)
+    assert led.held_out_done()
+    with pytest.raises(HeldOutAlreadyRun):
+        guard_held_out(led, None)
+    guard_held_out(led, "bug fix in fills")
+    led.mark_held_out(["a"], "bug fix in fills")
+    lines = [json.loads(x) for x in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert any(l["stage"] == "held_out_run" and l["rerun_reason"] == "bug fix in fills"
+               for l in lines)
+    assert Ledger(tmp_path / "ledger.jsonl").held_out_done()
+
+
+def test_ledger_record(tmp_path):
+    led = Ledger(tmp_path / "l.jsonl")
+    c = C(x=1)
+    led.record("in_sample", c, M(), True, [], note="n")
+    led.record("in_sample", c, None, False, ["few_trades"])
+    l = [json.loads(x) for x in (tmp_path / "l.jsonl").read_text().splitlines()]
+    assert l[0]["candidate_id"] == c.id and l[0]["metrics"]["n"] == 30
+    assert l[1]["metrics"] is None and l[1]["reasons"] == ["few_trades"]
+    assert l[0]["ts"].endswith("+00:00") and l[0]["params"] == {"x": 1}
+
+
+def test_report_has_row_per_candidate_and_header(tmp_path):
+    rows = [
+        ReportRow(C(x=1), "put_credit", M(n=25, wr=0.72, pnl=123.4), M(n=12, wr=0.75, pnl=40.0),
+                  0.1234, "PASS"),
+        ReportRow(C("range_condor", x=2), "iron_condor", M(n=21), None, None, "FAIL: win_rate"),
+    ]
+    p = tmp_path / "r.md"
+    write_report(p, rows, {"fee_per_contract": 0.03, "fills": "mid"})
+    t = p.read_text()
+    assert "2024-02-01" in t and "2026-10-31" in t and "0.03" in t and "mid" in t
+    assert "Candidates tried: 2" in t
+    body = [l for l in t.splitlines() if l.startswith("| ") and "double_bottom" in l or "range_condor" in l and l.startswith("| ")]
+    assert len(body) == 2
+    assert "| 72% | $123 |" in t and "12.3%" in t
+    assert "—" in body[1] and "FAIL: win_rate" in t
