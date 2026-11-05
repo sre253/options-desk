@@ -275,11 +275,14 @@ sqlite3, pytest. The existing `requests` / `AlpacaClient` is used for Alpaca dat
     | `death_cross` | bear / call_credit | ceiling = nearest ≥2-touch resistance above close |
 
     Grids (the complete list; nothing else is tuned):
-    - Multi-touch setups: `near_atr ∈ {0.5, 1.5}`, `bounce_atr ∈ {2, 4}`
-    - Range setups: `range_bars ∈ {40, 60}`, `min_height_atr ∈ {3, 5}`
-    - All others: a single fixed point
-    - Every setup also takes `dte ∈ {30, 45}` and `buffer_atr ∈ {0, 0.5}`. These are construction
-      params, passed through to Task 6.
+    - Multi-touch setups (double/triple bottom/top): `near_atr ∈ {0.5, 1.5}`, with `bounce_atr = 3` fixed
+    - Range setups: `range_bars ∈ {40, 60}`, with `min_height_atr = 4` fixed
+    - All other detector params: a single fixed point
+    - Every setup also takes `buffer_atr ∈ {0, 0.5}`. This is a construction param, passed through to
+      Task 6.
+    - `dte` is fixed per structure: credit structures 38, debit structures 30. These are also passed
+      through to Task 6.
+    - The total is `4·2·2·7 + 3·2·2·7 + 9·2·7 = 322` candidates, which fits under the cap of 400.
   - `FILTERS: dict[str, Callable[[pd.DataFrame, int, str], bool]]` (frame, i, direction). The names:
     - `trend`: bull needs `sma50 > sma200`; bear the reverse; neutral always passes.
     - `macd`: bull needs `macd > macd_signal`; bear the reverse.
@@ -301,8 +304,7 @@ sqlite3, pytest. The existing `requests` / `AlpacaClient` is used for Alpaca dat
   - `test_each_setup_fires_on_its_fixture`: one hand-built frame per pattern family, reusing the Task 3
     fixtures. Assert the structure and level fields per the table.
   - `test_filters_block_wrong_direction`
-  - `test_enumeration_count_and_cap`: the count is deterministic and ≤ 400, and `max_candidates=10`
-    raises.
+  - `test_enumeration_count_and_cap`: the count is exactly 322, and `max_candidates=10` raises.
   - `test_candidate_id_stable`: the same candidate gives the same id across runs, and the id is
     independent of dict ordering.
   - `test_no_lookahead_truncation_invariance`: on a 600-bar seeded random walk (`numpy.random.default_rng(7)`),
