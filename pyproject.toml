@@ -14,6 +14,12 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+backtest = [
+  "pandas>=2.2",
+  "numpy>=1.26",
+  "mplfinance>=0.12.10b0",
+  "yfinance>=0.2.40",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
