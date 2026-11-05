@@ -1,0 +1,130 @@
+from collections import Counter
+from datetime import date, timedelta
+
+import pandas as pd
+
+from desk.backtest import run as R
+from desk.backtest.construct import Skip
+from desk.backtest.metrics import summarize
+from desk.backtest.simulate import TradeResult
+from desk.setups.candidates import Candidate
+from desk.setups.signal import Signal
+
+D0 = date(2026, 3, 2)
+
+
+def d(n):
+    return D0 + timedelta(days=n)
+
+
+def trade(entry, exit_, pnl, ticker="AAA", max_loss=70.0, marks=(), cid="c"):
+    return TradeResult(ticker, cid, "put_credit", d(entry), d(exit_), "target", pnl, max_loss,
+                       tuple((d(k), v) for k, v in marks))
+
+
+def sig(day, ticker="AAA"):
+    return Signal(ticker, day, "s", "bull", "put_credit", None, None, None, None, None, 1.0, "")
+
+
+def make_ctx(days=10, tickers=("AAA",)):
+    idx = pd.DatetimeIndex([pd.Timestamp(d(i)) for i in range(days)])
+    frame = pd.DataFrame({"close": 1.0}, index=idx)
+    f = pd.Series(1.0, index=idx)
+    return R.Context(None, None, None, {}, {t: frame for t in tickers},
+                     {t: frame for t in tickers}, {t: f for t in tickers})
+
+
+CAND = Candidate("s", (), (("buffer_atr", 0), ("dte", 38)))
+
+
+def patch(monkeypatch, signals, builder=None, sim=None):
+    monkeypatch.setattr(R, "scan", lambda df, t, c: signals)
+    monkeypatch.setattr(R, "build", builder or (lambda s, e, *a, **k: ("pos", e)))
+    monkeypatch.setattr(R, "simulate", sim or (lambda pos, *a: trade((pos[1] - D0).days,
+                                                                     (pos[1] - D0).days + 3, 5.0)))
+
+
+def test_signal_level_no_self_stacking(monkeypatch):
+    # signals day 0 (entry 1, exit 4), day 2 (entry 3: still open), day 4 (entry 5: ok)
+    patch(monkeypatch, [sig(d(0)), sig(d(2)), sig(d(4))])
+    trades, skips = R.signal_level(CAND, ["AAA"], d(0), d(9), make_ctx())
+    assert [t.entry_day for t in trades] == [d(1), d(5)]
+    assert not skips
+
+
+def test_signal_level_counts_skips(monkeypatch):
+    def builder(s, e, *a, **k):
+        return Skip("no_expiry") if s.day == d(0) else ("pos", e)
+
+    def sim(pos, *a):
+        if pos[1] == d(5):
+            raise ValueError("no days")
+        return trade((pos[1] - D0).days, (pos[1] - D0).days + 1, 1.0)
+
+    patch(monkeypatch, [sig(d(0)), sig(d(2)), sig(d(4)), sig(d(9))], builder, sim)
+    trades, skips = R.signal_level(CAND, ["AAA"], d(0), d(9), make_ctx())
+    assert len(trades) == 1
+    assert skips == Counter(no_expiry=1, no_days_after_entry=2)
+
+
+def test_signal_level_scan_memoized_across_construction_params(monkeypatch):
+    calls = []
+    monkeypatch.setattr(R, "scan", lambda df, t, c: calls.append(c) or [])
+    ctx = make_ctx()
+    c2 = Candidate("s", (), (("buffer_atr", 0.5), ("dte", 30)))
+    R.signal_level(CAND, ["AAA"], d(0), d(9), ctx)
+    R.signal_level(c2, ["AAA"], d(0), d(9), ctx)
+    assert len(calls) == 1
+    R.signal_level(Candidate("s", (), (("buffer_atr", 0), ("dte", 38), ("x", 1))),
+                   ["AAA"], d(0), d(9), ctx)
+    assert len(calls) == 2
+
+
+def test_portfolio_blocks_over_open_risk():
+    ts = [trade(0, 5, 10, "A"), trade(0, 5, 10, "B"), trade(0, 5, 10, "C")]
+    r = R.portfolio(ts)
+    assert r.taken == 2
+    assert r.blocked == Counter(open_risk_cap=1)
+    assert r.final_equity == 520.0
+
+
+def test_portfolio_daily_loss_blocks_rest_of_day():
+    ts = [trade(0, 1, -75.0, "A", max_loss=75.0, marks=[(1, -75.0)]),
+          trade(1, 3, 5.0, "B", max_loss=10.0),
+          trade(2, 3, 5.0, "C", max_loss=10.0)]
+    r = R.portfolio(ts)
+    assert r.blocked == Counter(daily_loss_limit=1)
+    assert r.taken == 2
+
+
+def test_portfolio_open_mark_counts_toward_daily_loss():
+    ts = [trade(0, 5, -75.0, "A", max_loss=75.0, marks=[(1, -75.0)]),
+          trade(1, 3, 5.0, "B", max_loss=10.0)]
+    r = R.portfolio(ts)
+    assert r.blocked == Counter(daily_loss_limit=1)
+
+
+def test_portfolio_kill_switch_trips_and_stays():
+    def t(e, x, pnl, tk, ml=50.0):
+        return trade(e, x, pnl, tk, max_loss=ml)
+
+    ts = [t(0, 1, -60.0, "A"), t(2, 3, -60.0, "B"), t(4, 5, -60.0, "C"),
+          t(6, 7, 100.0, "D"), t(8, 9, 1.0, "E")]
+    r = R.portfolio(ts)
+    assert r.kill_switch_day == d(6)  # equity 320 <= 0.75 * 500
+    assert r.taken == 3
+    assert r.blocked["kill_switch"] == 2  # D, and E even though nothing recovered
+    assert r.peak_equity == 500.0
+    assert r.final_equity == 320.0
+    assert r.max_drawdown_frac == 180 / 500
+
+
+def test_summarize_win_is_net_positive():
+    m = summarize([trade(0, 1, 0.50), trade(1, 2, -0.01),
+                   TradeResult("A", "c", "put_credit", date(2025, 6, 1), date(2025, 6, 5),
+                               "t", 2.0, 10.0, ())])
+    assert (m.n, m.wins) == (3, 2)
+    assert m.win_rate == 2 / 3
+    assert m.pnl_by_year == {2025: 2.0, 2026: 0.49}
+    assert m.worst == -0.01 and m.avg_loss == -0.01 and m.avg_win == 1.25
+    assert summarize([]).n == 0
