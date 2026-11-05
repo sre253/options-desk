@@ -5,7 +5,8 @@ import pytest
 from desk.ta.indicators import features
 from desk.setups.candidates import Candidate, enumerate_candidates, scan
 from desk.setups.filters import FILTER_SETS, FILTERS
-from desk.setups.registry import SETUPS
+from desk.setups.registry import SETUPS, _all_levels
+from desk.ta.patterns import pivots, trading_range
 
 NAMES = {
     "double_bottom", "triple_bottom", "double_top", "triple_top", "range_condor", "range_floor",
@@ -70,11 +71,18 @@ def test_range_setups(make_df):
     fl = fires("range_floor", df, RNG, 60)
     ce = fires("range_ceiling", df, RNG, 60)
     assert fl and ce
-    for s in fl:
-        close = float(df["close"].loc[pd.Timestamp(s.day)])
-        assert (s.direction, s.structure) == ("bull", "put_credit")
-        assert close <= s.floor + (c.ceiling - c.floor) / 3 + 1.0
-    assert all((s.direction, s.structure) == ("bear", "call_credit") and s.ceiling for s in ce)
+    for sigs, lower in ((fl, True), (ce, False)):
+        for s in sigs:
+            i = df.index.get_loc(pd.Timestamp(s.day))
+            floor, ceil = trading_range(df, i, RNG)  # this signal's own range
+            close = float(df["close"].iloc[i])
+            third = (ceil.price - floor.price) / 3
+            if lower:
+                assert (s.direction, s.structure) == ("bull", "put_credit")
+                assert s.floor == pytest.approx(floor.price) and close <= floor.price + third
+            else:
+                assert (s.direction, s.structure) == ("bear", "call_credit")
+                assert s.ceiling == pytest.approx(ceil.price) and close >= ceil.price - third
 
 
 def _brk(close_last, vol_last=3e6):
@@ -87,16 +95,23 @@ def _brk(close_last, vol_last=3e6):
 def test_breakout_up_and_breakdown(make_df):
     closes, vols = _brk(113.0)
     p = {**RNG, **MT, "near_atr": 1.5}
-    s = last("breakout_up", make_df(closes, vols=vols), p)
+    n = len(closes)
+    df = make_df(closes, vols=vols)
+    s = last("breakout_up", df, p)
+    fl, ce = trading_range(df, n - 2, p)  # the range as of the prior bar
     assert (s.direction, s.structure) == ("bull", "call_debit")
-    assert s.invalid_below == pytest.approx(s.floor - 0.25 * s.atr)
-    assert s.target > s.floor
-    assert SETUPS["breakout_up"].detect(make_df(closes), len(closes) - 1, "TST", p) is None  # no volume
+    assert s.floor == pytest.approx(ce.price)
+    assert s.target == pytest.approx(ce.price + (ce.price - fl.price))
+    assert s.invalid_below == pytest.approx(ce.price - 0.25 * s.atr)
+    assert SETUPS["breakout_up"].detect(make_df(closes), n - 1, "TST", p) is None  # no volume
     closes, vols = _brk(97.0)
-    s = last("breakdown", make_df(closes, vols=vols), p)
+    df = make_df(closes, vols=vols)
+    s = last("breakdown", df, p)
+    fl, ce = trading_range(df, n - 2, p)
     assert (s.direction, s.structure) == ("bear", "put_debit")
-    assert s.invalid_above == pytest.approx(s.ceiling + 0.25 * s.atr)
-    assert s.target < s.ceiling
+    assert s.ceiling == pytest.approx(fl.price)
+    assert s.target == pytest.approx(fl.price - (ce.price - fl.price))
+    assert s.invalid_above == pytest.approx(fl.price + 0.25 * s.atr)
 
 
 def test_cup_handle(make_df):
@@ -122,6 +137,7 @@ def test_hammer_support_and_star_resistance(make_df):
     s = last("hammer_support", _candle_frame(make_df, False), {})
     assert (s.direction, s.structure) == ("bull", "put_credit")
     assert s.floor == pytest.approx(100.4, abs=0.2)
+    assert s.invalid_below == pytest.approx(s.floor - 0.5 * s.atr)
     s = last("star_resistance", _candle_frame(make_df, True), {})
     assert (s.direction, s.structure) == ("bear", "call_credit")
     assert s.ceiling == pytest.approx(230 - 100.4, abs=0.2)
@@ -146,18 +162,36 @@ def test_bollinger_setups(make_df):
 
 
 def _cross_closes():
-    t = np.arange(380)
-    base = np.interp(t, [0, 100, 300, 379], [130, 100, 100, 100])
+    t = np.arange(420)
+    base = np.interp(t, [0, 100, 220, 230, 300, 310, 419], [130, 100, 100, 106, 106, 112, 112])
     return base + 3 * np.sin(2 * np.pi * t / 29)
 
 
 def test_golden_and_death_cross(make_df):
-    gold = fires("golden_cross", make_df(_cross_closes()), {})
+    df = make_df(_cross_closes())
+    gold = fires("golden_cross", df, {})
     assert gold and (gold[0].direction, gold[0].structure) == ("bull", "put_credit")
-    assert gold[0].floor is not None and gold[0].invalid_below == pytest.approx(gold[0].floor - 0.5 * gold[0].atr)
-    dead = fires("death_cross", make_df(230 - _cross_closes()), {})
+    most_levels = 0
+    for g in gold:
+        i = df.index.get_loc(pd.Timestamp(g.day))
+        lows, _ = pivots(df, i)
+        close = float(df["close"].iloc[i])
+        levels = [l.price for l in _all_levels(df, lows, True, lambda l: l.price < close)]
+        most_levels = max(most_levels, len(set(round(x, 6) for x in levels)))
+        assert g.floor == pytest.approx(max(levels))  # highest qualifying support below close
+        assert g.floor < close
+        assert g.invalid_below == pytest.approx(g.floor - 0.5 * g.atr)
+    assert most_levels >= 2  # fixture really offers two distinct supports
+    mir = make_df(230 - _cross_closes())
+    dead = fires("death_cross", mir, {})
     assert dead and (dead[0].direction, dead[0].structure) == ("bear", "call_credit")
-    assert dead[0].ceiling is not None and dead[0].invalid_above == pytest.approx(dead[0].ceiling + 0.5 * dead[0].atr)
+    for d in dead:
+        i = mir.index.get_loc(pd.Timestamp(d.day))
+        _, highs = pivots(mir, i)
+        close = float(mir["close"].iloc[i])
+        levels = [l.price for l in _all_levels(mir, highs, False, lambda l: l.price > close)]
+        assert d.ceiling == pytest.approx(min(levels))
+        assert d.invalid_above == pytest.approx(d.ceiling + 0.5 * d.atr)
 
 
 def test_filters_block_wrong_direction(make_df):
@@ -221,27 +255,82 @@ def test_scan_applies_filters(make_df):
     assert scan(df, "TST", gold)
 
 
-def test_no_lookahead_truncation_invariance():
+RAW = ["open", "high", "low", "close", "volume"]
+
+
+def _fixture_frames(make_df):
+    """Raw OHLCV frames that make each setup fire (setup -> frames)."""
+    def raw(closes, **kw):
+        return make_df(closes, **kw)[RAW]
+
+    def brk(last_close):
+        closes, vols = _brk(last_close)
+        return raw(closes, vols=vols)
+
+    cup = path([(0, 95), (20, 100), (60, 80), (100, 99), (112, 94), (117, 95), (118, 102)])
+    cup_v = np.full(len(cup), 1e6)
+    cup_v[-1] = 3e6
+    bb = np.full(40, 100.0)
+    rng = raw(_range_closes())
+    cross = _cross_closes()
+    return {
+        "double_bottom": [raw(path([(0, 108), (30, 100.5), (40, 108), (50, 101.3), (55, 102)]))],
+        "triple_bottom": [raw(path([(0, 108), (20, 100.5), (40, 108), (60, 100.7), (80, 108), (100, 100.6), (105, 101.5)]))],
+        "double_top": [raw(path([(0, 92), (20, 99.5), (40, 92), (60, 99.3), (65, 98.5)]))],
+        "triple_top": [raw(path([(0, 92), (20, 99.5), (40, 92), (60, 99.3), (80, 92), (100, 99.4), (105, 98.5)]))],
+        "range_condor": [rng], "range_floor": [rng], "range_ceiling": [rng],
+        "breakout_up": [brk(113.0)], "breakdown": [brk(97.0)],
+        "cup_handle": [raw(cup, vols=cup_v)],
+        "hammer_support": [_candle_frame(make_df, False)[RAW]],
+        "star_resistance": [_candle_frame(make_df, True)[RAW]],
+        "bb_lower": [raw(np.append(bb[:-1], 95.0))], "bb_upper": [raw(np.append(bb[:-1], 105.0))],
+        "golden_cross": [raw(cross)], "death_cross": [raw(230 - cross)],
+    }
+
+
+def _sample_candidates():
+    """20 deterministic candidates: per setup the unfiltered, last-grid-point one (16),
+    plus 4 filtered extras."""
+    cands = enumerate_candidates()
+    base = {}
+    for c in cands:
+        if not c.filters:
+            base[c.setup] = c  # last unfiltered grid point wins
+    extras = [next(c for c in cands if c.setup == n and c.filters == f)
+              for n, f in (("double_bottom", ("rsi",)), ("range_condor", ("trend",)),
+                           ("breakout_up", ("macd",)), ("bb_lower", ("heikin_ashi",)))]
+    return list(base.values()), extras
+
+
+def _check_invariance(raw, cand, start):
+    """Returns the number of signals; asserts truncated scans match the full scan per bar."""
+    full = features(raw)
+    sigs = {s.day: s for s in scan(full, "TST", cand, start=start)}
+    for i in range(start, len(raw)):
+        got = scan(features(raw.iloc[: i + 1]), "TST", cand, start=i)
+        day = full.index[i].date()
+        assert got == ([sigs[day]] if day in sigs else []), (cand, i)
+    return len(sigs)
+
+
+def test_no_lookahead_truncation_invariance(make_df):
     rng = np.random.default_rng(7)
     c = 100 * np.exp(np.cumsum(rng.normal(0, 0.012, 600)))
     spread = rng.uniform(0.002, 0.012, 600)
     o = c * (1 + rng.normal(0, 0.004, 600))
-    df = pd.DataFrame({
+    walk = pd.DataFrame({
         "open": o, "high": np.maximum(o, c) * (1 + spread), "low": np.minimum(o, c) * (1 - spread),
         "close": c, "volume": rng.uniform(0.5e6, 3e6, 600),
     }, index=pd.bdate_range("2020-01-01", periods=600))
-    full = features(df)
-    cands = enumerate_candidates()
-    # 20 candidates: one per setup (varying filter set), plus extras for the multi-touch family
-    sample = [cands[j] for j in range(0, len(cands), 17)][:20]
-    assert len({c.setup for c in sample}) >= 10
-    total = 0
+    base, extras = _sample_candidates()
+    sample = base + extras
+    assert len(sample) == 20 and {c.setup for c in base} == NAMES
+    fixtures = _fixture_frames(make_df)
+    fired = {}
     for cand in sample:
-        full_sigs = {s.day: s for s in scan(full, "TST", cand, start=250)}
-        total += len(full_sigs)
-        for i in range(250, 600):
-            trunc = features(df.iloc[: i + 1])
-            got = scan(trunc, "TST", cand, start=i)
-            day = full.index[i].date()
-            assert got == ([full_sigs[day]] if day in full_sigs else []), (cand, i)
-    assert total > 0
+        n = _check_invariance(walk, cand, 250)  # random walk, every bar 250..599
+        for frame in fixtures[cand.setup]:  # pattern fixture, every bar after warm-up
+            n += _check_invariance(frame, cand, 20)
+        if not cand.filters:
+            fired[cand.setup] = n
+    assert all(fired[name] > 0 for name in NAMES), fired
