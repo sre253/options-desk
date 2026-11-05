@@ -3,6 +3,11 @@
 Exit checks per trading day after entry: expiry, chart invalidation, money stop,
 profit target, time exit. Prices come from option daily closes through a FillModel;
 the underlying is the raw (unadjusted) close.
+
+The per-share close value is clamped to [0, width]: a defined-risk spread can never
+cost more than its width to close, or be worth less than nothing. A leg with no bar
+on a day is priced at its last close (stale); on such a day the profit target is not
+taken, because a stale wing can fake a profit.
 """
 from __future__ import annotations
 
@@ -30,6 +35,11 @@ class TradeResult:
     pnl: float  # net dollars after all fees
     max_loss: float
     marks: tuple[tuple[date, float], ...]  # unrealised $ P&L before fees, each day incl. exit day
+    exit_stale: bool = False  # a leg had no bar on the exit day (priced at its last close)
+
+
+class MissingEntryBar(ValueError):
+    """A position leg has no option close on the entry day."""
 
 
 def _intrinsic(right: str, strike: float, spot: float) -> float:
@@ -64,7 +74,9 @@ def simulate(pos: Position, history, raw_df: pd.DataFrame, fills: FillModel,
         s = df["close"] if df is not None and len(df) else pd.Series(dtype=float)
         closes[sym] = s
         entry_px = s.get(pd.Timestamp(pos.entry_day))
-        last[sym] = float(entry_px) if entry_px is not None else 0.0
+        if entry_px is None or pd.isna(entry_px):
+            raise MissingEntryBar(f"{sym} has no close on entry day {pos.entry_day}")
+        last[sym] = float(entry_px)
 
     days = [ts for ts in raw_df.index if pos.entry_day < ts.date()]
     if not days:
@@ -81,11 +93,15 @@ def simulate(pos: Position, history, raw_df: pd.DataFrame, fills: FillModel,
         diff = pos.entry_net - net_close if is_credit else net_close - pos.entry_net
         return diff * 100
 
-    def finish(ts, reason, net_close, fees):
+    def bounded(net_close: float) -> float:
+        return min(max(net_close, 0.0), pos.width)
+
+    def finish(ts, reason, net_close, fees, stale_exit=False):
         mark = unrealised(net_close)
         marks.append((ts.date(), mark))
         return TradeResult(pos.ticker, pos.candidate_id, pos.structure, pos.entry_day, ts.date(),
-                           reason, mark - pos.entry_fees - fees, pos.max_loss, tuple(marks))
+                           reason, mark - pos.entry_fees - fees, pos.max_loss, tuple(marks),
+                           stale_exit)
 
     for ts in days:
         spot = float(raw_df.close.loc[ts])
@@ -104,10 +120,12 @@ def simulate(pos: Position, history, raw_df: pd.DataFrame, fills: FillModel,
         if ts == expiry_day:
             intrinsic = _net_close_cost(pos, lambda leg, _c: _intrinsic(leg.right, leg.strike, spot))
             net = intrinsic if is_credit else -intrinsic
-            return finish(ts, "expiry", net, 0.0)
+            return finish(ts, "expiry", bounded(net), 0.0)
 
         cost = _net_close_cost(pos, priced)  # sells bought back minus buys sold
-        net_close = cost if is_credit else -cost  # credit: cost to close; debit: spread value
+        # credit: cost to close; debit: spread value. Either way within [0, width].
+        net_close = bounded(cost if is_credit else -cost)
+        any_stale = any(stale.values())
         marks_now = unrealised(net_close)
 
         reason = None
@@ -118,19 +136,19 @@ def simulate(pos: Position, history, raw_df: pd.DataFrame, fills: FillModel,
             reason = "stop"
         elif not is_credit and net_close <= p["debit_stop_frac"] * pos.entry_net:
             reason = "stop"
-        elif is_credit and net_close <= p["tp_frac"] * pos.entry_net:
+        elif not any_stale and is_credit and net_close <= p["tp_frac"] * pos.entry_net:
             reason = "target"
-        elif (not is_credit and pos.target_raw is not None
+        elif (not any_stale and not is_credit and pos.target_raw is not None
               and (spot <= pos.target_raw if pos.structure == BEAR_DEBIT else spot >= pos.target_raw)):
             reason = "target"
         elif (pos.expiry - ts.date()).days <= p["time_exit_days"]:
             reason = "time_exit"
 
         if reason:
-            return finish(ts, reason, net_close, closing_fees)
+            return finish(ts, reason, net_close, closing_fees, any_stale)
         marks.append((ts.date(), marks_now))
 
     # Data ran out before any exit fired: close at the last day's prices.
     ts = days[-1]
     marks.pop()
-    return finish(ts, "data_end", net_close, closing_fees)
+    return finish(ts, "data_end", net_close, closing_fees, any_stale)

@@ -139,3 +139,158 @@ def test_marks_cover_every_day_and_end_at_pnl_before_fees():
     assert r.marks[0][1] == pytest.approx(10.0)
     assert r.marks[-1][1] == pytest.approx(30.0)
     assert r.pnl == pytest.approx(30.0 - 0.06 - 0.06)
+
+
+# ---- bounds: close value clamped to [0, width]; stale days never take profit ----------
+def iron_condor(**kw):
+    base = dict(ticker="XYZ", candidate_id="c", structure="iron_condor",
+                legs=(LegSpec(SP, "sell", "put", 100.0), LegSpec(LP, "buy", "put", 95.0),
+                      LegSpec(SC, "sell", "call", 110.0), LegSpec(LC, "buy", "call", 115.0)),
+                expiry=EXPIRY, entry_day=ENTRY, entry_net=1.5, width=5.0, max_loss=350.0,
+                max_gain=150.0, invalid_below_raw=None, invalid_above_raw=None, target_raw=None,
+                entry_fees=0.0)
+    base.update(kw)
+    return Position(**base)
+
+
+def test_stale_long_wing_cannot_take_target_or_exceed_max_gain():
+    # Short put falls to 0.20 (fresh); the long wing has no bar after entry (stale at 0.50).
+    # Unclamped cost to close = 0.20 - 0.50 = -0.30, a fake +$130 on a $100 max gain.
+    h = FakeHistory({SP: {ENTRY: 1.5, D[0]: 0.2, D[1]: 0.2}, LP: {ENTRY: 0.5}})
+    r = simulate(put_credit(), h, raw({d: 105.0 for d in D[:2]}), NOFEE, {"time_exit_days": 0})
+    assert r.exit_reason == "data_end"  # not "target": every day had a stale leg
+    assert r.exit_stale
+    assert r.pnl <= put_credit().max_gain + 1e-9
+    assert all(m <= put_credit().max_gain + 1e-9 for _, m in r.marks)
+
+
+def test_target_taken_once_legs_are_fresh_again():
+    h = FakeHistory({SP: {ENTRY: 1.5, D[0]: 0.2, D[1]: 0.3}, LP: {ENTRY: 0.5, D[1]: 0.1}})
+    r = simulate(put_credit(), h, raw({d: 105.0 for d in D[:3]}), NOFEE, {"time_exit_days": 0})
+    assert (r.exit_day, r.exit_reason, r.exit_stale) == (D[1], "target", False)
+    assert r.pnl == pytest.approx((1.0 - 0.2) * 100)
+
+
+def test_stale_day_still_exits_on_stop_and_invalidation():
+    h = FakeHistory({SP: {ENTRY: 1.5, D[0]: 3.0}, LP: {ENTRY: 0.5}})
+    r = simulate(put_credit(), h, raw({D[0]: 101.0, D[1]: 101.0}), NOFEE)
+    assert (r.exit_reason, r.exit_stale) == ("stop", True)  # cost 3.0 - 0.5 = 2.5 >= 2.0
+    h2 = FakeHistory({SP: {ENTRY: 1.5}, LP: {ENTRY: 0.5}})
+    r2 = simulate(put_credit(), h2, raw({D[0]: 89.0}), NOFEE)
+    assert (r2.exit_reason, r2.exit_stale) == ("invalidation", True)
+
+
+def test_debit_value_never_exceeds_width():
+    # Long 110 call marks 8.00, short 115 call stale at 1.00: unclamped value 7 > width 5.
+    h = FakeHistory({SC: {ENTRY: 3.0, D[0]: 8.0, D[1]: 8.0}, LC: {ENTRY: 1.0}})
+    pos = call_debit(target_raw=None)
+    r = simulate(pos, h, raw({d: 120.0 for d in D[:2]}), NOFEE, {"time_exit_days": 0})
+    assert r.exit_reason == "data_end"
+    assert r.pnl == pytest.approx((5.0 - 2.0) * 100) == pos.max_gain
+    assert all(m <= pos.max_gain + 1e-9 for _, m in r.marks)
+
+
+def test_debit_stale_day_skips_spot_target():
+    h = FakeHistory({SC: {ENTRY: 3.0, D[1]: 4.0}, LC: {ENTRY: 1.0, D[0]: 1.0, D[1]: 1.0}})
+    r = simulate(call_debit(), h, raw({D[0]: 114.5, D[1]: 114.5}), NOFEE)
+    assert (r.exit_day, r.exit_reason) == (D[1], "target")  # D[0]: long leg stale
+
+
+def test_credit_value_never_negative_for_condor():
+    h = FakeHistory({SP: {ENTRY: 1.0, D[0]: 0.05}, LP: {ENTRY: 0.4},
+                     SC: {ENTRY: 1.2, D[0]: 0.05}, LC: {ENTRY: 0.3}})
+    pos = iron_condor()
+    r = simulate(pos, h, raw({D[0]: 105.0}), NOFEE, {"time_exit_days": 0})
+    assert r.pnl <= pos.max_gain + 1e-9
+
+
+def test_iron_condor_expiry_spot_above_call_wing():
+    fri = date(2026, 3, 27)
+    h = FakeHistory({SP: {ENTRY: 1.0}, LP: {ENTRY: 0.4}, SC: {ENTRY: 1.2}, LC: {ENTRY: 0.3}})
+    fills = FillModel(fee_per_contract=0.03)
+    pos = iron_condor(entry_fees=fills.fees(4))
+    r = simulate(pos, h, raw({fri: 120.0, date(2026, 3, 30): 121.0}), fills, {"time_exit_days": 0})
+    assert (r.exit_day, r.exit_reason) == (fri, "expiry")
+    # calls 110/115 fully in the money: cost 5 = width; puts worthless. No closing fees.
+    assert r.pnl == pytest.approx(-(5.0 - 1.5) * 100 - 0.12)
+    assert r.pnl == pytest.approx(-pos.max_loss - pos.entry_fees)
+
+
+def test_call_debit_expiry_settlement():
+    fri = date(2026, 3, 27)
+    h = FakeHistory({SC: {ENTRY: 3.0}, LC: {ENTRY: 1.0}})
+    pos = call_debit(target_raw=None)
+    after = date(2026, 3, 30)
+    r = simulate(pos, h, raw({fri: 113.0, after: 113.0}), NOFEE, {"time_exit_days": 0})
+    assert (r.exit_day, r.exit_reason) == (fri, "expiry")
+    assert r.pnl == pytest.approx((3.0 - 2.0) * 100)  # long 110 worth 3, short 115 worthless
+    r2 = simulate(pos, h, raw({fri: 130.0, after: 130.0}), NOFEE, {"time_exit_days": 0})
+    assert r2.pnl == pytest.approx(pos.max_gain)  # capped at width
+    r3 = simulate(pos, h, raw({fri: 100.0, after: 100.0}), NOFEE, {"time_exit_days": 0})
+    assert r3.pnl == pytest.approx(-pos.max_loss)
+
+
+def test_missing_entry_close_raises():
+    h = FakeHistory({SP: {ENTRY: 1.5, D[0]: 1.2}, LP: {D[0]: 0.4}})
+    with pytest.raises(ValueError, match="entry day"):
+        simulate(put_credit(), h, raw({D[0]: 105.0}), NOFEE)
+
+
+def _random_case(rng):
+    structure = rng.choice(["put_credit", "call_credit", "iron_condor", "call_debit", "put_debit"])
+    width = rng.choice([1.0, 2.5, 5.0])
+    entry_net = round(rng.uniform(0.1, width - 0.05), 2)
+    if structure == "put_credit":
+        legs = (LegSpec(SP, "sell", "put", 100.0), LegSpec(LP, "buy", "put", 100.0 - width))
+    elif structure == "call_credit":
+        legs = (LegSpec(SC, "sell", "call", 110.0), LegSpec(LC, "buy", "call", 110.0 + width))
+    elif structure == "iron_condor":
+        legs = (LegSpec(SP, "sell", "put", 100.0), LegSpec(LP, "buy", "put", 100.0 - width),
+                LegSpec(SC, "sell", "call", 110.0), LegSpec(LC, "buy", "call", 110.0 + width))
+    elif structure == "call_debit":
+        legs = (LegSpec(SC, "buy", "call", 110.0), LegSpec(LC, "sell", "call", 110.0 + width))
+    else:
+        legs = (LegSpec(SP, "buy", "put", 100.0), LegSpec(LP, "sell", "put", 100.0 - width))
+    credit = structure in ("put_credit", "call_credit", "iron_condor")
+    fills = FillModel(fee_per_contract=rng.choice([0.0, 0.03, 0.515]))
+    pos = Position(
+        ticker="XYZ", candidate_id="c", structure=structure, legs=legs, expiry=EXPIRY,
+        entry_day=ENTRY, entry_net=entry_net, width=width,
+        max_loss=((width - entry_net) if credit else entry_net) * 100,
+        max_gain=(entry_net if credit else (width - entry_net)) * 100,
+        invalid_below_raw=rng.choice([None, 90.0]), invalid_above_raw=rng.choice([None, 125.0]),
+        target_raw=None if credit else rng.choice([None, 95.0, 118.0]),
+        entry_fees=fills.fees(len(legs)))
+    days = [ts.date() for ts in pd.bdate_range(date(2026, 3, 3), date(2026, 4, 3))]
+    n_days = rng.randint(1, len(days))
+    spot, closes = 105.0, {}
+    for day in days[:n_days]:
+        spot *= 1 + rng.gauss(0, 0.03)
+        closes[day] = spot
+    bars = {}
+    for leg in legs:
+        px, ser = rng.uniform(0.01, 6.0), {ENTRY: 0.0}
+        ser[ENTRY] = round(px, 2)
+        for day in days[:n_days]:
+            px = max(0.0, px * (1 + rng.gauss(0, 0.4)))
+            if rng.random() < 0.6:  # 40% of days stale per leg
+                ser[day] = round(px, 2)
+        bars[leg.symbol] = ser
+    params = {"time_exit_days": rng.choice([0, 7]), "tp_frac": rng.choice([0.3, 0.5]),
+              "stop_mult": rng.choice([1.5, 2.0, 3.0])}
+    return pos, FakeHistory(bars), raw(closes), fills, params
+
+
+def test_pnl_always_within_defined_risk_bounds():
+    import random
+    rng = random.Random(20261105)
+    reasons = set()
+    for _ in range(400):
+        pos, h, raw_df, fills, params = _random_case(rng)
+        r = simulate(pos, h, raw_df, fills, params)
+        reasons.add(r.exit_reason)
+        closing = fills.fees(len(pos.legs))
+        lo = -(pos.max_loss + pos.entry_fees + closing) - 1e-6
+        assert lo <= r.pnl <= pos.max_gain + 1e-6, (pos.structure, r)
+        assert all(-pos.max_loss - 1e-6 <= m <= pos.max_gain + 1e-6 for _, m in r.marks)
+    assert {"expiry", "stop", "target", "data_end"} <= reasons

@@ -11,7 +11,7 @@ import pandas as pd
 
 from desk import risk
 from desk.backtest.construct import Skip, build
-from desk.backtest.simulate import TradeResult, simulate
+from desk.backtest.simulate import MissingEntryBar, TradeResult, simulate
 from desk.setups.candidates import Candidate, scan
 
 # Construction-only params: they do not change which signals the detector emits.
@@ -77,6 +77,9 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
                 continue
             try:
                 trade = simulate(pos, ctx.history, raw_df, ctx.fills, ctx.exit_params)
+            except MissingEntryBar:
+                skips["no_entry_bar"] += 1
+                continue
             except ValueError:
                 skips["no_days_after_entry"] += 1
                 continue

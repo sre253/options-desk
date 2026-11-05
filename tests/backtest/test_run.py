@@ -148,3 +148,14 @@ def test_signal_level_excludes_entries_outside_window(monkeypatch):
     trades, skips = R.signal_level(CAND, ["AAA"], d(2), d(6), make_ctx())
     assert [t.entry_day for t in trades] == [d(5)]
     assert not skips
+
+
+def test_signal_level_missing_entry_bar_is_its_own_skip(monkeypatch):
+    from desk.backtest.simulate import MissingEntryBar
+
+    def sim(pos, *a):
+        raise MissingEntryBar("no close")
+
+    patch(monkeypatch, [sig(d(0))], sim=sim)
+    trades, skips = R.signal_level(CAND, ["AAA"], d(0), d(9), make_ctx())
+    assert trades == [] and skips == Counter(no_entry_bar=1)
