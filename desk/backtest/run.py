@@ -1,6 +1,7 @@
 """Signal-level runner and the $500 portfolio replay through the real risk gate."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
@@ -27,6 +28,14 @@ class Context:
     raw_frames: dict[str, pd.DataFrame]
     factors: dict[str, pd.Series]
     _scan_cache: dict = field(default_factory=dict, init=False, repr=False)
+    _entry_days: dict = field(default_factory=dict, init=False, repr=False)
+
+    def entry_days(self, ticker: str) -> list[date]:
+        """Sorted dates present in both the raw frame and the factor series."""
+        if ticker not in self._entry_days:
+            both = self.raw_frames[ticker].index.intersection(self.factors[ticker].index)
+            self._entry_days[ticker] = sorted(ts.date() for ts in both)
+        return self._entry_days[ticker]
 
     def signals(self, ticker: str, candidate: Candidate):
         detector_params = tuple(sorted((k, v) for k, v in candidate.params
@@ -37,11 +46,9 @@ class Context:
         return self._scan_cache[key]
 
 
-def _entry_day(signal_day: date, raw_df: pd.DataFrame, factor: pd.Series) -> date | None:
-    for ts in raw_df.index:
-        if ts.date() > signal_day and ts in factor.index:
-            return ts.date()
-    return None
+def _entry_day(signal_day: date, days: list[date]) -> date | None:
+    i = bisect_right(days, signal_day)
+    return days[i] if i < len(days) else None
 
 
 def signal_level(candidate: Candidate, tickers, start: date, end: date,
@@ -51,9 +58,10 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
     params = dict(candidate.params) | {"candidate_id": candidate.id}
     for ticker in tickers:
         raw_df, factor = ctx.raw_frames[ticker], ctx.factors[ticker]
+        days = ctx.entry_days(ticker)
         busy_until: date | None = None
         for sig in ctx.signals(ticker, candidate):
-            entry = _entry_day(sig.day, raw_df, factor)
+            entry = _entry_day(sig.day, days)
             if entry is None:
                 if start <= sig.day <= end:
                     skips["no_days_after_entry"] += 1
@@ -106,6 +114,10 @@ def portfolio(trades: list[TradeResult], start_equity: float = 500.0) -> Portfol
             equity += t.pnl
             realized_today += t.pnl
         peak = max(peak, equity)
+        if kill_day is None:
+            mtm_now = equity + sum(marks[id(o)].get(day, 0.0) for o in open_trades)
+            if mtm_now <= risk.KILL_SWITCH_FRAC * peak:
+                kill_day = day
         for t in entries.get(day, []):
             open_marks = sum(marks[id(o)].get(day, 0.0) for o in open_trades)
             decision = risk.check(
@@ -118,7 +130,7 @@ def portfolio(trades: list[TradeResult], start_equity: float = 500.0) -> Portfol
             if kill_day is not None and "kill_switch" not in reasons:
                 reasons.append("kill_switch")
             if "kill_switch" in reasons and kill_day is None:
-                kill_day = day
+                kill_day = day  # unreachable in practice: the daily check trips first
             if reasons:
                 blocked.update(reasons)
             else:

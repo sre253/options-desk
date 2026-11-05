@@ -91,10 +91,11 @@ def test_portfolio_blocks_over_open_risk():
 def test_portfolio_daily_loss_blocks_rest_of_day():
     ts = [trade(0, 1, -75.0, "A", max_loss=75.0, marks=[(1, -75.0)]),
           trade(1, 3, 5.0, "B", max_loss=10.0),
-          trade(2, 3, 5.0, "C", max_loss=10.0)]
+          trade(1, 3, 5.0, "C", max_loss=10.0),
+          trade(2, 3, 5.0, "D", max_loss=10.0)]
     r = R.portfolio(ts)
-    assert r.blocked == Counter(daily_loss_limit=1)
-    assert r.taken == 2
+    assert r.blocked == Counter(daily_loss_limit=2)  # B and C, both on the loss day
+    assert r.taken == 2  # A, and D the next day
 
 
 def test_portfolio_open_mark_counts_toward_daily_loss():
@@ -111,7 +112,7 @@ def test_portfolio_kill_switch_trips_and_stays():
     ts = [t(0, 1, -60.0, "A"), t(2, 3, -60.0, "B"), t(4, 5, -60.0, "C"),
           t(6, 7, 100.0, "D"), t(8, 9, 1.0, "E")]
     r = R.portfolio(ts)
-    assert r.kill_switch_day == d(6)  # equity 320 <= 0.75 * 500
+    assert r.kill_switch_day == d(5)  # equity 320 <= 0.75 * 500 once C settles
     assert r.taken == 3
     assert r.blocked["kill_switch"] == 2  # D, and E even though nothing recovered
     assert r.peak_equity == 500.0
@@ -128,3 +129,22 @@ def test_summarize_win_is_net_positive():
     assert m.pnl_by_year == {2025: 2.0, 2026: 0.49}
     assert m.worst == -0.01 and m.avg_loss == -0.01 and m.avg_win == 1.25
     assert summarize([]).n == 0
+
+
+def test_kill_switch_detected_without_later_entry():
+    r = R.portfolio([trade(0, 5, -50.0, "A", max_loss=50.0, marks=[(1, -130.0)])])
+    assert r.kill_switch_day == d(1)  # 500 - 130 = 370 <= 375, no further entries
+    assert r.taken == 1
+
+
+def test_portfolio_blocks_duplicate_underlying():
+    r = R.portfolio([trade(0, 5, 1.0, "A", max_loss=20.0), trade(1, 3, 1.0, "A", max_loss=20.0)])
+    assert r.taken == 1
+    assert r.blocked == Counter(duplicate_underlying=1)
+
+
+def test_signal_level_excludes_entries_outside_window(monkeypatch):
+    patch(monkeypatch, [sig(d(0)), sig(d(4)), sig(d(8))])  # entries d1, d5, d9
+    trades, skips = R.signal_level(CAND, ["AAA"], d(2), d(6), make_ctx())
+    assert [t.entry_day for t in trades] == [d(5)]
+    assert not skips
