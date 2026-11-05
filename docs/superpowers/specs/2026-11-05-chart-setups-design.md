@@ -287,3 +287,25 @@ natural size, while **the loss limits keep the same percentages**.
 - **Proof bars (§4.5) are unchanged**, except that "inside the 25% kill switch at $500" now means at the notional account.
 - **Paper bot:** when v1-chart goes live, sizing uses the same percentages on the Alpaca paper equity. Alerts show both the bot's size and a "for your account" size at a fixed owner amount (default $2,000).
 - **What this costs:** the stage-1 run started on 2026-11-05 used the $500 rules. Its results are superseded and stage 1 is re-run under §8; the cached price history is reused. The held-out window has not been touched.
+
+### 8.3 Multiple trades per ticker (owner decided, 2026-11-05)
+The rule "one open trade per ticker" (`duplicate_underlying`) is replaced by these rules. The owner wants to
+allow more later; start conservative.
+
+- **Per-ticker risk cap.** The worst-case losses of all open trades on a ticker, stock and options combined,
+  may total at most **10% of equity**. That is about two full-size trades. Any idea beyond that is blocked
+  with `ticker_risk_cap`. Owner-tunable later.
+- **No conflicting directions.** While a bullish trade on a ticker is open, a bearish idea on the same ticker
+  is blocked with `conflicting_position`, and the reverse. An iron condor is neutral: it conflicts with
+  nothing and nothing conflicts with it.
+- **Duplicate-order safety is kept, by idea, not by ticker.**
+  - The live bot refuses to send an idea whose client order id, or whose (setup, ticker, level) key, matches
+    an open or pending order or position.
+  - The broker/journal unreadable → treat as blocked behaviour from v0 stays.
+- **Each pattern counts once.** In the backtest and the live idea log, a setup on a ticker re-fires only for
+  a **new pattern instance**: a level more than 0.5 × ATR away from the last instance's level, or a signal
+  after the previous trade from that instance has closed. Consecutive days that re-detect the same pattern
+  at the same level are one idea. Different setups on the same ticker always count separately.
+- **Unchanged:** the 30% open-risk cap, the 5% daily loss limit and the 25% kill switch still apply. Blocked
+  ideas are still logged, with what-if tracking.
+- This supersedes the controller ruling "one open trade per (ticker, candidate)" in the backtest runner.
