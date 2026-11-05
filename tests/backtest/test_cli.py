@@ -1,0 +1,212 @@
+import importlib.util
+import json
+import math
+import random
+from datetime import date, timedelta
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from desk.backtest.history import Contract
+from desk.backtest.watchlist import ChainRow, liquid
+from desk.broker.alpaca import parse_occ
+from desk.setups.candidates import enumerate_candidates
+
+_spec = importlib.util.spec_from_file_location(
+    "backtest_cli", Path(__file__).resolve().parents[2] / "scripts" / "backtest.py")
+bt = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(bt)
+
+
+# ---- liquidity filter ------------------------------------------------------------------
+def _row(t, dte, bid, ask, delta, oi, base=date(2026, 11, 5)):
+    return ChainRow(t, base + timedelta(days=dte), dte, bid, ask, delta, oi)
+
+
+def test_liquid_filter_rules(tmp_path):
+    rows = [
+        # GOOD: tight and deep at 38 DTE; a wide, thin 10-DTE expiry is ignored.
+        *[_row("GOOD", 38, 1.00, 1.04, d, 500) for d in (0.2, -0.3, 0.45)],
+        *[_row("GOOD", 10, 1.00, 3.00, d, 1) for d in (0.2, -0.3, 0.45)],
+        # CHEAP: spread 0.05 on a 0.20 mid passes via the $0.05 floor.
+        *[_row("CHEAP", 40, 0.18, 0.23, d, 100) for d in (0.2, 0.3, 0.4)],
+        # WIDE: spread 0.30 on a ~2.00 mid > 0.10 * mid.
+        *[_row("WIDE", 37, 1.85, 2.15, d, 900) for d in (0.2, 0.3, 0.4)],
+        # THIN: tight but median OI 40 < 50.
+        *[_row("THIN", 38, 1.00, 1.02, d, oi) for d, oi in ((0.2, 10), (0.3, 40), (0.4, 900))],
+        # FAR: only out-of-band deltas (0.05 and 0.80) are tight and deep.
+        _row("FAR", 38, 1.00, 1.01, 0.05, 900), _row("FAR", 38, 1.00, 1.01, -0.80, 900),
+        _row("FAR", 38, 1.00, 1.01, None, 900),
+    ]
+    out = tmp_path / "data" / "watchlist.json"
+    keep = liquid(rows, out=out, tickers=["GOOD", "CHEAP", "WIDE", "THIN", "FAR", "NONE"])
+    assert keep == ["GOOD", "CHEAP"]
+    doc = json.loads(out.read_text())
+    assert doc["in"] == ["GOOD", "CHEAP"]
+    assert doc["out"] == ["WIDE", "THIN", "FAR", "NONE"]
+    t = doc["tickers"]
+    assert t["GOOD"]["dte"] == 38 and t["GOOD"]["median_oi"] == 500 and t["GOOD"]["in"]
+    assert t["CHEAP"]["spread_limit"] == 0.05
+    assert t["WIDE"]["reasons"] == ["wide_spread"]
+    assert t["THIN"]["reasons"] == ["low_oi"]
+    assert t["FAR"]["reasons"] == ["no_strikes_in_delta_band"]
+    assert t["NONE"]["reasons"] == ["no_chain"]
+    assert liquid(rows) == ["GOOD", "CHEAP"]  # no out path: nothing written, rows' order
+
+
+# ---- fake history ----------------------------------------------------------------------
+TICKERS = ("SPY", "QQQ", "IWM")
+BASE = {"SPY": 100.0, "QQQ": 150.0, "IWM": 60.0}
+DAY0 = date(2023, 1, 2)
+
+
+def _path(ticker, seed):
+    rng = random.Random(seed)
+    px, out = BASE[ticker], {}
+    for ts in pd.bdate_range(DAY0, date.today() + timedelta(days=400)):
+        px *= math.exp(0.0006 + 0.012 * rng.gauss(0, 1))
+        out[ts.date()] = px
+    return out
+
+
+PATHS = {t: _path(t, i) for i, t in enumerate(TICKERS)}
+
+
+def _spot(ticker, day):
+    return PATHS[ticker][day]
+
+
+def _opt_price(right, strike, spot, dte):
+    intrinsic = max(0.0, strike - spot) if right == "put" else max(0.0, spot - strike)
+    tv = 0.05 * spot * (max(dte, 0) / 38) ** 2 * math.exp(-abs(strike - spot) / (0.02 * spot))
+    return round(intrinsic + tv, 2)
+
+
+def _occ(root, expiry, right, strike):
+    return f"{root}{expiry:%y%m%d}{'C' if right == 'call' else 'P'}{int(round(strike * 1000)):08d}"
+
+
+class FakeHistory:
+    """Synthetic 3-ticker dataset: trending, oscillating closes; options priced by formula."""
+
+    def stock_bars(self, symbol, start, end, adjustment):
+        idx = pd.bdate_range(start, end)
+        c = [_spot(symbol, ts.date()) for ts in idx]
+        df = pd.DataFrame({"open": c, "high": [x * 1.005 for x in c],
+                           "low": [x * 0.995 for x in c], "close": c,
+                           "volume": [1e6] * len(c)}, index=idx)
+        return df.astype(float)
+
+    def expiries(self, underlying, start, end):
+        return [ts.date() for ts in pd.date_range(start, end, freq="W-FRI")]
+
+    def contracts(self, underlying, expiry, right):
+        b = BASE[underlying]
+        return [Contract(_occ(underlying, expiry, right, k), underlying, expiry, right, float(k))
+                for k in range(int(0.5 * b), int(2.5 * b))]
+
+    def option_bars(self, symbols, start, end):
+        out = {}
+        idx = pd.bdate_range(start, min(end, date.today() - timedelta(days=1)))
+        for sym in symbols:
+            root, expiry, right, strike = parse_occ(sym)
+            px = [_opt_price(right, strike, _spot(root, ts.date()), (expiry - ts.date()).days)
+                  for ts in idx]
+            out[sym] = pd.DataFrame({"close": px, "volume": [10.0] * len(idx)}, index=idx)
+        return out
+
+
+SUBSET = [c for c in enumerate_candidates() if c.setup in ("bb_lower", "bb_upper") and not c.filters]
+
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bt, "make_history", lambda args: FakeHistory())
+    monkeypatch.setattr(bt, "candidates", lambda: list(SUBSET))
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "watchlist.json").write_text(json.dumps({"in": list(TICKERS)}))
+    (tmp_path / "data" / "earnings.csv").write_text("symbol,date\n")
+
+    def call(*argv):
+        code = bt.main(list(argv))
+        return code, capsys.readouterr()
+    return call
+
+
+def _ledger(path):
+    return [json.loads(x) for x in Path(path).read_text().splitlines() if x.strip()]
+
+
+def test_cli_stage1_then_stage2_on_fake_history(cli, tmp_path):
+    code, cap = cli("stage1")
+    assert code == 0, cap.err
+    report = (tmp_path / "backtests" / "report-stage1.md").read_text()
+    assert report.count("| bb_lower |") == 2 and report.count("| bb_upper |") == 2
+    lines = _ledger(tmp_path / "backtests" / "ledger.jsonl")
+    s1 = [l for l in lines if l["stage"] == "stage1"]
+    assert len(s1) == len(SUBSET)
+    assert any(l["metrics"]["n"] > 0 for l in s1)
+    assert len(cap.out.strip().splitlines()) >= len(SUBSET)  # one progress line each
+
+    code, cap = cli("stage2")
+    assert code == 0, cap.err
+    assert (tmp_path / "backtests" / "report-stage2.md").exists()
+    lines = _ledger(tmp_path / "backtests" / "ledger.jsonl")
+    runs = [l for l in lines if l["stage"] == "held_out_run"]
+    assert len(runs) == 1
+    passers = {l["candidate_id"] for l in s1 if l["passed"]}
+    assert runs[0]["candidate_ids"] and set(runs[0]["candidate_ids"]) <= passers
+    s2 = [l for l in lines if l["stage"] == "stage2"]
+    assert [l["candidate_id"] for l in s2] == runs[0]["candidate_ids"]
+    winners = [l["candidate_id"] for l in s2 if l["passed"]]
+    assert winners and "| PASS |" in (tmp_path / "backtests" / "report-stage2.md").read_text()
+
+    code, cap = cli("stage2")
+    assert code != 0
+    assert "held-out already run" in cap.err
+    assert len([l for l in _ledger(tmp_path / "backtests" / "ledger.jsonl")
+                if l["stage"] == "held_out_run"]) == 1
+
+    code, cap = cli("stage2", "--rerun-reason", "fixed a fill bug")
+    assert code == 0, cap.err
+
+    code, cap = cli("combined")
+    assert code == 0, cap.err
+    combined = (tmp_path / "backtests" / "report-combined.md").read_text()
+    kept = combined.split("## Kept\n")[1].split("## Dropped")[0]
+    assert all(cid in combined for cid in winners) and any(cid in kept for cid in winners)
+
+
+def test_cli_fee_flag_changes_pnl(cli, tmp_path):
+    assert cli("stage1", "--fee-per-contract", "0", "--out", "lo")[0] == 0
+    assert cli("stage1", "--fee-per-contract", "0.5", "--out", "hi")[0] == 0
+    lo = {l["candidate_id"]: l["metrics"] for l in _ledger(tmp_path / "lo" / "ledger.jsonl")}
+    hi = {l["candidate_id"]: l["metrics"] for l in _ledger(tmp_path / "hi" / "ledger.jsonl")}
+    traded = [cid for cid, m in lo.items() if m["n"] > 0]
+    assert traded
+    for cid in traded:
+        assert hi[cid]["n"] == lo[cid]["n"]
+        assert hi[cid]["pnl"] < lo[cid]["pnl"]
+
+
+def test_cli_requires_tickers_and_earnings(cli, tmp_path):
+    (tmp_path / "data" / "earnings.csv").unlink()
+    code, cap = cli("stage1")
+    assert code != 0 and "earnings" in cap.err
+    (tmp_path / "data" / "watchlist.json").unlink()
+    code, cap = cli("stage1", "--no-earnings")
+    assert code != 0 and "watchlist" in cap.err
+
+
+def test_cli_chart_renders_signal_day(cli, tmp_path):
+    hist = FakeHistory()
+    df = bt.features(hist.stock_bars("SPY", bt.WARMUP_START, date(2024, 12, 31), "all"))
+    cand = next(c for c in SUBSET if c.setup == "bb_lower")
+    day = next(s.day for s in bt.scan(df, "SPY", cand) if s.day >= date(2024, 6, 1))
+    code, cap = cli("chart", "SPY", day.isoformat(), "bb_lower")
+    assert code == 0, cap.err
+    assert (tmp_path / "backtests" / "charts" / f"SPY-bb_lower-{day.isoformat()}.png").exists()
+    code, cap = cli("chart", "SPY", "2024-06-01", "bb_lower")  # a Saturday: no bar
+    assert code != 0
