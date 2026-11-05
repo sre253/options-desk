@@ -131,3 +131,126 @@ def test_failed_call_raises_history_error(tmp_path):
     n = len(c.calls)
     df = h.stock_bars("AAPL", date(2022, 1, 3), date(2022, 1, 4), "all")
     assert len(c.calls) == n + 1 and len(df) == 2
+
+
+# ---- clock: only the past is final -------------------------------------------------------
+class Clock:
+    def __init__(self, day):
+        self.day = day
+
+    def __call__(self):
+        return self.day
+
+
+def clocked(tmp_path, responder, clock):
+    c = FakeClient(responder)
+    return c, History(c, str(tmp_path / "h.db"), today=clock)
+
+
+def _bars_through(q, key):
+    """Daily bars from q['start'] through q['end'] plus a partial bar for 'today' (2 days on)."""
+    days = pd.bdate_range(q["start"], date.fromisoformat(q["end"]) + pd.Timedelta(days=2))
+    return [{"t": f"{ts.date().isoformat()}T05:00:00Z", "o": 1, "h": 1, "l": 1,
+             "c": float(ts.day), "v": 1} for ts in days]
+
+
+def test_option_bars_future_end_is_clamped_and_refetched_after_clock_moves(tmp_path):
+    def resp(b, p, q):
+        bars = _bars_through(q, "c")
+        return True, {"bars": {s: bars for s in q["symbols"].split(",")}, "next_page_token": None}
+    clock = Clock(date(2026, 3, 10))  # a Tuesday
+    c, h = clocked(tmp_path, resp, clock)
+    sym = "XYZ260328P00100000"
+    out = h.option_bars([sym], date(2026, 3, 2), date(2026, 3, 28))  # end = expiry, in the future
+    assert c.calls[-1][2]["end"] == "2026-03-09"  # request clamped to yesterday
+    assert out[sym].index[-1] == pd.Timestamp("2026-03-09")  # partial/future bars not stored
+    h.option_bars([sym], date(2026, 3, 2), date(2026, 3, 28))
+    assert len(c.calls) == 1  # same day: cached
+
+    clock.day = date(2026, 3, 20)
+    out = h.option_bars([sym], date(2026, 3, 2), date(2026, 3, 28))
+    assert len(c.calls) == 2 and c.calls[-1][2]["end"] == "2026-03-19"
+    assert out[sym].index[-1] == pd.Timestamp("2026-03-19")
+    # A fresh History on the same file and day sees the range through yesterday as cached.
+    c2, h2 = clocked(tmp_path, resp, clock)
+    h2.option_bars([sym], date(2026, 3, 2), date(2026, 3, 28))
+    assert c2.calls == []
+
+
+def test_stock_bars_future_end_is_clamped_and_refetched_after_clock_moves(tmp_path):
+    clock = Clock(date(2026, 3, 10))
+    c, h = clocked(tmp_path, lambda b, p, q: (True, {"bars": _bars_through(q, "c"),
+                                                     "next_page_token": None}), clock)
+    df = h.stock_bars("AAPL", date(2026, 3, 2), date(2026, 12, 31), "all")
+    assert c.calls[-1][2]["end"] == "2026-03-09" and df.index[-1] == pd.Timestamp("2026-03-09")
+    h.stock_bars("AAPL", date(2026, 3, 2), date(2026, 12, 31), "all")
+    assert len(c.calls) == 1
+    clock.day = date(2026, 3, 13)
+    df = h.stock_bars("AAPL", date(2026, 3, 2), date(2026, 12, 31), "all")
+    assert len(c.calls) == 2 and df.index[-1] == pd.Timestamp("2026-03-12")
+    # Entirely in the future: no request, empty frame.
+    assert h.stock_bars("AAPL", date(2026, 4, 1), date(2026, 4, 30), "all").empty
+    assert len(c.calls) == 2
+
+
+def _contract_resp(expiries):
+    def resp(b, p, q):
+        rows = [{"symbol": f"AAPL{e[2:4]}{e[5:7]}{e[8:10]}{r[0].upper()}00150000",
+                 "underlying_symbol": "AAPL", "expiration_date": e, "type": r,
+                 "strike_price": "150"}
+                for e in expiries for r in ("call", "put")
+                if q.get("expiration_date", e) == e
+                and q.get("expiration_date_gte", e) <= e <= q.get("expiration_date_lte", e)
+                and q.get("type", r) == r]
+        return True, {"option_contracts": rows if q["status"] == "active" else [],
+                      "next_page_token": None}
+    return resp
+
+
+def test_future_expiry_contracts_not_cached_in_file(tmp_path):
+    clock = Clock(date(2026, 3, 10))
+    resp = _contract_resp(["2026-03-20"])
+    c, h = clocked(tmp_path, resp, clock)
+    assert len(h.contracts("AAPL", date(2026, 3, 20), "put")) == 1
+    n = len(c.calls)
+    h.contracts("AAPL", date(2026, 3, 20), "put")
+    assert len(c.calls) == n  # same History, same day: remembered in memory
+    c2, h2 = clocked(tmp_path, resp, clock)
+    h2.contracts("AAPL", date(2026, 3, 20), "put")
+    assert len(c2.calls) == n  # new run: the future expiry is fetched again
+    clock.day = date(2026, 3, 23)  # expiry now in the past: final, cached in the file
+    h2.contracts("AAPL", date(2026, 3, 20), "put")
+    c3, h3 = clocked(tmp_path, resp, clock)
+    h3.contracts("AAPL", date(2026, 3, 20), "put")
+    assert c3.calls == []
+
+
+def test_expiries_marked_only_through_yesterday(tmp_path):
+    clock = Clock(date(2026, 3, 10))
+    resp = _contract_resp(["2026-03-06", "2026-03-13"])
+    c, h = clocked(tmp_path, resp, clock)
+    assert h.expiries("AAPL", date(2026, 3, 1), date(2026, 3, 31)) == [date(2026, 3, 6),
+                                                                       date(2026, 3, 13)]
+    n = len(c.calls)
+    assert h.expiries("AAPL", date(2026, 3, 1), date(2026, 3, 31))  # memory hit
+    assert len(c.calls) == n
+    c2, h2 = clocked(tmp_path, resp, clock)
+    h2.expiries("AAPL", date(2026, 3, 1), date(2026, 3, 9))  # the past part: file hit
+    assert c2.calls == []
+    h2.expiries("AAPL", date(2026, 3, 1), date(2026, 3, 31))  # includes the future: refetch
+    assert len(c2.calls) == n
+
+
+def test_adjacent_ranges_cover_a_straddling_query_and_contracts(tmp_path):
+    clock = Clock(date(2026, 6, 1))
+    c, h = clocked(tmp_path, _contract_resp(["2026-03-06", "2026-03-13"]), clock)
+    h.expiries("AAPL", date(2026, 3, 1), date(2026, 3, 10))
+    h.expiries("AAPL", date(2026, 3, 11), date(2026, 3, 31))
+    n = len(c.calls)
+    assert h.expiries("AAPL", date(2026, 3, 5), date(2026, 3, 20)) == [date(2026, 3, 6),
+                                                                       date(2026, 3, 13)]
+    # an expiries() fetch holds every contract of its expiries, both rights
+    assert [x.right for x in h.contracts("AAPL", date(2026, 3, 13), "call")] == ["call"]
+    assert len(c.calls) == n
+    h.expiries("AAPL", date(2026, 2, 20), date(2026, 3, 5))  # gap before: fetched
+    assert len(c.calls) == n + 2
