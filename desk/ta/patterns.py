@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from itertools import combinations
-from typing import Literal
+from typing import Callable, Literal
 
 import pandas as pd
 
@@ -62,15 +62,18 @@ def pivots(df: pd.DataFrame, i: int, k: int = 3, lookback: int = 120) -> tuple[l
 
 
 def multi_touch(pivots: list[Pivot], tol_frac: float = 0.015, min_gap: int = 10,
-                max_gap: int = 60, touches: int = 2) -> Level | None:
-    """Most recent cluster of `touches` pivots at one price.
+                max_gap: int = 60, touches: int = 2,
+                accept: Callable[[Level], bool] | None = None) -> Level | None:
+    """Most recent cluster of `touches` pivots at one price that passes every check.
 
     Consecutive pivots in the cluster are min_gap..max_gap bars apart and all
     prices lie within tol_frac of the cluster mean (max-min <= tol_frac*mean).
     Level price is the mean. "Most recent" = latest last pivot, then latest first.
+    `accept` is an extra predicate; candidates failing it are skipped in favour
+    of the next most recent cluster.
     """
     ps = sorted(pivots, key=lambda p: p.idx)
-    best: tuple[tuple[int, int], Level] | None = None
+    found: list[tuple[tuple[int, int], Level]] = []
     for combo in combinations(ps, touches):
         gaps = [b.idx - a.idx for a, b in zip(combo, combo[1:])]
         if any(g < min_gap or g > max_gap for g in gaps):
@@ -79,33 +82,41 @@ def multi_touch(pivots: list[Pivot], tol_frac: float = 0.015, min_gap: int = 10,
         mean = sum(prices) / len(prices)
         if max(prices) - min(prices) > tol_frac * mean:
             continue
-        key = (combo[-1].idx, combo[0].idx)
-        if best is None or key > best[0]:
-            best = (key, Level(mean, touches, combo[0].idx, combo[-1].idx))
-    return best[1] if best else None
+        found.append(((combo[-1].idx, combo[0].idx), Level(mean, touches, combo[0].idx, combo[-1].idx)))
+    for _, lvl in sorted(found, key=lambda t: t[0], reverse=True):
+        if accept is None or accept(lvl):
+            return lvl
+    return None
+
+
+def _unbroken(df: pd.DataFrame, lvl: Level, tol_frac: float, bottom: bool) -> bool:
+    """No bar between the first and last touch pierces the level by more than tol_frac."""
+    seg = slice(lvl.first_idx, lvl.last_idx + 1)
+    if bottom:
+        return float(df["low"].iloc[seg].min()) >= lvl.price * (1 - tol_frac)
+    return float(df["high"].iloc[seg].max()) <= lvl.price * (1 + tol_frac)
 
 
 def _reversal(df: pd.DataFrame, i: int, p: dict, touches: int, bottom: bool) -> Level | None:
     atr = _val(df, "atr14", i)
     if atr is None:
         return None
-    k = p.get("k", 3)
-    lows, highs = pivots(df, i, k=k, lookback=p.get("lookback", 120))
-    lvl = multi_touch(lows if bottom else highs, tol_frac=p.get("tol_frac", 0.015),
-                      min_gap=p.get("min_gap", 10), max_gap=p.get("max_gap", 60), touches=touches)
-    if lvl is None:
-        return None
-    seg = slice(lvl.first_idx, lvl.last_idx + 1)
+    tol = p.get("tol_frac", 0.015)
+    lows, highs = pivots(df, i, k=p.get("k", 3), lookback=p.get("lookback", 120))
     close = float(df["close"].iloc[i])
-    if bottom:
-        if float(df["high"].iloc[seg].max()) - lvl.price < p["bounce_atr"] * atr:
-            return None
-        live = lvl.price <= close <= lvl.price + p["near_atr"] * atr
-    else:
-        if lvl.price - float(df["low"].iloc[seg].min()) < p["bounce_atr"] * atr:
-            return None
-        live = lvl.price - p["near_atr"] * atr <= close <= lvl.price
-    return lvl if live else None
+
+    def ok(lvl: Level) -> bool:
+        if not _unbroken(df, lvl, tol, bottom):
+            return False
+        seg = slice(lvl.first_idx, lvl.last_idx + 1)
+        if bottom:
+            return (float(df["high"].iloc[seg].max()) - lvl.price >= p["bounce_atr"] * atr
+                    and lvl.price <= close <= lvl.price + p["near_atr"] * atr)
+        return (lvl.price - float(df["low"].iloc[seg].min()) >= p["bounce_atr"] * atr
+                and lvl.price - p["near_atr"] * atr <= close <= lvl.price)
+
+    return multi_touch(lows if bottom else highs, tol_frac=tol, min_gap=p.get("min_gap", 10),
+                       max_gap=p.get("max_gap", 60), touches=touches, accept=ok)
 
 
 def double_bottom(df: pd.DataFrame, i: int, p: dict) -> Level | None:
@@ -131,11 +142,12 @@ def trading_range(df: pd.DataFrame, i: int, p: dict) -> tuple[Level, Level] | No
         return None
     rb = p["range_bars"]
     lows, highs = pivots(df, i, k=p.get("k", 3), lookback=rb)
-    kw = dict(tol_frac=p.get("tol_frac", 0.015), min_gap=p.get("min_gap", 5), max_gap=rb)
+    tol = p.get("tol_frac", 0.015)
+    kw = dict(tol_frac=tol, min_gap=p.get("min_gap", 5), max_gap=rb)
     floor = ceil = None
     for t in (3, 2):
-        floor = floor or multi_touch(lows, touches=t, **kw)
-        ceil = ceil or multi_touch(highs, touches=t, **kw)
+        floor = floor or multi_touch(lows, touches=t, accept=lambda l: _unbroken(df, l, tol, True), **kw)
+        ceil = ceil or multi_touch(highs, touches=t, accept=lambda l: _unbroken(df, l, tol, False), **kw)
     if floor is None or ceil is None or ceil.price - floor.price < p["min_height_atr"] * atr:
         return None
     closes = df["close"].iloc[i - 19:i + 1]
@@ -148,6 +160,8 @@ def breakout(df: pd.DataFrame, i: int, level: float, direction: Literal["bull", 
     atr, vol20 = _val(df, "atr14", i), _val(df, "vol20", i)
     if atr is None or vol20 is None or i < 1:
         return False
+    if direction not in ("bull", "bear"):
+        raise ValueError(f"direction must be 'bull' or 'bear', got {direction!r}")
     sign = 1.0 if direction == "bull" else -1.0
     c, prev = float(df["close"].iloc[i]), float(df["close"].iloc[i - 1])
     return (sign * (c - level) >= 0.25 * atr

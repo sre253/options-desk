@@ -193,3 +193,24 @@ def test_golden_and_death_cross_exact_bar(make_df):
     death = [j for j in range(len(flip)) if cross(flip, j) == "death"]
     assert len(death) == 1
     assert cross(flip, 50) is None  # warm-up NaN
+
+
+def test_double_bottom_rejects_break_between_touches(make_df):
+    closes = path([(0, 108), (30, 100.5), (40, 108), (50, 95.5), (60, 108), (70, 100.5), (75, 101.5)])
+    assert double_bottom(make_df(closes), 75, P) is None
+
+
+def test_older_qualifying_cluster_used_when_newest_fails(make_df):
+    # newer raw clusters (40,70) and (20,70) span a break to 95.5, so the older pair (20,40) is used
+    closes = path([(0, 108), (20, 100.5), (30, 108), (40, 101.3), (47, 108), (55, 96), (62, 108),
+                   (70, 101.3), (75, 102.5)])
+    df = make_df(closes)
+    lvl = double_bottom(df, 75, {**P, "near_atr": 4.0})
+    assert lvl is not None and (lvl.first_idx, lvl.last_idx) == (20, 40)
+    lows, _ = pivots(df, 75)
+    assert multi_touch(lows).last_idx > 40  # raw newest cluster is a different one
+
+
+def test_breakout_rejects_bad_direction(make_df):
+    with pytest.raises(ValueError):
+        breakout(make_df(np.full(40, 100.0)), 30, 101.0, "up")
