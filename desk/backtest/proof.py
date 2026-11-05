@@ -79,6 +79,8 @@ def final_pass(m_all: Metrics, m_ho: Metrics, dd: PortfolioResult,
         reasons.append("win_rate")
     if not m_ho.pnl > 0:
         reasons.append("pnl")
+    if not m_all.pnl > 0:
+        reasons.append("pnl_all")
     if dd.kill_switch_day is not None:
         reasons.append("kill_switch")
     return not reasons, reasons

@@ -74,6 +74,13 @@ def test_final_pass_requires_no_kill_switch():
     assert r == ["win_rate", "pnl"]
 
 
+def test_final_pass_requires_full_window_pnl():
+    ok, r = final_pass(M(n=40, pnl=-5.0), M(n=12, pnl=40.0), PR(), "credit")
+    assert not ok and r == ["pnl_all"]
+    ok, r = final_pass(M(n=40, pnl=0.0), M(n=12, wr=0.5, pnl=-1.0), PR(date(2026, 3, 1)), "credit")
+    assert r == ["win_rate", "pnl", "pnl_all", "kill_switch"]
+
+
 def test_combined_trim_drops_weakest_until_ok():
     a, b, c = C(x=1), C(x=2), C(x=3)
 
@@ -132,3 +139,29 @@ def test_report_has_row_per_candidate_and_header(tmp_path):
     assert len(body) == 2
     assert "| 72% | $123 |" in t and "12.3%" in t
     assert "—" in body[1] and "FAIL: win_rate" in t
+
+
+def test_report_header_note_stale_share_and_top_skips(tmp_path):
+    from collections import Counter
+
+    from desk.backtest.report import stale_exit_share, top_skips
+    from desk.backtest.simulate import TradeResult
+
+    def tr(stale):
+        return TradeResult("A", "c", "put_credit", date(2025, 6, 2), date(2025, 6, 5), "stop",
+                           1.0, 10.0, (), stale)
+    assert stale_exit_share([tr(True), tr(False), tr(False), tr(False)]) == 0.25
+    assert stale_exit_share([]) is None
+    sk = Counter(no_strike=12, over_cap=3, no_leg_bar=3, split_in_window=1)
+    assert top_skips(sk) == "no_strike=12, no_leg_bar=3, over_cap=3"
+    assert top_skips(Counter()) == ""
+    rows = [ReportRow(C(x=1), "put_credit", M(), None, None, "PASS", 0.25, top_skips(sk)),
+            ReportRow(C(x=2), "put_credit", M(), None, None, "PASS")]
+    p = tmp_path / "r.md"
+    write_report(p, rows, {})
+    t = p.read_text()
+    assert ("Trades are assigned to windows by entry date; in-sample trades entered late in "
+            "Dec 2025 may exit on Jan 2026 prices.") in t
+    assert "| Stale exits | Top skips | Verdict |" in t
+    assert "| 25% | no_strike=12, no_leg_bar=3, over_cap=3 | PASS |" in t
+    assert "| — | — | — | — | — | — | PASS |" in t  # HO n/win/P&L, DD, stale, skips
