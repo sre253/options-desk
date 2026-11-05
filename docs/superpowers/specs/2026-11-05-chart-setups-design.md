@@ -238,3 +238,52 @@ New pieces:
 None blocking. These are for the owner to confirm while reading:
 - The commission default (Robinhood-style) versus Schwab's rate.
 - The candidate watchlist.
+
+## 8. Amendment, 2026-11-05 (later): stock trades and natural sizing
+
+Where this section disagrees with the sections above, this section wins.
+
+### 8.1 Stock trades, buy-only (owner decided)
+- Every **bullish** setup is tested and alerted two ways, side by side:
+  - its option structure (§4.4);
+  - a **stock purchase**.
+- **Bearish setups stay options-only.** There is no short selling of stock (owner decided: no margin, capped risk).
+- **Entry:** the next session after the signal, priced at the session's close in the backtest.
+- **Stop:** the setup's `invalid_below` level, exited on a daily close below it. This matches §4.4 chart invalidation.
+- **Target:**
+  - Setups with a target level (breakout, cup and handle, Bollinger Bands): sell at that target.
+  - Floor setups without one (double/triple bottom, range floor, hammer, golden cross): target = entry + 2 × (entry − stop). That is a 2R target (designer's call — owner to confirm).
+- **Time exit:** 30 trading days (designer's call — owner to confirm).
+- **Earnings blackout** applies as for options (§4.2), over the planned holding window.
+- **Costs:**
+  - Commission is zero.
+  - Slippage is 0.05% of price per side (designer's call).
+  - Fractional shares are not used. Robinhood supports them; Schwab and Alpaca paper are whole-share.
+
+### 8.2 Natural sizing, with loss limits as percentages (owner decided)
+The owner ruled that a fixed $500 account limits the ability to test ideas. Setups are tested at their
+natural size, while **the loss limits keep the same percentages**.
+
+- **Limits as percentages of current equity.** These replace every dollar figure above; the $75 floor is
+  dropped.
+
+  | Limit | Rule |
+  |---|---|
+  | Per-trade max loss | 5% of equity (the original design's growth formula) |
+  | Open risk across all positions | 30% of equity |
+  | Daily loss limit | 5% of equity, which equals one full per-trade loss. At $500 the original $75 daily limit equalled the $75 per-trade cap, and this keeps that relationship (designer's call — owner to confirm) |
+  | Kill switch | Equity at or below 75% of its peak (a 25% drawdown) |
+
+- **Option width is natural, not cap-forced.**
+  - The long strike is the listed strike nearest to **1 × ATR14** (raw) beyond the short strike, and at least one strike away.
+  - Quantity = floor(per-trade limit ÷ max loss per spread), with a minimum of 1.
+  - If one spread alone exceeds the per-trade limit, the trade is skipped with reason `over_cap`.
+- **Stock quantity:**
+  - Shares = floor(per-trade limit ÷ (entry − stop)).
+  - It is capped so the position cost is at most 100% of equity (no margin). Many single setups will be limited by this.
+- **The simulated account is notional.** The portfolio run starts at **$25,000** (designer's call). That is large enough that one-lot granularity and share counts rarely distort a 5% sizing.
+  - All results are reported as **% return and R-multiples**, so they are independent of the starting amount.
+  - The report also shows what each passing setup would have meant at $2,000, the owner's live ceiling, including trades that size couldn't afford.
+- **Proof bars (§4.5) are unchanged**, except that "inside the 25% kill switch at $500" now means at the notional account.
+- **Paper bot:** when v1-chart goes live, sizing uses the same percentages on the Alpaca paper equity. Alerts show both the bot's size and a "for your account" size at a fixed owner amount (default $2,000).
+- **What this costs:** the stage-1 run started on 2026-11-05 used the $500 rules. Its results are superseded and stage 1 is re-run under §8; the cached price history is reused. The held-out window has not been touched.
