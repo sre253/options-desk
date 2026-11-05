@@ -13,6 +13,7 @@ import pandas as pd
 
 from desk.backtest.calendar import to_raw
 from desk.backtest.fills import FillModel
+from desk.broker.alpaca import parse_occ
 from desk.risk import per_trade_cap
 
 EXPIRY_TOLERANCE = timedelta(days=10)
@@ -51,31 +52,57 @@ class Skip:
     reason: str
 
 
+class _Prices:
+    """Entry-day option closes, fetched in batches and cached for one build."""
+
+    def __init__(self, history, entry_day: date):
+        self._history, self._entry = history, entry_day
+        self._day = pd.Timestamp(entry_day)
+        self._px: dict[str, float | None] = {}
+
+    def load(self, symbols) -> None:
+        todo = [s for s in dict.fromkeys(symbols) if s not in self._px]
+        if not todo:
+            return
+        bars = self._history.option_bars(todo, self._entry, self._entry)
+        for sym in todo:
+            df = bars.get(sym)
+            ok = df is not None and len(df) and self._day in df.index
+            self._px[sym] = float(df.loc[self._day, "close"]) if ok else None
+
+    def get(self, symbol: str) -> float | None:
+        self.load([symbol])
+        return self._px[symbol]
+
+
 class _Ladder:
     """Listed contracts for one right at one expiry, with entry-day closes."""
 
-    def __init__(self, history, ticker: str, expiry: date, right: str, entry_day: date):
-        self._history = history
-        self._day = pd.Timestamp(entry_day)
-        self._entry = entry_day
-        cons = history.contracts(ticker, expiry, right)
+    def __init__(self, history, prices: _Prices, ticker: str, expiry: date, right: str):
+        self._prices = prices
         self.right = right
-        self.by_strike = {round(c.strike, 4): c.symbol for c in cons}
+        self.by_strike: dict[float, str] = {}
+        for c in history.contracts(ticker, expiry, right):
+            if _root(c.symbol) != ticker:
+                continue  # non-standard (post-split/adjusted) root, e.g. NVDA1, or unparseable
+            self.by_strike[round(c.strike, 4)] = c.symbol
         self.strikes = sorted(self.by_strike)
-        self._price: dict[str, float | None] = {}
+
+    def load(self, strikes) -> None:
+        self._prices.load(self.by_strike[k] for k in strikes)
 
     def price(self, strike: float) -> float | None:
-        sym = self.by_strike[strike]
-        if sym not in self._price:
-            bars = self._history.option_bars([sym], self._entry, self._entry).get(sym)
-            px = None
-            if bars is not None and len(bars) and self._day in bars.index:
-                px = float(bars.loc[self._day, "close"])
-            self._price[sym] = px
-        return self._price[sym]
+        return self._prices.get(self.by_strike[strike])
 
     def leg(self, strike: float, side: str) -> LegSpec:
         return LegSpec(self.by_strike[strike], side, self.right, strike)
+
+
+def _root(symbol: str) -> str | None:
+    try:
+        return parse_occ(symbol)[0]
+    except ValueError:
+        return None
 
 
 def _nearest_expiry(history, ticker: str, entry_day: date, dte: int) -> date | None:
@@ -124,6 +151,10 @@ def _credit_spread(ladder: _Ladder, short: float, fills, cap):
     wing.sort(reverse=puts)  # nearest to the short first = ascending width
     if not wing:
         return "no_strike"
+    # The long fill is >= 0, so max_loss >= (width - short sell fill) * 100.
+    max_w = fills.leg(ladder.price(short), "sell") + cap / 100 + EPS
+    wing = [k for k in wing if abs(short - k) <= max_w] or wing[:1]
+    ladder.load(wing)
     options = [(abs(short - k), _credit_net(fills, (ladder, short), (ladder, k))) for k in wing]
     best = None
     for k, (w, n) in zip(wing, options):
@@ -138,6 +169,11 @@ def _build_condor(puts, calls, ps, cs, fills, cap):
     widths = sorted(set(pw) & set(cw))
     if not widths:
         return "no_strike"
+    max_w = (fills.leg(puts.price(ps), "sell") + fills.leg(calls.price(cs), "sell")
+             + cap / 100 + EPS)
+    widths = [w for w in widths if w <= max_w] or widths[:1]
+    puts.load(pw[w] for w in widths)
+    calls.load(cw[w] for w in widths)
     options, best = [], None
     for w in widths:
         pn = _credit_net(fills, (puts, ps), (puts, pw[w]))
@@ -163,6 +199,7 @@ def _debit_spread(ladder: _Ladder, close: float, target: float | None, fills, ca
     if not shorts:
         return "no_strike"
     shorts.sort(reverse=calls)  # furthest from the long first, then toward it
+    ladder.load([long, *shorts])
     lp = ladder.price(long)
     if lp is None:
         return "no_leg_bar"
@@ -204,8 +241,9 @@ def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Ser
     inv_below, inv_above, target = raw(signal.invalid_below), raw(signal.invalid_above), raw(signal.target)
 
     structure = signal.structure
-    puts = _Ladder(history, ticker, expiry, "put", entry_day)
-    calls = _Ladder(history, ticker, expiry, "call", entry_day)
+    prices = _Prices(history, entry_day)
+    puts = _Ladder(history, prices, ticker, expiry, "put")
+    calls = _Ladder(history, prices, ticker, expiry, "call")
 
     def finish(legs, net, width, max_loss, max_gain):
         return Position(
@@ -239,6 +277,7 @@ def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Ser
         cs = _short_strike(calls.strikes, ceiling + buffer, below=False)
         if ps is None or cs is None:
             return Skip("no_strike")
+        prices.load([puts.by_strike[ps], calls.by_strike[cs]])
         if puts.price(ps) is None or calls.price(cs) is None:
             return Skip("no_leg_bar")
         res = _build_condor(puts, calls, ps, cs, fills, cap)

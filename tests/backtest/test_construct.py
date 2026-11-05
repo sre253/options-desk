@@ -7,6 +7,7 @@ from desk.backtest.calendar import EarningsCalendar
 from desk.backtest.construct import Position, Skip, build
 from desk.backtest.fills import FillModel
 from desk.backtest.history import Contract
+from desk.broker.alpaca import parse_occ
 from desk.setups.signal import Signal
 
 DAY = date(2026, 3, 2)
@@ -17,23 +18,29 @@ NOFEE = FillModel(slip_abs=0.0, slip_frac=0.0, stale_penalty=0.0, fee_per_contra
 PARAMS = {"dte": 30, "buffer_atr": 0.0, "candidate_id": "c1"}
 
 
+def occ(root, expiry, right, strike):
+    return f"{root}{expiry:%y%m%d}{'C' if right == 'call' else 'P'}{int(round(strike * 1000)):08d}"
+
+
 class FakeHistory:
     def __init__(self, strikes, prices, expiries=(EXPIRY,)):
         """prices: {(right, strike): close}; missing means no bar."""
         self._strikes, self._prices, self._exp = strikes, prices, list(expiries)
+        self.extra, self.calls = {}, []
 
     def expiries(self, underlying, start, end):
         return [e for e in self._exp if start <= e <= end]
 
     def contracts(self, underlying, expiry, right):
-        return [Contract(f"{underlying}-{right}-{k}", underlying, expiry, right, float(k))
-                for k in self._strikes]
+        return [Contract(occ(underlying, expiry, right, k), underlying, expiry, right, float(k))
+                for k in self._strikes] + list(self.extra.get(right, []))
 
     def option_bars(self, symbols, start, end):
+        self.calls.append(list(symbols))
         out = {}
         for sym in symbols:
-            _, right, k = sym.split("-")
-            px = self._prices.get((right, float(k)))
+            _, _, cp, k = parse_occ(sym)
+            px = self._prices.get((cp, k))
             out[sym] = (pd.DataFrame({"close": [px], "volume": [10.0]}, index=[TS])
                         if px is not None else pd.DataFrame({"close": [], "volume": []}))
         return out
@@ -180,3 +187,35 @@ def test_fill_slippage_and_fees():
     pos = run(sig(), FakeHistory(STRIKES, prices), fills=f)
     assert pos.entry_net == pytest.approx(0.425)
     assert pos.entry_fees == pytest.approx(0.06)
+
+
+def test_wider_width_beats_narrower_that_also_fits():
+    prices = {("put", 100.0): 1.50, ("put", 99.0): 0.80, ("put", 98.0): 0.10}
+    pos = run(sig(), FakeHistory(STRIKES, prices))
+    assert pos.width == 2.0
+    assert {l.side: l.strike for l in pos.legs}["buy"] == 98.0
+    assert pos.entry_net == pytest.approx(1.40)
+    assert pos.max_loss == pytest.approx(60.0)
+
+
+def test_option_bars_batched_and_wing_bounded():
+    strikes = list(range(1, 121))
+    prices = {("put", float(k)): 0.05 for k in strikes}
+    prices[("put", 100.0)] = 0.60
+    prices[("put", 99.0)] = 0.10
+    hist = FakeHistory(strikes, prices)
+    pos = run(sig(), hist)
+    assert pos.width == 1.0 and pos.max_loss == pytest.approx(50.0)
+    assert len(hist.calls) <= 2
+    assert max(len(c) for c in hist.calls) < 10  # wing bounded, not 100 symbols
+
+
+def test_nonstandard_contracts_with_same_strike_are_ignored():
+    prices = {("put", 100.0): 0.60, ("put", 99.0): 0.10}
+    hist = FakeHistory(STRIKES, prices)
+    odd = Contract(occ("XYZ1", EXPIRY, "put", 100.0), "XYZ", EXPIRY, "put", 100.0)
+    odd2 = Contract(occ("XYZ1", EXPIRY, "put", 99.0), "XYZ", EXPIRY, "put", 99.0)
+    odd3 = Contract(occ("XYZA", EXPIRY, "put", 100.0), "XYZ", EXPIRY, "put", 100.0)
+    hist.extra = {"put": [odd, odd2, odd3]}  # listed after the standard ones, would overwrite
+    pos = run(sig(), hist)
+    assert all(parse_occ(l.symbol)[0] == "XYZ" for l in pos.legs)
