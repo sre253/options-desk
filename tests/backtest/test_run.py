@@ -427,3 +427,58 @@ def test_pre_window_exit_frees_the_level_for_the_window(monkeypatch):
     patch(monkeypatch, [sig(d(0)), sig(d(4))])
     trades, skips = R.signal_level(CAND, ["AAA"], d(3), d(9), make_ctx())
     assert [t.entry_day for t in trades] == [d(5)] and not skips
+
+
+def test_skipped_instance_then_gap_is_a_new_instance(monkeypatch):
+    # Skipped at entry d1; the same level next detected with entry d4 is not the next
+    # trading day after d1 (gap), so it is a new instance and a second skip.
+    patch(monkeypatch, [sig(d(0)), sig(d(3))], builder=lambda s, e, *a, **k: Skip("no_expiry"))
+    trades, skips = R.signal_level(CAND, ["AAA"], d(0), d(9), make_ctx())
+    assert trades == [] and skips == Counter(no_expiry=2)
+
+
+def test_new_level_measured_from_the_instances_first_level(monkeypatch):
+    # Drift of 0.4 ATR a day while the d1 trade is open (exit d4). Each step is under
+    # 0.5 ATR, but 100.8 is 0.8 from the instance's first level 100: a new instance at
+    # entry d3. 101.2 is 0.4 from that new instance's first level (100.8): the same.
+    patch(monkeypatch, [lvl_sig(d(0), 100.0), lvl_sig(d(1), 100.4), lvl_sig(d(2), 100.8),
+                        lvl_sig(d(3), 101.2)])
+    trades, _ = R.signal_level(CAND, ["AAA"], d(0), d(9), make_ctx())
+    assert [t.entry_day for t in trades] == [d(1), d(3)]
+
+
+def condor_sig(day, floor, ceiling):
+    return Signal("AAA", day, "s", "neutral", "iron_condor", floor, ceiling, None, None, None,
+                  1.0, "")
+
+
+def test_condor_level_is_the_pair_and_either_side_counts(monkeypatch):
+    assert R._level(condor_sig(d(0), 100.0, 110.0)) == (100.0, 110.0)
+    assert R._level(Signal("AAA", d(0), "s", "bear", "call_credit", None, 110.0, None, None,
+                           None, 1.0, "")) == (110.0,)
+    assert R._levels_differ((100.0, 110.0), (100.0, 110.6), 1.0)      # ceiling moved
+    assert R._levels_differ((100.0, 110.0), (100.6, 110.0), 1.0)      # floor moved
+    assert not R._levels_differ((100.0, 110.0), (100.4, 110.4), 1.0)  # neither side > 0.5
+    # d0 (100, 110) -> trade d1..d4. d1: ceiling +1 -> new (d2..d5). d2: both +0.3 from
+    # (100, 111) -> same. d3: floor +1 from (100, 111) -> new (d4).
+    patch(monkeypatch, [condor_sig(d(0), 100.0, 110.0), condor_sig(d(1), 100.0, 111.0),
+                        condor_sig(d(2), 100.3, 111.3), condor_sig(d(3), 101.0, 111.0)])
+    trades, _ = R.signal_level(CAND, ["AAA"], d(0), d(9), make_ctx())
+    assert [t.entry_day for t in trades] == [d(1), d(2), d(4)]
+
+
+@pytest.mark.parametrize("split_after_entry, skipped", [(20, True), (35, False)])
+def test_stock_split_window_is_the_30_day_hold(monkeypatch, split_after_entry, skipped):
+    ctx = make_ctx(days=60)
+    idx = ctx.factors["AAA"].index
+    split = d(1 + split_after_entry)  # entry is d1; the hold ends 30 trading days later, d31
+    ctx.factors["AAA"] = pd.Series([2.0 if ts < pd.Timestamp(split) else 1.0 for ts in idx],
+                                   index=idx)
+    monkeypatch.setattr(R, "scan", lambda df, t, c: [sig(d(0))])
+    monkeypatch.setattr(R, "build_stock", lambda s, e, *a, **k: fake_pos(e))
+    monkeypatch.setattr(R, "simulate_stock", lambda pos, raw_df: trade(1, 31, 5.0))
+    trades, skips = R.signal_level(Candidate("s", (), (), "stock"), ["AAA"], d(0), d(59), ctx)
+    if skipped:
+        assert trades == [] and skips == Counter(split_in_window=1)
+    else:
+        assert len(trades) == 1 and not skips
