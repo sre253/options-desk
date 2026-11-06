@@ -71,6 +71,8 @@ def write_report(path, rows: list[ReportRow], settings: dict,
         "- Trades are assigned to windows by entry date; in-sample trades entered late in "
         "Dec 2025 may exit on Jan 2026 prices.",
         _limits_line() + " (fractions of current equity)",
+        "- P&L ($) = every signal at natural size with no portfolio limits; % return = the "
+        "notional book with all limits, compounding — the two can differ in sign.",
         f"- NOTIONAL_START: ${notional:,.0f}",
         f"- OWNER_EQUITY: ${owner_equity:,.0f}",
     ]

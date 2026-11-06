@@ -56,6 +56,11 @@ def test_select_one_per_setup_filters():
     t1, t2 = C(x=10), C(x=11)
     got = select_for_held_out([(t1, M(exp=1.0), "credit"), (t2, M(exp=1.0), "credit")])
     assert [g.id for g in got] == [min(t1.id, t2.id)]
+    # A stock and an option version of the same setup + filters are selected separately.
+    opt = Candidate("bb_lower", (), (("x", 1),))
+    stk = Candidate("bb_lower", (), (("x", 1),), "stock")
+    got = select_for_held_out([(opt, M(exp=1.0), "credit"), (stk, M(exp=0.5), "debit")])
+    assert {g.id for g in got} == {opt.id, stk.id}
 
 
 def test_final_pass_insufficient_evidence_when_ho_under_10():
@@ -220,6 +225,8 @@ def test_report_has_vehicle_and_owner_view_columns(tmp_path):
     assert "| double_bottom | option |" in body[1] and "FAIL: win\\|rate" in body[1]
     assert "- Limits: PER_TRADE 5%, OPEN_RISK 30%, DAILY_LOSS 5%, KILL_FRAC 75%, PER_TICKER 10%" in t
     assert "- NOTIONAL_START: $25,000" in t and "- OWNER_EQUITY: $2,000" in t
+    assert ("- P&L ($) = every signal at natural size with no portfolio limits; % return = the "
+            "notional book with all limits, compounding — the two can differ in sign.") in t
     write_report(p, rows, {}, notional=50_000.0, owner_equity=5_000.0)
     t = p.read_text()
     assert "- NOTIONAL_START: $50,000" in t and "- OWNER_EQUITY: $5,000" in t

@@ -307,6 +307,52 @@ def test_stage2_refuses_notional_mismatch(cli, tmp_path):
     assert code == 0, cap.err
 
 
+def test_stage2_on_a_later_day_uses_stage1_data_end(cli, tmp_path, monkeypatch):
+    assert cli("stage1")[0] == 0
+    led = tmp_path / "backtests" / "ledger.jsonl"
+    s1_end = [l for l in _ledger(led) if l["stage"] == "stage1_settings"][0]["data_end"]
+    later = date.fromisoformat(s1_end) + timedelta(days=9)
+    monkeypatch.setattr(bt, "data_end", lambda: later)
+    ends = []
+
+    class Recording(FakeHistory):
+        def stock_bars(self, symbol, start, end, adjustment):
+            ends.append(end)
+            return super().stock_bars(symbol, start, end, adjustment)
+    monkeypatch.setattr(bt, "make_history", lambda args: Recording())
+    code, cap = cli("stage2")  # no --rerun-reason needed
+    assert code == 0, cap.err
+    assert "settings differ" not in cap.err
+    assert ends and set(ends) == {date.fromisoformat(s1_end)}
+    assert f"- Data end: {s1_end}" in (tmp_path / "backtests" / "report-stage2.md").read_text()
+    ends.clear()
+    code, cap = cli("combined")
+    assert code == 0, cap.err
+    assert set(ends) <= {date.fromisoformat(s1_end)}
+    assert f"- Data end: {s1_end}" in (tmp_path / "backtests" / "report-combined.md").read_text()
+
+
+def test_combined_refuses_sizing_mismatch(cli, tmp_path):
+    assert cli("stage1")[0] == 0
+    assert cli("stage2")[0] == 0
+    out = tmp_path / "backtests" / "report-combined.md"
+    code, cap = cli("combined", "--notional", "50000")
+    assert code == 1 and "notional" in cap.err and not out.exists()
+    code, cap = cli("combined", "--owner-equity", "5000")
+    assert code == 1 and "owner_equity" in cap.err and not out.exists()
+    led = tmp_path / "backtests" / "ledger.jsonl"
+    lines = _ledger(led)
+    for l in lines:
+        if l["stage"] == "stage1_settings":
+            l["limits"] = {**l["limits"], "OPEN_RISK": 0.5}
+    led.write_text("\n".join(json.dumps(l) for l in lines) + "\n")
+    code, cap = cli("combined")
+    assert code == 1 and "limits" in cap.err and not out.exists()
+    code, cap = cli("combined", "--rerun-reason", "limits changed on purpose")
+    assert code == 0, cap.err
+    assert "WARNING: continuing despite the mismatch" in cap.err and out.exists()
+
+
 def test_cli_stock_candidates_present_in_stage1_report(cli, tmp_path):
     code, cap = cli("stage1", "--notional", "30000")
     assert code == 0, cap.err

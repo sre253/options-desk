@@ -13,9 +13,10 @@ Common flags: --fee-per-contract (0.03), --cache (data/history.db), --out (backt
 --no-earnings (run without an earnings blackout; loud warning),
 --held-out-marker (data/held_out.jsonl: records every held-out look, whatever --out is).
 
-stage2 refuses to run (exit 1) if its tickers, fee, earnings calendar, data end, git commit,
-limits, notional or owner equity differ from the latest stage1 settings, unless
---rerun-reason is given.
+stage2 refuses to run (exit 1) if its tickers, fee, earnings calendar, git commit, limits,
+notional or owner equity differ from the latest stage1 settings, unless --rerun-reason is
+given; combined does the same for limits, notional and owner equity. Both load data only
+through stage1's data end, so a later run sees the same history.
 """
 from __future__ import annotations
 
@@ -122,9 +123,11 @@ def prefetch_expiries(history, ticker: str) -> None:
         start = end + timedelta(days=1)
 
 
-def build_context(args, tickers: list[str], earnings) -> tuple[run.Context, list[str]]:
+def build_context(args, tickers: list[str], earnings,
+                  end: date | None = None) -> tuple[run.Context, list[str]]:
+    """Load bars through `end` (default data_end(); stage2/combined pass stage1's)."""
     history = make_history(args)
-    end = data_end()
+    end = end or data_end()
     feats, raws, factors, ok = {}, {}, {}, []
     for t in tickers:
         adj = history.stock_bars(t, WARMUP_START, end, "all")
@@ -142,12 +145,13 @@ def build_context(args, tickers: list[str], earnings) -> tuple[run.Context, list
     return ctx, ok
 
 
-def settings_lines(args, tickers, earnings, stage: str, skips: Counter | None = None) -> dict:
+def settings_lines(args, tickers, earnings, stage: str, skips: Counter | None = None,
+                   end: date | None = None) -> dict:
     out = {"Stage": stage,
            "Fee per contract per leg per side": f"${args.fee_per_contract:.3f}",
            "Tickers": ", ".join(tickers),
            "Earnings blackout": "OFF (--no-earnings)" if earnings is None else args.earnings,
-           "Data end": data_end().isoformat()}
+           "Data end": (end or data_end()).isoformat()}
     if skips:
         out["Skipped signals"] = ", ".join(f"{k}={v}" for k, v in sorted(skips.items()))
     return out
@@ -173,7 +177,11 @@ def run_settings(args, tickers: list[str], earnings) -> dict:
             "earnings": "none" if path is None else str(path),
             "earnings_sha256": None if path is None else hashlib.sha256(path.read_bytes()).hexdigest(),
             "data_end": data_end().isoformat(), "git_commit": git_commit(),
-            "limits": {n: getattr(limits, n) for n in LIMIT_NAMES},
+            **sizing_settings(args)}
+
+
+def sizing_settings(args) -> dict:
+    return {"limits": {n: getattr(limits, n) for n in LIMIT_NAMES},
             "notional": args.notional, "owner_equity": args.owner_equity}
 
 
@@ -181,18 +189,30 @@ def _num_differs(a, b) -> bool:
     return a is None or not math.isclose(a, b, abs_tol=1e-12)
 
 
-def settings_mismatch(stage1: dict | None, now: dict) -> list[str]:
+def _no_stage1_settings() -> list[str]:
+    return ["no stage1 settings in the ledger (stage1 predates them); re-run stage1"]
+
+
+def sizing_mismatch(stage1: dict | None, now: dict) -> list[str]:
+    """Limits, notional and owner equity: what every sized replay must share with stage1."""
     if stage1 is None:
-        return ["no stage1 settings in the ledger (stage1 predates them); re-run stage1"]
+        return _no_stage1_settings()
     out = []
-    for key in ("data_end", "git_commit"):
-        if stage1.get(key) != now[key]:
-            out.append(f"{key}: stage1 {stage1.get(key)} vs now {now[key]}")
     if stage1.get("limits") != now["limits"]:
         out.append(f"limits: stage1 {stage1.get('limits')} vs now {now['limits']}")
     for key in ("notional", "owner_equity"):
         if _num_differs(stage1.get(key), now[key]):
             out.append(f"{key}: stage1 {stage1.get(key)} vs now {now[key]}")
+    return out
+
+
+def settings_mismatch(stage1: dict | None, now: dict) -> list[str]:
+    """data_end is not compared: stage2 loads data through stage1's data_end instead."""
+    if stage1 is None:
+        return _no_stage1_settings()
+    out = sizing_mismatch(stage1, now)
+    if stage1.get("git_commit") != now["git_commit"]:
+        out.append(f"git_commit: stage1 {stage1.get('git_commit')} vs now {now['git_commit']}")
     if stage1.get("tickers") != now["tickers"]:
         out.append(f"tickers: stage1 {','.join(stage1.get('tickers') or [])} "
                    f"vs now {','.join(now['tickers'])}")
@@ -217,6 +237,27 @@ def _latest(ledger: Ledger, stage: str) -> dict[str, dict]:
         if line.get("stage") == stage:
             out[line["candidate_id"]] = line
     return out
+
+
+def stage1_data_end(stage1_settings: dict | None) -> date | None:
+    """The data end stage1 ran with; None (use data_end()) if it was not recorded."""
+    end = (stage1_settings or {}).get("data_end")
+    return date.fromisoformat(end) if end else None
+
+
+def refuse_on_mismatch(diffs: list[str], args, cmd: str) -> bool:
+    """Print the differences; True if the command must stop (no --rerun-reason)."""
+    if not diffs:
+        return False
+    for d in diffs:
+        print(f"settings differ from stage1: {d}", file=sys.stderr)
+    if not args.rerun_reason:
+        print(f"refusing {cmd}: re-run stage1 with these settings, or pass --rerun-reason",
+              file=sys.stderr)
+        return True
+    print(f"WARNING: continuing despite the mismatch (--rerun-reason {args.rerun_reason!r})",
+          file=sys.stderr)
+    return False
 
 
 def _verdict(ok: bool, reasons: list[str]) -> str:
@@ -275,17 +316,11 @@ def cmd_stage2(args, ledger: Ledger) -> int:
     tickers = load_tickers(args)
     earnings = load_earnings(args)
     warn_missing_earnings(tickers, earnings)
-    diffs = settings_mismatch(ledger.latest("stage1_settings"),
-                              run_settings(args, tickers, earnings))
-    if diffs:
-        for d in diffs:
-            print(f"settings differ from stage1: {d}", file=sys.stderr)
-        if not args.rerun_reason:
-            print("refusing stage2: re-run stage1 with these settings, or pass --rerun-reason",
-                  file=sys.stderr)
-            return 1
-        print(f"WARNING: continuing despite the mismatch (--rerun-reason {args.rerun_reason!r})",
-              file=sys.stderr)
+    s1_settings = ledger.latest("stage1_settings")
+    if refuse_on_mismatch(settings_mismatch(s1_settings, run_settings(args, tickers, earnings)),
+                          args, "stage2"):
+        return 1
+    end = stage1_data_end(s1_settings)
     by_id = {c.id: c for c in candidates()}
     results, is_metrics = [], {}
     for cid, line in stage1.items():
@@ -306,7 +341,7 @@ def cmd_stage2(args, ledger: Ledger) -> int:
         return 1
     print(f"{len(selected)} candidates selected for the held-out window")
 
-    ctx, tickers = build_context(args, tickers, earnings)
+    ctx, tickers = build_context(args, tickers, earnings, end)
     rows = []
     try:
         for i, c in enumerate(selected, 1):
@@ -332,7 +367,7 @@ def cmd_stage2(args, ledger: Ledger) -> int:
         ledger.mark_held_out(ids, args.rerun_reason)
     path = _out(args, "report-stage2.md")
     stage = "2 (held-out)" + (f"; rerun: {args.rerun_reason}" if args.rerun_reason else "")
-    write_report(path, rows, settings_lines(args, tickers, earnings, stage),
+    write_report(path, rows, settings_lines(args, tickers, earnings, stage, end=end),
                  args.notional, args.owner_equity)
     print(f"wrote {path}; {sum(r.verdict == 'PASS' for r in rows)} of {len(rows)} passed")
     return 0
@@ -342,6 +377,10 @@ def cmd_combined(args, ledger: Ledger) -> int:
     runs = [l for l in ledger._lines() if l.get("stage") == "held_out_run"]
     if not runs:
         raise CliError("no held-out run in the ledger; run stage2 first")
+    s1_settings = ledger.latest("stage1_settings")
+    if refuse_on_mismatch(sizing_mismatch(s1_settings, sizing_settings(args)), args, "combined"):
+        return 1
+    end = stage1_data_end(s1_settings)
     stage2 = _latest(ledger, "stage2")
     by_id = {c.id: c for c in candidates()}
     passed = [stage2[cid] for cid in runs[-1]["candidate_ids"]
@@ -350,6 +389,7 @@ def cmd_combined(args, ledger: Ledger) -> int:
     lines = ["# Combined portfolio trim", "",
              f"- Fee per contract per leg per side: ${args.fee_per_contract:.3f}",
              f"- Notional start: ${args.notional:,.0f}",
+             f"- Data end: {(end or data_end()).isoformat()}",
              f"- Window: {FULL[0]} to {FULL[1]}", f"- Stage-2 passers: {len(passed)}", ""]
     if not passed:
         lines += ["## Kept", "", "(none: no candidate passed stage 2)"]
@@ -359,7 +399,7 @@ def cmd_combined(args, ledger: Ledger) -> int:
     tickers = load_tickers(args)
     earnings = load_earnings(args)
     warn_missing_earnings(tickers, earnings)
-    ctx, tickers = build_context(args, tickers, earnings)
+    ctx, tickers = build_context(args, tickers, earnings, end)
     passers = []
     for line in passed:
         c = by_id[line["candidate_id"]]
@@ -447,7 +487,8 @@ def parse_args(argv):
     sub.add_parser("stage1", parents=[common])
     s2 = sub.add_parser("stage2", parents=[common])
     s2.add_argument("--rerun-reason")
-    sub.add_parser("combined", parents=[common])
+    cb = sub.add_parser("combined", parents=[common])
+    cb.add_argument("--rerun-reason", help="continue despite a sizing mismatch with stage1")
     ch = sub.add_parser("chart", parents=[common])
     ch.add_argument("ticker")
     ch.add_argument("day")

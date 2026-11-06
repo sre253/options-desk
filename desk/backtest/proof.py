@@ -56,12 +56,12 @@ def in_sample_pass(m: Metrics, kind: str) -> tuple[bool, list[str]]:
 
 
 def select_for_held_out(results: list[tuple[Candidate, Metrics, str]]) -> list[Candidate]:
-    """One in-sample passer per (setup, filters): best expectancy, ties to lower id."""
+    """One in-sample passer per (setup, filters, vehicle): best expectancy, ties to lower id."""
     best: dict[tuple, tuple[Candidate, Metrics]] = {}
     for cand, m, kind in results:
         if not in_sample_pass(m, kind)[0]:
             continue
-        key = (cand.setup, cand.filters)
+        key = (cand.setup, cand.filters, cand.vehicle)
         cur = best.get(key)
         if cur is None or (-m.expectancy, cand.id) < (-cur[1].expectancy, cur[0].id):
             best[key] = (cand, m)
