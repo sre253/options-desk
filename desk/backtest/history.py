@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS contracts(underlying TEXT, expiry TEXT, right TEXT,
 CREATE TABLE IF NOT EXISTS option_bars(symbol TEXT, day TEXT, close REAL, volume REAL,
   PRIMARY KEY(symbol, day));
 CREATE TABLE IF NOT EXISTS fetched(kind TEXT, key TEXT, start TEXT, end TEXT);
+CREATE INDEX IF NOT EXISTS contracts_by_expiry ON contracts(underlying, expiry, right);
+CREATE INDEX IF NOT EXISTS fetched_by_key ON fetched(kind, key);
 """
 
 

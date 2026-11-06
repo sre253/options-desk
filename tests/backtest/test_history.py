@@ -266,3 +266,14 @@ def test_request_end_is_an_explicit_utc_timestamp(tmp_path):
     ends = [call[2]["end"] for call in c.calls]
     assert ends and all(e == "2026-11-05T23:59:59Z" for e in ends)
     assert all(call[2]["start"] == "2026-10-01T00:00:00Z" for call in c.calls)
+
+
+def test_lookup_indexes_exist(tmp_path):
+    # contracts grows past 1M rows; lookups by (underlying, expiry) must not scan the table.
+    h = History(FakeClient(lambda *a: (True, {})), str(tmp_path / "h.db"))
+    names = {r[0] for r in h.db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert {"contracts_by_expiry", "fetched_by_key"} <= names
+    plan = " ".join(str(r) for r in h.db.execute(
+        "EXPLAIN QUERY PLAN SELECT symbol FROM contracts WHERE underlying=? AND expiry=? AND right=?",
+        ("SPY", "2026-12-11", "put")))
+    assert "contracts_by_expiry" in plan
