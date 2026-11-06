@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from desk.backtest.construct import Skip
-from desk.backtest.stock import StockPosition, build_stock, simulate_stock
+from desk.backtest.stock import SLIPPAGE, StockPosition, build_stock, simulate_stock
 from desk.setups.signal import Signal
 
 ENTRY = date(2026, 3, 2)
@@ -103,3 +103,23 @@ def test_stock_gap_below_stop_realises_full_loss():
     assert r.exit_reason == "stop"
     assert r.pnl == pytest.approx((80.0 * 0.9995 - 100.0) * 10)
     assert r.pnl < -r.max_loss
+
+
+def test_stock_stop_too_tight_against_raw_atr():
+    df = frame([100.0])
+    # entry 100.05; atr_raw = 2.0 x factor. Factor 1: 0.25 x 2 = 0.5.
+    assert build_stock(sig(invalid_below=99.6), ENTRY, df, factor_for(df)) == Skip("stop_too_tight")
+    assert isinstance(build_stock(sig(invalid_below=99.5), ENTRY, df, factor_for(df)), StockPosition)
+    # Factor 2: atr_raw 4 -> 1.0 minimum. Stop 49.6 adjusted = 99.2 raw: 0.85 away, too tight.
+    assert build_stock(sig(invalid_below=49.6, target=60.0), ENTRY, df,
+                       factor_for(df, 2.0)) == Skip("stop_too_tight")
+    assert isinstance(build_stock(sig(invalid_below=49.5, target=60.0), ENTRY, df,
+                                  factor_for(df, 2.0)), StockPosition)
+
+
+def test_stock_target_at_or_below_entry_skipped():
+    df = frame([100.0])
+    at_entry = 100.0 * (1 + SLIPPAGE)  # exactly the slipped entry price
+    assert build_stock(sig(target=at_entry), ENTRY, df, factor_for(df)) == Skip("target_le_entry")
+    assert build_stock(sig(target=99.0), ENTRY, df, factor_for(df)) == Skip("target_le_entry")
+    assert isinstance(build_stock(sig(target=100.2), ENTRY, df, factor_for(df)), StockPosition)

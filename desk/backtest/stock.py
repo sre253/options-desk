@@ -2,7 +2,9 @@
 
 Stop = the setup's invalid_below, target = the setup's target or 2R. All exits are
 decided on the raw daily close; a gap below the stop realises the full gap loss.
-Slippage is 0.05% of price per side, commission is zero.
+Slippage is 0.05% of price per side, commission is zero. A stop closer than
+MIN_STOP_ATR x ATR (raw) to the entry is skipped: its tiny risk inflates R-multiples
+and its size, and an ordinary day's noise stops it out.
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from desk.backtest.simulate import TradeResult
 SLIPPAGE = 0.0005
 TIME_EXIT_DAYS = 30
 EPS = 1e-9
+MIN_STOP_ATR = 0.25
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,7 @@ def build_stock(signal, entry_day: date, raw_df: pd.DataFrame, factor: pd.Series
     ts = pd.Timestamp(entry_day)
     try:
         close = float(raw_df.close.loc[ts])
+        atr_raw = signal.atr * float(factor.loc[ts])
         stop = float(to_raw(signal.invalid_below, factor, entry_day))
         target = None if signal.target is None else float(to_raw(signal.target, factor, entry_day))
     except KeyError:
@@ -49,8 +53,12 @@ def build_stock(signal, entry_day: date, raw_df: pd.DataFrame, factor: pd.Series
     entry = close * (1 + SLIPPAGE)
     if stop >= entry:
         return Skip("no_stop")
+    if entry - stop < MIN_STOP_ATR * atr_raw:
+        return Skip("stop_too_tight")
     if target is None:
         target = entry + 2 * (entry - stop)
+    elif target <= entry:
+        return Skip("target_le_entry")
     if earnings is not None:
         later = [d for d in raw_df.index if d > ts]
         end = (later[:TIME_EXIT_DAYS][-1] if later else ts).date()
