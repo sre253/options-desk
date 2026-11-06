@@ -169,7 +169,7 @@ def test_report_header_note_stale_share_and_top_skips(tmp_path):
             "Dec 2025 may exit on Jan 2026 prices.") in t
     assert "| Stale exits | Top skips | Verdict |" in t
     assert "| 25% | no_strike=12, no_leg_bar=3, over_cap=3 | PASS |" in t
-    assert "| — | — | — | — | — | — | — | — | — | PASS |" in t  # HO x5, $2k, DD, stale, skips
+    assert "| — | — | — | — | — | — | — | — | — | — | PASS |" in t  # HO x6, $2k, DD, stale, skips
 
 
 def test_stock_graded_with_debit_bar():
@@ -191,6 +191,12 @@ def test_avg_r():
     # R = pnl / max_loss (position totals): +2R, -1R, +0.5R; no-risk trade excluded from R.
     m = summarize([tr(200.0, 100.0), tr(-50.0, 50.0), tr(25.0, 50.0), tr(10.0, 0.0)])
     assert m.avg_r == pytest.approx((2.0 - 1.0 + 0.5) / 3)
+    assert m.median_r == pytest.approx(0.5)
+    # One tight-stop outlier drags avg R; the median stays with the typical trade.
+    skewed = summarize([tr(-10.0, 10.0), tr(-10.0, 10.0), tr(5.0, 10.0), tr(500.0, 10.0)])
+    assert skewed.avg_r == pytest.approx((-1 - 1 + 0.5 + 50) / 4)
+    assert skewed.median_r == pytest.approx((-1 + 0.5) / 2)
+    assert summarize([]).median_r == 0.0
     assert m.n == 4 and m.return_pct is None  # signal-level: no portfolio run yet
     assert summarize([]).avg_r == 0.0 and summarize([tr(5.0, 0.0)]).avg_r == 0.0
 
@@ -205,7 +211,7 @@ def test_report_has_vehicle_and_owner_view_columns(tmp_path):
                                                                   open_risk_cap=4), 0.05)
     assert owner_view(owner) == "7 taken / 5 unaffordable, +5.0%"
     stock = Candidate("bb_lower", (), (("k", "a|b"),), "stock")
-    is_m = replace(M(), avg_r=0.4567, return_pct=0.1234)
+    is_m = replace(M(), avg_r=0.4567, median_r=-0.25, return_pct=0.1234)
     rows = [ReportRow(stock, "stock_long", is_m, None, None, "PASS", owner_view=owner_view(owner)),
             ReportRow(C(x=1), "put_credit", M(), None, None, "FAIL: win|rate")]
     p = tmp_path / "nested" / "dir" / "r.md"  # parent created
@@ -214,14 +220,16 @@ def test_report_has_vehicle_and_owner_view_columns(tmp_path):
     head = next(l for l in t.splitlines() if l.startswith("| Setup"))
     cols = [c.strip() for c in head.strip("|").split("|")]
     assert cols[:2] == ["Setup", "Vehicle"]
-    for name in ("IS avg R", "IS % return (notional)", "HO avg R", "HO % return (notional)",
-                 "$2k view"):
+    for name in ("IS avg R", "IS median R", "IS % return (notional)", "HO avg R",
+                 "HO median R", "HO % return (notional)", "$2k view"):
         assert name in cols
+    assert cols.index("IS median R") == cols.index("IS avg R") + 1
+    assert cols.index("HO median R") == cols.index("HO avg R") + 1
     body = [l for l in t.splitlines() if l.startswith("| bb_lower") or l.startswith("| double")]
     assert len(body) == 2
     assert all(l.count(" | ") == len(cols) - 1 for l in body)  # '|' in cells is escaped
     assert "| bb_lower | stock |" in body[0] and "k=a\\|b" in body[0]
-    assert "| +0.46R | +12.3% |" in body[0] and "| 7 taken / 5 unaffordable, +5.0% |" in body[0]
+    assert "| +0.46R | -0.25R | +12.3% |" in body[0] and "| 7 taken / 5 unaffordable, +5.0% |" in body[0]
     assert "| double_bottom | option |" in body[1] and "FAIL: win\\|rate" in body[1]
     assert "- Limits: PER_TRADE 5%, OPEN_RISK 30%, DAILY_LOSS 5%, KILL_FRAC 75%, PER_TICKER 10%" in t
     assert "- NOTIONAL_START: $25,000" in t and "- OWNER_EQUITY: $2,000" in t

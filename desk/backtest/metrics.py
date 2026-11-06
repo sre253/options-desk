@@ -1,10 +1,12 @@
 """Trade-list summary statistics. A win is net P&L after fees > 0.
 
 R-multiple of a trade = pnl / max_loss (both position totals); trades with no defined
-risk (max_loss <= 0) are left out of avg_r."""
+risk (max_loss <= 0) are left out of avg_r and median_r. median_r is reported beside
+avg_r because a few small-risk trades can dominate the mean."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from statistics import median
 
 from desk.backtest.simulate import TradeResult
 
@@ -21,6 +23,7 @@ class Metrics:
     avg_loss: float  # mean pnl of non-winning trades (<= 0)
     worst: float
     avg_r: float = 0.0
+    median_r: float = 0.0
     return_pct: float | None = None  # from a portfolio run; None for signal-level summaries
 
 
@@ -40,4 +43,5 @@ def summarize(trades: list[TradeResult]) -> Metrics:
         pnl_by_year=dict(sorted(by_year.items())), expectancy=total / n,
         avg_win=sum(wins) / len(wins) if wins else 0.0,
         avg_loss=sum(losses) / len(losses) if losses else 0.0,
-        worst=min(t.pnl for t in trades), avg_r=sum(rs) / len(rs) if rs else 0.0)
+        worst=min(t.pnl for t in trades), avg_r=sum(rs) / len(rs) if rs else 0.0,
+        median_r=median(rs) if rs else 0.0)

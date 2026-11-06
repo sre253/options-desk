@@ -46,9 +46,10 @@ def owner_view(p: PortfolioResult) -> str:
 
 def _m(m: Metrics | None) -> list[str]:
     if m is None:
-        return [DASH] * 5
+        return [DASH] * 6
     ret = DASH if m.return_pct is None else f"{m.return_pct:+.1%}"
-    return [str(m.n), f"{m.win_rate * 100:.0f}%", f"${m.pnl:,.0f}", f"{m.avg_r:+.2f}R", ret]
+    return [str(m.n), f"{m.win_rate * 100:.0f}%", f"${m.pnl:,.0f}", f"{m.avg_r:+.2f}R",
+            f"{m.median_r:+.2f}R", ret]
 
 
 def _cell(x: str) -> str:
@@ -78,8 +79,8 @@ def write_report(path, rows: list[ReportRow], settings: dict,
     ]
     lines += [f"- {k}: {v}" for k, v in settings.items()]
     header = ["Setup", "Vehicle", "Filters", "Params", "Structure",
-              "IS n", "IS win%", "IS P&L", "IS avg R", "IS % return (notional)",
-              "HO n", "HO win%", "HO P&L", "HO avg R", "HO % return (notional)",
+              "IS n", "IS win%", "IS P&L", "IS avg R", "IS median R", "IS % return (notional)",
+              "HO n", "HO win%", "HO P&L", "HO avg R", "HO median R", "HO % return (notional)",
               f"${owner_equity / 1000:g}k view", "Max DD %", "Stale exits", "Top skips",
               "Verdict"]
     lines += [f"- Candidates tried: {len(rows)}", "",
