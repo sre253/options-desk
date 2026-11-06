@@ -242,3 +242,14 @@ def test_report_has_vehicle_and_owner_view_columns(tmp_path):
     t = p.read_text()
     assert "- NOTIONAL_START: $50,000" in t and "- OWNER_EQUITY: $5,000" in t
     assert "| $5k view |" in t
+
+
+def test_buy_and_hold_return():
+    import pandas as pd
+    from desk.backtest.metrics import buy_and_hold
+    idx = pd.to_datetime(["2024-01-31", "2024-02-01", "2025-06-30", "2025-12-31", "2026-01-02"])
+    df = pd.DataFrame({"close": [90.0, 100.0, 120.0, 142.8, 150.0]}, index=idx)
+    # first close on/after start, last close on/before end
+    assert buy_and_hold(df, date(2024, 2, 1), date(2025, 12, 31)) == pytest.approx(0.428)
+    assert buy_and_hold(df, date(2024, 2, 1), date(2026, 12, 31)) == pytest.approx(0.5)
+    assert buy_and_hold(df, date(2027, 1, 1), date(2027, 6, 1)) is None

@@ -45,3 +45,13 @@ def summarize(trades: list[TradeResult]) -> Metrics:
         avg_loss=sum(losses) / len(losses) if losses else 0.0,
         worst=min(t.pnl for t in trades), avg_r=sum(rs) / len(rs) if rs else 0.0,
         median_r=median(rs) if rs else 0.0)
+
+
+def buy_and_hold(adj_df, start, end) -> float | None:
+    """Benchmark: return from the first close on/after `start` to the last close on/before
+    `end` (split- and dividend-adjusted frame). None if the window has no bars."""
+    import pandas as pd
+    window = adj_df.close[(adj_df.index >= pd.Timestamp(start)) & (adj_df.index <= pd.Timestamp(end))]
+    if len(window) < 2:
+        return None
+    return float(window.iloc[-1] / window.iloc[0] - 1)

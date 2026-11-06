@@ -444,3 +444,11 @@ def test_prefetched_expiries_serve_nearby_entry_days_without_refetch(tmp_path):
     for entry in (date(2024, 2, 1), date(2025, 6, 2), date(2025, 6, 3), date(2026, 10, 30)):
         assert _nearest_expiry(h, "AAPL", entry, 38) is not None
     assert client.calls == n  # every lookup was a cache hit (file or this run's memory)
+
+
+def test_report_shows_spy_buy_and_hold(cli, tmp_path):
+    code, cap = cli("stage1")
+    assert code == 0, cap.err
+    report = (tmp_path / "backtests" / "report-stage1.md").read_text()
+    assert "- SPY buy-and-hold (in-sample):" in report
+    assert "%" in report.split("- SPY buy-and-hold (in-sample):")[1].splitlines()[0]

@@ -145,6 +145,17 @@ def build_context(args, tickers: list[str], earnings,
     return ctx, ok
 
 
+def benchmark_lines(ctx, windows: dict) -> dict:
+    """SPY buy-and-hold over each window, so every setup can be judged against just holding."""
+    from desk.backtest.metrics import buy_and_hold
+    spy = ctx.feature_frames.get("SPY") if ctx is not None else None
+    out = {}
+    for label, (start, end) in windows.items():
+        r = buy_and_hold(spy, start, end) if spy is not None else None
+        out[f"SPY buy-and-hold ({label})"] = "n/a (SPY not loaded)" if r is None else f"{r:+.1%}"
+    return out
+
+
 def settings_lines(args, tickers, earnings, stage: str, skips: Counter | None = None,
                    end: date | None = None) -> dict:
     out = {"Stage": stage,
@@ -303,8 +314,10 @@ def cmd_stage1(args, ledger: Ledger) -> int:
         print(f"[{i}/{len(cands)}] {c.id} {c.setup} n={m.n} win={m.win_rate:.0%} "
               f"{'PASS' if ok else 'fail'}", flush=True)
     path = _out(args, "report-stage1.md")
-    write_report(path, rows, settings_lines(args, tickers, earnings, "1 (in-sample only)",
-                                            all_skips), args.notional, args.owner_equity)
+    write_report(path, rows, {**settings_lines(args, tickers, earnings, "1 (in-sample only)",
+                                               all_skips),
+                              **benchmark_lines(ctx, {"in-sample": IN_SAMPLE})},
+                 args.notional, args.owner_equity)
     print(f"wrote {path}; {sum(r.verdict == 'PASS' for r in rows)} of {len(rows)} passed")
     return 0
 
@@ -367,7 +380,9 @@ def cmd_stage2(args, ledger: Ledger) -> int:
         ledger.mark_held_out(ids, args.rerun_reason)
     path = _out(args, "report-stage2.md")
     stage = "2 (held-out)" + (f"; rerun: {args.rerun_reason}" if args.rerun_reason else "")
-    write_report(path, rows, settings_lines(args, tickers, earnings, stage, end=end),
+    write_report(path, rows, {**settings_lines(args, tickers, earnings, stage, end=end),
+                              **benchmark_lines(ctx, {"in-sample": IN_SAMPLE,
+                                                      "held-out": HELD_OUT})},
                  args.notional, args.owner_equity)
     print(f"wrote {path}; {sum(r.verdict == 'PASS' for r in rows)} of {len(rows)} passed")
     return 0
