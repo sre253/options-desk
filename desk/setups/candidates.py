@@ -5,6 +5,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from itertools import product
+from typing import Literal
 
 import pandas as pd
 
@@ -18,13 +19,19 @@ class Candidate:
     setup: str
     filters: tuple[str, ...]
     params: tuple[tuple[str, object], ...]
+    vehicle: Literal["option", "stock"] = "option"
 
     @property
     def id(self) -> str:
-        blob = json.dumps({"setup": self.setup, "filters": list(self.filters),
+        blob = json.dumps({"setup": self.setup, "filters": list(self.filters), "vehicle": self.vehicle,
                            "params": sorted([k, v] for k, v in self.params)},
                           sort_keys=True, separators=(",", ":"))
         return hashlib.sha1(blob.encode()).hexdigest()[:10]
+
+
+STOCK_SETUPS = ("double_bottom", "triple_bottom", "range_floor", "hammer_support",
+                "bb_lower", "golden_cross", "breakout_up", "cup_handle")
+_CONSTRUCTION = ("buffer_atr", "dte", "candidate_id")
 
 
 def enumerate_candidates(max_candidates: int = 400) -> list[Candidate]:
@@ -34,6 +41,12 @@ def enumerate_candidates(max_candidates: int = 400) -> list[Candidate]:
         for fs in FILTER_SETS:
             for vals in product(*(spec.grid[k] for k in keys)):
                 out.append(Candidate(name, tuple(fs), tuple(zip(keys, vals))))
+    for name in STOCK_SETUPS:
+        grid = {k: v for k, v in SETUPS[name].grid.items() if k not in _CONSTRUCTION}
+        keys = sorted(grid)
+        for fs in FILTER_SETS:
+            for vals in product(*(grid[k] for k in keys)):
+                out.append(Candidate(name, tuple(fs), tuple(zip(keys, vals)), "stock"))
     if len(out) > max_candidates:
         raise ValueError(f"{len(out)} candidates exceeds max_candidates={max_candidates}")
     return out

@@ -6,7 +6,7 @@ import pytest
 from desk.backtest.metrics import Metrics
 from desk.backtest.proof import (
     HeldOutAlreadyRun, Ledger, combined_trim, final_pass, guard_held_out,
-    in_sample_pass, select_for_held_out, structure_of, STRUCTURE_OF)
+    KIND, WIN_BAR, in_sample_pass, select_for_held_out, structure_of, STRUCTURE_OF)
 from desk.backtest.report import ReportRow, write_report
 from desk.backtest.run import PortfolioResult
 from desk.setups.candidates import Candidate
@@ -165,3 +165,12 @@ def test_report_header_note_stale_share_and_top_skips(tmp_path):
     assert "| Stale exits | Top skips | Verdict |" in t
     assert "| 25% | no_strike=12, no_leg_bar=3, over_cap=3 | PASS |" in t
     assert "| — | — | — | — | — | — | PASS |" in t  # HO n/win/P&L, DD, stale, skips
+
+
+def test_stock_graded_with_debit_bar():
+    assert structure_of("breakout_up", "stock") == "stock_long"
+    assert structure_of("breakout_up") == "call_debit"
+    assert KIND["stock_long"] == "debit"
+    assert WIN_BAR[KIND["stock_long"]] == 0.45
+    ok, reasons = in_sample_pass(M(wr=0.5), KIND[structure_of("bb_lower", "stock")])
+    assert "win_rate" not in reasons

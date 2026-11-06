@@ -117,7 +117,7 @@ class FakeHistory:
         return out
 
 
-SUBSET = [c for c in enumerate_candidates() if c.setup in ("bb_lower", "bb_upper") and not c.filters]
+SUBSET = [c for c in enumerate_candidates() if c.vehicle == "option" and c.setup in ("bb_lower", "bb_upper") and not c.filters]
 
 
 @pytest.fixture

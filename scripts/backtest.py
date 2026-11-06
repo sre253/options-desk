@@ -65,7 +65,8 @@ def make_history(args):
 
 
 def candidates():
-    return enumerate_candidates()
+    # stock candidates need vehicle routing in signal_level (Task 4); option-only until then
+    return [c for c in enumerate_candidates() if c.vehicle == "option"]
 
 
 def data_end() -> date:

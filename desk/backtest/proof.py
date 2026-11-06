@@ -19,7 +19,7 @@ MIN_TRADES_HELD_OUT = 10
 MIN_TRADES_IN_SAMPLE = 20
 WIN_BAR = {"credit": 0.65, "debit": 0.45}
 KIND = {"put_credit": "credit", "call_credit": "credit", "iron_condor": "credit",
-        "call_debit": "debit", "put_debit": "debit"}
+        "call_debit": "debit", "put_debit": "debit", "stock_long": "debit"}
 
 STRUCTURE_OF = {
     "double_bottom": "put_credit", "triple_bottom": "put_credit", "range_floor": "put_credit",
@@ -32,8 +32,8 @@ STRUCTURE_OF = {
 }
 
 
-def structure_of(setup_name: str) -> str:
-    return STRUCTURE_OF[setup_name]
+def structure_of(setup_name: str, vehicle: str = "option") -> str:
+    return "stock_long" if vehicle == "stock" else STRUCTURE_OF[setup_name]
 
 
 class HeldOutAlreadyRun(RuntimeError):

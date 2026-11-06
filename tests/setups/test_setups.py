@@ -223,8 +223,36 @@ def test_filters_block_wrong_direction(make_df):
     assert not FILTERS["heikin_ashi"](up, 0, "bull")
 
 
-def test_enumeration_count_and_cap():
+BULLISH = {"double_bottom", "triple_bottom", "range_floor", "hammer_support",
+           "bb_lower", "golden_cross", "breakout_up", "cup_handle"}
+
+
+def test_enumeration_count_399_and_77_stock():
     cands = enumerate_candidates()
+    assert len(cands) == 399
+    assert len({c.id for c in cands}) == 399
+    assert sum(c.vehicle == "stock" for c in cands) == 77
+
+
+def test_stock_candidates_only_bullish_and_no_construction_params():
+    cands = enumerate_candidates()
+    stock = [c for c in cands if c.vehicle == "stock"]
+    assert {c.setup for c in stock} == BULLISH
+    for c in stock:
+        keys = {k for k, _ in c.params}
+        assert not keys & {"buffer_atr", "dte", "candidate_id"}
+        assert keys == set(SETUPS[c.setup].grid) - {"buffer_atr", "dte"}
+    assert {c.filters for c in stock} == {tuple(f) for f in FILTER_SETS}
+
+
+def test_candidate_id_includes_vehicle():
+    a = Candidate("double_bottom", ("trend",), (("near_atr", 0.5),))
+    b = Candidate("double_bottom", ("trend",), (("near_atr", 0.5),), "stock")
+    assert a.vehicle == "option" and a.id != b.id
+
+
+def test_enumeration_count_and_cap():
+    cands = [c for c in enumerate_candidates() if c.vehicle == "option"]
     assert len(cands) == 322
     assert len({c.id for c in cands}) == 322
     assert len(FILTER_SETS) == 7
