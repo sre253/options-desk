@@ -21,6 +21,8 @@ EXPIRY_TOLERANCE = timedelta(days=10)
 # Skip up front so de-dup warm-up detections from 2023 spend no API calls.
 OPTION_HISTORY_START = date(2024, 1, 1)
 MIN_CREDIT = 0.10
+STRIKE_TRIES = 3  # next listed strikes tried when one had no quote yet
+UNQUOTED = "no_leg_bar"
 EPS = 1e-9
 
 
@@ -91,8 +93,9 @@ class _Prices:
             quote = Quote(close if close is not None else ((bid or 0) + (ask or 0)) / 2, bid, ask)
             self._q[sym] = quote if (close is not None or quote.usable) else None
             vol = _num(row, "volume") or 0.0
-            self._size[sym] = {"sell": max(vol, _num(row, "bid_size") or 0.0) if quote.usable else vol,
-                               "buy": max(vol, _num(row, "ask_size") or 0.0) if quote.usable else vol}
+            # with a closing quote, only the size displayed at that price was available
+            self._size[sym] = {"sell": (_num(row, "bid_size") or 0.0) if quote.usable else vol,
+                               "buy": (_num(row, "ask_size") or 0.0) if quote.usable else vol}
 
     def get(self, symbol: str) -> float | None:
         self.load([symbol])
@@ -105,7 +108,7 @@ class _Prices:
         return None if q is None else fills.quote_leg(q, side)
 
     def liquidity(self, symbol: str, side: str) -> float:
-        """Contracts we could have traded on `side`: the day's volume, or the quoted size."""
+        """Contracts we could have traded on `side`: the quoted size, else the day's volume."""
         self.load([symbol])
         return self._size.get(symbol, {}).get(side, 0.0)
 
@@ -132,6 +135,14 @@ class _Ladder:
     def fill(self, strike: float, side: str, fills: FillModel) -> float | None:
         return self._prices.fill(self.by_strike[strike], side, fills)
 
+    def first_quoted(self, strikes: list[float], tries: int = STRIKE_TRIES) -> float | None:
+        """First of `strikes` (in preference order) with an entry-day price. The contract list
+        holds every strike ever listed for the expiry, including ones added after the entry
+        day; a trader would have used the next listed strike."""
+        cands = strikes[:tries]
+        self.load(cands)
+        return next((k for k in cands if self.price(k) is not None), None)
+
     def leg(self, strike: float, side: str) -> LegSpec:
         return LegSpec(self.by_strike[strike], side, self.right, strike)
 
@@ -148,14 +159,23 @@ def _is_monthly(d: date) -> bool:
     return d.weekday() == 4 and 15 <= d.day <= 21
 
 
+def _monthly_in(listed: set[date], d: date) -> bool:
+    """Third Friday, or the Thursday before it when that Friday is a market holiday (no Friday
+    expiry listed, e.g. Good Friday 2025-04-18 -> 2025-04-17)."""
+    if _is_monthly(d):
+        return True
+    return d.weekday() == 3 and _is_monthly(d + timedelta(days=1)) and (d + timedelta(days=1)) not in listed
+
+
 def _expiry_candidates(history, ticker: str, entry_day: date, dte: int) -> list[date]:
     """Listed expiries within the tolerance of entry + dte: monthlies first, then the rest, each
     by closeness. Short-dated expiries (dailies/weeklies) are listed only weeks ahead, so an
     expiry in the contract list may not have been tradable yet on the entry day."""
     target = entry_day + timedelta(days=int(dte))
     cands = history.expiries(ticker, target - EXPIRY_TOLERANCE, target + EXPIRY_TOLERANCE)
+    listed = set(cands)
     cands = [e for e in cands if abs(e - target) <= EXPIRY_TOLERANCE]
-    return sorted(cands, key=lambda e: (not _is_monthly(e), abs(e - target), e))
+    return sorted(cands, key=lambda e: (not _monthly_in(listed, e), abs(e - target), e))
 
 
 def _nearest_expiry(history, ticker: str, entry_day: date, dte: int) -> date | None:
@@ -174,11 +194,15 @@ def _credit_net(fills: FillModel, short: tuple[_Ladder, float], long: tuple[_Lad
 
 
 def _short_strike(strikes: list[float], level: float, below: bool) -> float | None:
+    ordered = _beyond(strikes, level, below)
+    return ordered[0] if ordered else None
+
+
+def _beyond(strikes: list[float], level: float, below: bool) -> list[float]:
+    """Strikes at/beyond `level` (below it for puts), nearest first."""
     if below:
-        ok = [k for k in strikes if k <= level + EPS]
-        return max(ok) if ok else None
-    ok = [k for k in strikes if k >= level - EPS]
-    return min(ok) if ok else None
+        return sorted((k for k in strikes if k <= level + EPS), reverse=True)
+    return sorted(k for k in strikes if k >= level - EPS)
 
 
 def _wing_strike(ladder: _Ladder, short: float, atr_raw: float) -> float | None:
@@ -187,7 +211,8 @@ def _wing_strike(ladder: _Ladder, short: float, atr_raw: float) -> float | None:
     wing = [k for k in ladder.strikes if (k < short - EPS if puts else k > short + EPS)]
     if not wing:
         return None
-    return min(wing, key=lambda k: (abs(abs(short - k) - atr_raw), abs(short - k)))
+    ordered = sorted(wing, key=lambda k: (abs(abs(short - k) - atr_raw), abs(short - k)))
+    return ladder.first_quoted(ordered) or UNQUOTED  # wing strikes exist but none had a price
 
 
 def _quantity(max_loss: float, cap: float) -> int:
@@ -209,6 +234,8 @@ def _credit_spread(ladder: _Ladder, short: float, atr_raw: float, fills):
     long = _wing_strike(ladder, short, atr_raw)
     if long is None:
         return "no_strike"
+    if long == UNQUOTED:
+        return UNQUOTED
     ladder.load([long])
     width = abs(short - long)
     net = _credit_net(fills, (ladder, short), (ladder, long))
@@ -220,6 +247,8 @@ def _build_condor(puts, calls, ps, cs, atr_raw, fills):
     pl, cl = _wing_strike(puts, ps, atr_raw), _wing_strike(calls, cs, atr_raw)
     if pl is None or cl is None:
         return "no_strike"
+    if UNQUOTED in (pl, cl):
+        return UNQUOTED
     puts.load([pl])
     calls.load([cl])
     pn = _credit_net(fills, (puts, ps), (puts, pl))
@@ -234,14 +263,16 @@ def _debit_spread(ladder: _Ladder, close: float, target: float | None, fills):
     calls = ladder.right == "call"
     if target is None:
         return "no_strike"
-    longs = [k for k in ladder.strikes if (k >= close - EPS if calls else k <= close + EPS)]
-    if not longs:
+    longs = _beyond(ladder.strikes, close, below=not calls)  # at/just beyond the close
+    shorts = _beyond(ladder.strikes, target, below=calls)    # at/just inside the target
+    if not longs or not shorts:
         return "no_strike"
-    long = min(longs) if calls else max(longs)
-    short = _short_strike(ladder.strikes, target, below=calls)
-    if short is None or not (short > long + EPS if calls else short < long - EPS):
+    ladder.load(longs[:STRIKE_TRIES] + shorts[:STRIKE_TRIES])
+    long, short = ladder.first_quoted(longs), ladder.first_quoted(shorts)
+    if long is None or short is None:
+        return "no_leg_bar"
+    if not (short > long + EPS if calls else short < long - EPS):
         return "no_strike"
-    ladder.load([long, short])
     lp, sp = ladder.fill(long, "buy", fills), ladder.fill(short, "sell", fills)
     if lp is None or sp is None:
         return "no_leg_bar"
@@ -314,10 +345,11 @@ def _build_at(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd
         if anchor is None:
             return Skip("no_strike")
         level = anchor - buffer if structure == "put_credit" else anchor + buffer
-        short = _short_strike(ladder.strikes, level, below=structure == "put_credit")
-        if short is None:
+        beyond = _beyond(ladder.strikes, level, below=structure == "put_credit")
+        if not beyond:
             return Skip("no_strike")
-        if ladder.price(short) is None:
+        short = ladder.first_quoted(beyond)  # further out if the nearest was not listed yet
+        if short is None:
             return Skip("no_leg_bar")
         res = _credit_spread(ladder, short, atr_raw, fills)
         if isinstance(res, str):
@@ -329,12 +361,12 @@ def _build_at(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd
     if structure == "iron_condor":
         if floor is None or ceiling is None:
             return Skip("no_strike")
-        ps = _short_strike(puts.strikes, floor - buffer, below=True)
-        cs = _short_strike(calls.strikes, ceiling + buffer, below=False)
-        if ps is None or cs is None:
+        pb = _beyond(puts.strikes, floor - buffer, below=True)
+        cb = _beyond(calls.strikes, ceiling + buffer, below=False)
+        if not pb or not cb:
             return Skip("no_strike")
-        prices.load([puts.by_strike[ps], calls.by_strike[cs]])
-        if puts.price(ps) is None or calls.price(cs) is None:
+        ps, cs = puts.first_quoted(pb), calls.first_quoted(cb)
+        if ps is None or cs is None:
             return Skip("no_leg_bar")
         res = _build_condor(puts, calls, ps, cs, atr_raw, fills)
         if isinstance(res, str):

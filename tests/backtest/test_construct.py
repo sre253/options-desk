@@ -338,3 +338,35 @@ def test_falls_back_to_the_next_expiry_when_the_first_has_no_quotes():
                   expiries=(date(2026, 4, 7), date(2026, 4, 17)))
     pos = run(sig(atr=1.0), h, params={**PARAMS, "dte": 38})
     assert isinstance(pos, Position) and pos.expiry == date(2026, 4, 7)
+
+
+def test_short_strike_not_yet_listed_moves_further_out():
+    # floor 100 -> short 100P, but 100P had no quote that day (added later): use 99P, wing 98P
+    h = FakeHistory(STRIKES, {("put", 99.0): 1.5, ("put", 98.0): 0.8})
+    pos = run(sig(atr=1.0), h)
+    assert isinstance(pos, Position), pos
+    assert [l.strike for l in pos.legs] == [99.0, 98.0]
+
+
+def test_wing_not_yet_listed_uses_the_next_closest():
+    # short 100P; 1-ATR wing 99P unquoted -> next closest 98P
+    h = FakeHistory(STRIKES, {("put", 100.0): 1.5, ("put", 98.0): 0.6})
+    pos = run(sig(atr=1.0), h)
+    assert isinstance(pos, Position), pos
+    assert [l.strike for l in pos.legs] == [100.0, 98.0]
+
+
+def test_quoted_size_alone_caps_qty_even_when_volume_is_larger():
+    h = QuoteHistory([95, 96, 97, 98, 99, 100, 101],
+                     {("put", 100.0): (1.50, 1.48, 1.52, 500, 7, 9),
+                      ("put", 99.0): (0.80, 0.78, 0.82, 500, 9, 7)})
+    pos = run(sig(atr=1.0), h, fills=FillModel(fee_per_contract=0.0))
+    assert isinstance(pos, Position) and pos.qty == 7
+
+
+def test_holiday_thursday_counts_as_the_monthly():
+    from desk.backtest.construct import _expiry_candidates
+    class H:  # Good Friday 2025-04-18: the April monthly expires Thursday 2025-04-17
+        def expiries(self, u, s, e):
+            return [d for d in (date(2025, 4, 11), date(2025, 4, 17), date(2025, 4, 25)) if s <= d <= e]
+    assert _expiry_candidates(H(), "SPY", date(2025, 3, 6), 38)[0] == date(2025, 4, 17)

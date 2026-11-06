@@ -31,6 +31,17 @@ CREATE INDEX IF NOT EXISTS theta_fetched_by_symbol ON theta_fetched(symbol);
 """
 
 
+def _f(x) -> float | None:
+    """float, or None for None/NaN (pandas object columns can hold None)."""
+    if x is None:
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return None if v != v else v
+
+
 class ThetaOptionHistory:
     def __init__(self, base, client, cache_path: str, max_per_minute: int = 18,
                  today: Callable[[], date] | None = None,
@@ -43,8 +54,12 @@ class ThetaOptionHistory:
         self.db = sqlite3.connect(cache_path)
         self.db.executescript(_SCHEMA)
 
-    def __getattr__(self, name):  # stock_bars, contracts, expiries, ... from the Alpaca history
-        return getattr(self.base, name)
+    _DELEGATED = ("stock_bars", "contracts", "expiries")
+
+    def __getattr__(self, name):  # only these come from the Alpaca history
+        if name in ThetaOptionHistory._DELEGATED:
+            return getattr(self.__dict__["base"], name)
+        raise AttributeError(name)
 
     # ---- option bars -------------------------------------------------------------------
     def option_bars(self, symbols: list[str], start: date, end: date) -> dict[str, pd.DataFrame]:
@@ -80,10 +95,9 @@ class ThetaOptionHistory:
         if df is not None and len(df):
             for r in df.itertuples(index=False):
                 day = pd.Timestamp(r.created).date().isoformat()
-                vol = float(r.volume or 0)
-                close = float(r.close) if vol > 0 else None  # a 0.00 close with no trades is no price
-                rows.append((sym, day, close, vol, float(r.bid), float(r.ask),
-                             float(r.bid_size), float(r.ask_size)))
+                vol = _f(r.volume) or 0.0
+                close = _f(r.close) if vol > 0 else None  # a 0.00 close with no trades is no price
+                rows.append((sym, day, close, vol, _f(r.bid), _f(r.ask), _f(r.bid_size), _f(r.ask_size)))
         with self.db:
             self.db.executemany("INSERT OR REPLACE INTO theta_eod VALUES (?,?,?,?,?,?,?,?)", rows)
             self.db.execute("INSERT INTO theta_fetched VALUES (?,?,?)",
