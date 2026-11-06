@@ -113,7 +113,10 @@ def test_qty_capped_by_leg_volume():
     hist = FakeHistory(STRIKES, prices)
     hist.volume = 7.0
     pos = run(sig(atr=1.0), hist, equity=25_000.0)
-    assert pos.qty == 7
+    assert pos.qty == 7 and pos.max_qty == 7
+    hist.volume = 40.0  # cap binds: qty 25, liquidity cap still recorded
+    pos = run(sig(atr=1.0), hist, equity=25_000.0)
+    assert (pos.qty, pos.max_qty) == (25, 40)
     hist.volume = 0.0
     assert run(sig(atr=1.0), hist, equity=25_000.0) == Skip("over_cap")
 

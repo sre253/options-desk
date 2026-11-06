@@ -305,4 +305,7 @@ def test_option_pnl_scales_with_qty():
     assert three.marks == tuple((d, 3 * m) for d, m in one.marks)
     assert (three.qty, three.unit_max_loss, three.max_loss) == (3, 400.0, 1200.0)
     assert (three.direction, three.unit_cost) == ("bull", 0.0)
+    assert one.max_qty is None  # no liquidity cap recorded on the position
+    capped = simulate(put_credit(entry_fees=2.0, qty=3, max_qty=4), h, raw({d: 105.0 for d in D}), fees)
+    assert capped.max_qty == 4
     assert one.pnl != 50.0  # fees applied

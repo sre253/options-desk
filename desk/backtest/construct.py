@@ -46,6 +46,7 @@ class Position:
     target_raw: float | None
     entry_fees: float
     qty: int = 1  # contracts per leg; money fields above are per unit
+    max_qty: int | None = None  # smallest entry-day leg volume: the liquidity cap on qty
 
 
 @dataclass(frozen=True)
@@ -246,7 +247,8 @@ def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Ser
             ticker=ticker, candidate_id=params.get("candidate_id", ""), structure=structure,
             legs=tuple(legs), expiry=expiry, entry_day=entry_day, entry_net=net, width=width,
             max_loss=max_loss, max_gain=max_gain, invalid_below_raw=inv_below,
-            invalid_above_raw=inv_above, target_raw=target, entry_fees=fills.fees(len(legs)), qty=qty)
+            invalid_above_raw=inv_above, target_raw=target, entry_fees=fills.fees(len(legs)), qty=qty,
+            max_qty=int(liquidity))
 
     if structure in ("put_credit", "call_credit"):
         ladder = puts if structure == "put_credit" else calls

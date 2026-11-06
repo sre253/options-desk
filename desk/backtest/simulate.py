@@ -42,6 +42,7 @@ class TradeResult:
     unit_max_loss: float = 0.0  # dollars per unit (contract set or share)
     direction: str = "bull"  # "bull" | "bear" | "neutral"
     unit_cost: float = 0.0  # stock entry price per share; 0 for options
+    max_qty: int | None = None  # liquidity cap on units (options); None = uncapped (stocks)
 
 
 class MissingEntryBar(ValueError):
@@ -108,7 +109,7 @@ def simulate(pos: Position, history, raw_df: pd.DataFrame, fills: FillModel,
         return TradeResult(pos.ticker, pos.candidate_id, pos.structure, pos.entry_day, ts.date(),
                            reason, mark - (pos.entry_fees + fees) * pos.qty,
                            pos.max_loss * pos.qty, tuple(marks), stale_exit, pos.qty,
-                           pos.max_loss, DIRECTION[pos.structure])
+                           pos.max_loss, DIRECTION[pos.structure], max_qty=pos.max_qty)
 
     for ts in days:
         spot = float(raw_df.close.loc[ts])

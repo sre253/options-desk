@@ -20,11 +20,12 @@ def d(n):
 
 
 def trade(entry, exit_, pnl, ticker="AAA", unit_ml=1250.0, marks=(), cid="c", qty=1,
-          direction="bull", unit_cost=0.0, structure="put_credit"):
+          direction="bull", unit_cost=0.0, structure="put_credit", max_qty=None):
     """pnl and marks are for the trade's own qty; portfolio() re-sizes them."""
     return TradeResult(ticker, cid, structure, d(entry), d(exit_), "target", pnl,
                        unit_ml * qty, tuple((d(k), v) for k, v in marks), qty=qty,
-                       unit_max_loss=unit_ml, direction=direction, unit_cost=unit_cost)
+                       unit_max_loss=unit_ml, direction=direction, unit_cost=unit_cost,
+                       max_qty=max_qty)
 
 
 def sig(day, ticker="AAA"):
@@ -337,3 +338,20 @@ def test_stock_candidate_skips_non_bullish(monkeypatch):
     monkeypatch.setattr(R, "scan", lambda df, t, c: [bear])
     trades, skips = R.signal_level(Candidate("s", (), (), "stock"), ["AAA"], d(0), d(9), make_ctx())
     assert trades == [] and skips == Counter(not_bullish=1)
+
+
+def test_resize_never_exceeds_liquidity_cap():
+    # Built at 1 contract because only 1 traded on entry day; at $25k the limit alone
+    # would give floor(1250 / 100) = 12, i.e. +$600 instead of +$50.
+    capped = trade(0, 1, 50.0, "A", unit_ml=100.0, max_qty=1)
+    r = R.portfolio([capped])
+    assert r.final_equity == pytest.approx(25_050.0)
+    # After equity compounds upward (a +$5000 win first), the cap still holds.
+    win = trade(0, 2, 5000.0, "B", unit_ml=1250.0)
+    later = trade(3, 4, 50.0, "C", unit_ml=100.0, max_qty=1)
+    r = R.portfolio([win, later])
+    assert r.taken == 2 and r.final_equity == pytest.approx(30_050.0)
+    # A cap above the limit's quantity does not bind; no cap (stocks) is unlimited.
+    loose = trade(0, 1, 50.0, "A", unit_ml=100.0, max_qty=40)
+    assert R.portfolio([loose]).final_equity == pytest.approx(25_000 + 12 * 50)
+    assert R._units(trade(0, 1, 1.0, unit_ml=100.0, max_qty=3), 1_000_000.0) == 3

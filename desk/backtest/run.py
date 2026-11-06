@@ -161,10 +161,13 @@ _OPPOSITE = {"bull": "bear", "bear": "bull"}
 
 
 def _units(t: TradeResult, equity: float) -> int:
-    """Units of t affordable on `equity`: the per-trade limit, and full cost for stocks."""
+    """Units of t affordable on `equity`: the per-trade limit, full cost for stocks, and
+    never more than the entry-day liquidity cap the trade was built under."""
     if t.unit_max_loss <= 0 or t.qty <= 0:  # no defined unit risk: never sized
         return 0
     q = math.floor(PER_TRADE * equity / t.unit_max_loss)
+    if t.max_qty is not None:
+        q = min(q, t.max_qty)
     if t.unit_cost > 0:
         q = min(q, math.floor(equity / t.unit_cost))
     return max(q, 0)
