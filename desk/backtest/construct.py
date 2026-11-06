@@ -17,6 +17,9 @@ from desk.broker.alpaca import parse_occ
 from desk.backtest.limits import NOTIONAL_START, per_trade_limit
 
 EXPIRY_TOLERANCE = timedelta(days=10)
+# Alpaca has no option daily bars before early 2024, so a build there can only ever skip.
+# Skip up front so de-dup warm-up detections from 2023 spend no API calls.
+OPTION_HISTORY_START = date(2024, 1, 1)
 MIN_CREDIT = 0.10
 EPS = 1e-9
 
@@ -213,6 +216,8 @@ def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Ser
           earnings=None) -> Position | Skip:
     ticker = signal.ticker
     cap = per_trade_limit(equity)
+    if entry_day < OPTION_HISTORY_START:
+        return Skip("no_option_history")
 
     expiry = _nearest_expiry(history, ticker, entry_day, params["dte"])
     if expiry is None:

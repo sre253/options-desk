@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 
 import pandas as pd
 import pytest
@@ -265,3 +265,19 @@ def test_nonstandard_contracts_with_same_strike_are_ignored():
     hist.extra = {"put": [odd, odd2, odd3]}  # listed after the standard ones, would overwrite
     pos = run(sig(atr=1.0), hist)
     assert all(parse_occ(l.symbol)[0] == "XYZ" for l in pos.legs)
+
+
+def test_entry_before_option_history_skips_without_history_calls():
+    # Alpaca has no option bars before 2024; builds there can only ever skip, so they must not
+    # spend API calls (they ran for every 2023 de-dup warm-up detection).
+    from desk.backtest.construct import OPTION_HISTORY_START
+
+    class Exploding:
+        def __getattr__(self, name):
+            raise AssertionError(f"history.{name} called for a pre-2024 entry")
+
+    early = OPTION_HISTORY_START - timedelta(days=1)
+    out = build(sig(day=early - timedelta(days=1)), early, pd.DataFrame(), Exploding(),
+                pd.Series(dtype=float), FillModel(), {"dte": 38, "buffer_atr": 0.0})
+    assert out == Skip("no_option_history")
+    assert OPTION_HISTORY_START == date(2024, 1, 1)
