@@ -69,10 +69,12 @@ ONE_DAY = timedelta(days=1)
 
 class History:
     def __init__(self, client, cache_path: str, max_per_minute: int = 180,
-                 today: Callable[[], date] | None = None):
+                 today: Callable[[], date] | None = None,
+                 sleep: Callable[[float], None] | None = None):
         self.client = client
         self.max_per_minute = max_per_minute
         self._today = today or date.today
+        self._sleep = sleep or time.sleep
         self._sent: deque[float] = deque()
         self.db = sqlite3.connect(cache_path)
         self.db.executescript(_SCHEMA)
@@ -99,6 +101,19 @@ class History:
             self._sent.popleft()
         self._sent.append(time.monotonic())
 
+    RETRY_WAITS = (2, 4, 8, 16)  # seconds; a multi-hour run sees occasional timeouts
+
+    def _call_with_retry(self, base: str, path: str, params: dict):
+        """One request, retried with backoff on failure (timeouts, 429, 5xx). Returns (ok, data)."""
+        for wait in (*self.RETRY_WAITS, None):
+            self._throttle()
+            ok, data = self.client._call("GET", base, path, params=params)
+            if ok and isinstance(data, dict):
+                return ok, data
+            if wait is None:
+                return ok, data
+            self._sleep(wait)
+
     def _pages(self, base: str, path: str, params: dict):
         """Yield each page's parsed JSON; raise HistoryError on failure/loop/cap."""
         token = None
@@ -107,8 +122,7 @@ class History:
             p = dict(params)
             if token:
                 p["page_token"] = token
-            self._throttle()
-            ok, data = self.client._call("GET", base, path, params=p)
+            ok, data = self._call_with_retry(base, path, p)
             if not ok or not isinstance(data, dict):
                 raise HistoryError(f"fetch failed: {path}")
             yield data

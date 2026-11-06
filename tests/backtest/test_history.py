@@ -21,7 +21,7 @@ class FakeClient:
 def hist(tmp_path, responder):
     tmp_path.mkdir(exist_ok=True)
     c = FakeClient(responder)
-    return c, History(c, str(tmp_path / "h.db"))
+    return c, History(c, str(tmp_path / "h.db"), sleep=lambda s: None)
 
 
 BARS = {"bars": [
@@ -144,7 +144,7 @@ class Clock:
 
 def clocked(tmp_path, responder, clock):
     c = FakeClient(responder)
-    return c, History(c, str(tmp_path / "h.db"), today=clock)
+    return c, History(c, str(tmp_path / "h.db"), today=clock, sleep=lambda s: None)
 
 
 def _bars_through(q, key):
@@ -277,3 +277,31 @@ def test_lookup_indexes_exist(tmp_path):
         "EXPLAIN QUERY PLAN SELECT symbol FROM contracts WHERE underlying=? AND expiry=? AND right=?",
         ("SPY", "2026-12-11", "put")))
     assert "contracts_by_expiry" in plan
+
+
+def _flaky(fails):
+    state = {"n": 0}
+
+    def resp(base, path, params):
+        state["n"] += 1
+        if state["n"] <= fails:
+            return (False, None)  # e.g. a ReadTimeout inside AlpacaClient._call
+        return (True, {"bars": []})
+    return resp
+
+
+def test_transient_failure_is_retried(tmp_path):
+    waits = []
+    c = FakeClient(_flaky(2))
+    h = History(c, str(tmp_path / "h.db"), sleep=waits.append)
+    h.stock_bars("SPY", date(2024, 1, 2), date(2024, 1, 5), "all")
+    assert len(c.calls) == 3 and waits == [2, 4]
+
+
+def test_persistent_failure_raises_after_retries(tmp_path):
+    waits = []
+    c = FakeClient(_flaky(99))
+    h = History(c, str(tmp_path / "h.db"), sleep=waits.append)
+    with pytest.raises(HistoryError):
+        h.stock_bars("SPY", date(2024, 1, 2), date(2024, 1, 5), "all")
+    assert len(c.calls) == 5 and waits == [2, 4, 8, 16]
