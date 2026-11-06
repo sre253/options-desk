@@ -127,6 +127,9 @@ def test_ledger_record(tmp_path):
     assert l[0]["candidate_id"] == c.id and l[0]["metrics"]["n"] == 30
     assert l[1]["metrics"] is None and l[1]["reasons"] == ["few_trades"]
     assert l[0]["ts"].endswith("+00:00") and l[0]["params"] == {"x": 1}
+    assert l[0]["vehicle"] == "option"
+    led.record("in_sample", Candidate("bb_lower", (), (), "stock"), None, False, [])
+    assert json.loads((tmp_path / "l.jsonl").read_text().splitlines()[-1])["vehicle"] == "stock"
 
 
 def test_report_has_row_per_candidate_and_header(tmp_path):

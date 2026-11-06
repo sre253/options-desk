@@ -118,7 +118,8 @@ class Ledger:
     def record(self, stage: str, candidate: Candidate, metrics: Metrics | None,
                passed: bool, reasons: list[str], note: str = "") -> None:
         self._append({"stage": stage, "candidate_id": candidate.id, "setup": candidate.setup,
-                      "filters": list(candidate.filters), "params": dict(candidate.params),
+                      "vehicle": candidate.vehicle, "filters": list(candidate.filters),
+                      "params": dict(candidate.params),
                       "metrics": asdict(metrics) if metrics is not None else None,
                       "passed": passed, "reasons": list(reasons), "note": note})
 
