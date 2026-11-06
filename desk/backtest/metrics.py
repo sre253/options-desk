@@ -1,4 +1,7 @@
-"""Trade-list summary statistics. A win is net P&L after fees > 0."""
+"""Trade-list summary statistics. A win is net P&L after fees > 0.
+
+R-multiple of a trade = pnl / max_loss (both position totals); trades with no defined
+risk (max_loss <= 0) are left out of avg_r."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -17,6 +20,8 @@ class Metrics:
     avg_win: float
     avg_loss: float  # mean pnl of non-winning trades (<= 0)
     worst: float
+    avg_r: float = 0.0
+    return_pct: float | None = None  # from a portfolio run; None for signal-level summaries
 
 
 def summarize(trades: list[TradeResult]) -> Metrics:
@@ -29,9 +34,10 @@ def summarize(trades: list[TradeResult]) -> Metrics:
     for t in trades:
         by_year[t.entry_day.year] = by_year.get(t.entry_day.year, 0.0) + t.pnl
     total = sum(t.pnl for t in trades)
+    rs = [t.pnl / t.max_loss for t in trades if t.max_loss > 0]
     return Metrics(
         n=n, wins=len(wins), win_rate=len(wins) / n, pnl=total,
         pnl_by_year=dict(sorted(by_year.items())), expectancy=total / n,
         avg_win=sum(wins) / len(wins) if wins else 0.0,
         avg_loss=sum(losses) / len(losses) if losses else 0.0,
-        worst=min(t.pnl for t in trades))
+        worst=min(t.pnl for t in trades), avg_r=sum(rs) / len(rs) if rs else 0.0)

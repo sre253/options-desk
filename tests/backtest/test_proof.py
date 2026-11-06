@@ -164,7 +164,7 @@ def test_report_header_note_stale_share_and_top_skips(tmp_path):
             "Dec 2025 may exit on Jan 2026 prices.") in t
     assert "| Stale exits | Top skips | Verdict |" in t
     assert "| 25% | no_strike=12, no_leg_bar=3, over_cap=3 | PASS |" in t
-    assert "| — | — | — | — | — | — | PASS |" in t  # HO n/win/P&L, DD, stale, skips
+    assert "| — | — | — | — | — | — | — | — | — | PASS |" in t  # HO x5, $2k, DD, stale, skips
 
 
 def test_stock_graded_with_debit_bar():
@@ -174,3 +174,53 @@ def test_stock_graded_with_debit_bar():
     assert WIN_BAR[KIND["stock_long"]] == 0.45
     ok, reasons = in_sample_pass(M(wr=0.5), KIND[structure_of("bb_lower", "stock")])
     assert "win_rate" not in reasons
+
+
+def test_avg_r():
+    from desk.backtest.metrics import summarize
+    from desk.backtest.simulate import TradeResult
+
+    def tr(pnl, max_loss):
+        return TradeResult("A", "c", "stock_long", date(2025, 6, 2), date(2025, 6, 5), "stop",
+                           pnl, max_loss, ())
+    # R = pnl / max_loss (position totals): +2R, -1R, +0.5R; no-risk trade excluded from R.
+    m = summarize([tr(200.0, 100.0), tr(-50.0, 50.0), tr(25.0, 50.0), tr(10.0, 0.0)])
+    assert m.avg_r == pytest.approx((2.0 - 1.0 + 0.5) / 3)
+    assert m.n == 4 and m.return_pct is None  # signal-level: no portfolio run yet
+    assert summarize([]).avg_r == 0.0 and summarize([tr(5.0, 0.0)]).avg_r == 0.0
+
+
+def test_report_has_vehicle_and_owner_view_columns(tmp_path):
+    from collections import Counter
+    from dataclasses import replace
+
+    from desk.backtest.report import owner_view
+
+    owner = PortfolioResult(2100.0, 2100.0, 0.0, None, 7, Counter(unaffordable=3, cash_limit=2,
+                                                                  open_risk_cap=4), 0.05)
+    assert owner_view(owner) == "7 taken / 5 unaffordable, +5.0%"
+    stock = Candidate("bb_lower", (), (("k", "a|b"),), "stock")
+    is_m = replace(M(), avg_r=0.4567, return_pct=0.1234)
+    rows = [ReportRow(stock, "stock_long", is_m, None, None, "PASS", owner_view=owner_view(owner)),
+            ReportRow(C(x=1), "put_credit", M(), None, None, "FAIL: win|rate")]
+    p = tmp_path / "nested" / "dir" / "r.md"  # parent created
+    write_report(p, rows, {})
+    t = p.read_text()
+    head = next(l for l in t.splitlines() if l.startswith("| Setup"))
+    cols = [c.strip() for c in head.strip("|").split("|")]
+    assert cols[:2] == ["Setup", "Vehicle"]
+    for name in ("IS avg R", "IS % return (notional)", "HO avg R", "HO % return (notional)",
+                 "$2k view"):
+        assert name in cols
+    body = [l for l in t.splitlines() if l.startswith("| bb_lower") or l.startswith("| double")]
+    assert len(body) == 2
+    assert all(l.count(" | ") == len(cols) - 1 for l in body)  # '|' in cells is escaped
+    assert "| bb_lower | stock |" in body[0] and "k=a\\|b" in body[0]
+    assert "| +0.46R | +12.3% |" in body[0] and "| 7 taken / 5 unaffordable, +5.0% |" in body[0]
+    assert "| double_bottom | option |" in body[1] and "FAIL: win\\|rate" in body[1]
+    assert "- Limits: PER_TRADE 5%, OPEN_RISK 30%, DAILY_LOSS 5%, KILL_FRAC 75%, PER_TICKER 10%" in t
+    assert "- NOTIONAL_START: $25,000" in t and "- OWNER_EQUITY: $2,000" in t
+    write_report(p, rows, {}, notional=50_000.0, owner_equity=5_000.0)
+    t = p.read_text()
+    assert "- NOTIONAL_START: $50,000" in t and "- OWNER_EQUITY: $5,000" in t
+    assert "| $5k view |" in t

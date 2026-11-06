@@ -117,7 +117,8 @@ class FakeHistory:
         return out
 
 
-SUBSET = [c for c in enumerate_candidates() if c.vehicle == "option" and c.setup in ("bb_lower", "bb_upper") and not c.filters]
+SUBSET = [c for c in enumerate_candidates() if c.setup in ("bb_lower", "bb_upper") and not c.filters]
+OPTION_IDS = {c.id for c in SUBSET if c.vehicle == "option"}
 
 
 @pytest.fixture
@@ -143,7 +144,8 @@ def test_cli_stage1_then_stage2_on_fake_history(cli, tmp_path):
     code, cap = cli("stage1")
     assert code == 0, cap.err
     report = (tmp_path / "backtests" / "report-stage1.md").read_text()
-    assert report.count("| bb_lower |") == 2 and report.count("| bb_upper |") == 2
+    assert report.count("| bb_lower | option |") == 2 and report.count("| bb_upper | option |") == 2
+    assert report.count("| bb_lower | stock |") == 1
     lines = _ledger(tmp_path / "backtests" / "ledger.jsonl")
     s1 = [l for l in lines if l["stage"] == "stage1"]
     assert len(s1) == len(SUBSET)
@@ -186,8 +188,8 @@ def test_cli_fee_flag_changes_pnl(cli, tmp_path):
           if l["stage"] == "stage1"}
     hi = {l["candidate_id"]: l["metrics"] for l in _ledger(tmp_path / "hi" / "ledger.jsonl")
           if l["stage"] == "stage1"}
-    traded = [cid for cid, m in lo.items() if m["n"] > 0]
-    assert traded
+    traded = [cid for cid, m in lo.items() if m["n"] > 0 and cid in OPTION_IDS]
+    assert traded  # stocks pay no commission: only option candidates must move
     for cid in traded:
         assert hi[cid]["n"] == lo[cid]["n"]
         assert hi[cid]["pnl"] < lo[cid]["pnl"]
@@ -279,6 +281,46 @@ def test_stage2_refuses_settings_that_differ_from_stage1(cli, tmp_path):
     assert code == 0, cap.err
     assert "WARNING: continuing despite the mismatch" in cap.err
     assert _runs(marker)[0]["rerun_reason"] == "calendar refreshed after stage1"
+
+
+def test_stage2_refuses_notional_mismatch(cli, tmp_path):
+    assert cli("stage1")[0] == 0
+    h = [l for l in _ledger(tmp_path / "backtests" / "ledger.jsonl")
+         if l["stage"] == "stage1_settings"][0]
+    assert h["notional"] == 25_000.0 and h["owner_equity"] == 2_000.0
+    assert h["limits"] == {"PER_TRADE": 0.05, "OPEN_RISK": 0.30, "DAILY_LOSS": 0.05,
+                           "KILL_FRAC": 0.75, "PER_TICKER": 0.10}
+    marker = tmp_path / "data" / "held_out.jsonl"
+    code, cap = cli("stage2", "--notional", "50000")
+    assert code == 1 and "notional" in cap.err and not marker.exists()
+    code, cap = cli("stage2", "--owner-equity", "5000")
+    assert code == 1 and "owner_equity" in cap.err and not marker.exists()
+    led = tmp_path / "backtests" / "ledger.jsonl"
+    lines = _ledger(led)
+    for l in lines:
+        if l["stage"] == "stage1_settings":
+            l["limits"] = {**l["limits"], "PER_TRADE": 0.02}
+    led.write_text("\n".join(json.dumps(l) for l in lines) + "\n")
+    code, cap = cli("stage2")
+    assert code == 1 and "limits" in cap.err and not marker.exists()
+    code, cap = cli("stage2", "--rerun-reason", "limits changed on purpose")
+    assert code == 0, cap.err
+
+
+def test_cli_stock_candidates_present_in_stage1_report(cli, tmp_path):
+    code, cap = cli("stage1", "--notional", "30000")
+    assert code == 0, cap.err
+    stock_ids = {c.id for c in SUBSET if c.vehicle == "stock"}
+    s1 = {l["candidate_id"]: l for l in _ledger(tmp_path / "backtests" / "ledger.jsonl")
+          if l["stage"] == "stage1"}
+    assert stock_ids and stock_ids <= set(s1)
+    m = s1[next(iter(stock_ids))]["metrics"]
+    assert m["n"] > 0 and m["avg_r"] != 0.0 and m["return_pct"] is not None
+    report = (tmp_path / "backtests" / "report-stage1.md").read_text()
+    row = next(l for l in report.splitlines() if l.startswith("| bb_lower | stock |"))
+    assert "| none | none | stock_long |" in row and " taken / " in row and " unaffordable, " in row
+    assert "- NOTIONAL_START: $30,000" in report and "- OWNER_EQUITY: $2,000" in report
+    assert "PER_TICKER 10%" in report
 
 
 def test_stage2_refuses_ledger_without_settings_header(cli, tmp_path):

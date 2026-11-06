@@ -7,12 +7,15 @@ Usage:
     python scripts/backtest.py chart TICKER DAY SETUP       # render one example signal
 
 Common flags: --fee-per-contract (0.03), --cache (data/history.db), --out (backtests/),
+--notional (25000: the equity trades are sized and replayed at),
+--owner-equity (2000: the owner's account, for the "$2k view" column),
 --tickers A,B,C (overrides data/watchlist.json), --earnings (data/earnings.csv),
 --no-earnings (run without an earnings blackout; loud warning),
 --held-out-marker (data/held_out.jsonl: records every held-out look, whatever --out is).
 
-stage2 refuses to run (exit 1) if its tickers, fee or earnings calendar differ from the
-latest stage1 settings, unless --rerun-reason is given.
+stage2 refuses to run (exit 1) if its tickers, fee, earnings calendar, data end, git commit,
+limits, notional or owner equity differ from the latest stage1 settings, unless
+--rerun-reason is given.
 """
 from __future__ import annotations
 
@@ -24,19 +27,21 @@ import math
 import subprocess
 import sys
 from collections import Counter
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
 
-from desk.backtest import run
+from desk.backtest import limits, run
 from desk.backtest.calendar import ETFS, EarningsCalendar, split_factor
 from desk.backtest.fills import FillModel
 from desk.backtest.metrics import Metrics, summarize
 from desk.backtest.proof import (HELD_OUT, IN_SAMPLE, KIND, HeldOutAlreadyRun, Ledger,
                                  combined_trim, final_pass, guard_held_out, in_sample_pass,
                                  select_for_held_out, structure_of)
-from desk.backtest.report import ReportRow, stale_exit_share, top_skips, write_report
+from desk.backtest.report import (ReportRow, owner_view, stale_exit_share, top_skips,
+                                  write_report)
 from desk.backtest.simulate import DEFAULT_EXIT_PARAMS
 from desk.setups.candidates import enumerate_candidates, scan
 from desk.ta.indicators import features
@@ -65,8 +70,7 @@ def make_history(args):
 
 
 def candidates():
-    # stock candidates need vehicle routing in signal_level (Task 4); option-only until then
-    return [c for c in enumerate_candidates() if c.vehicle == "option"]
+    return enumerate_candidates()
 
 
 def data_end() -> date:
@@ -134,7 +138,7 @@ def build_context(args, tickers: list[str], earnings) -> tuple[run.Context, list
     if not ok:
         raise CliError("no stock bars for any ticker")
     ctx = run.Context(history, earnings, FillModel(fee_per_contract=args.fee_per_contract),
-                      dict(DEFAULT_EXIT_PARAMS), feats, raws, factors)
+                      dict(DEFAULT_EXIT_PARAMS), feats, raws, factors, equity=args.notional)
     return ctx, ok
 
 
@@ -159,18 +163,36 @@ def git_commit() -> str | None:
     return out.stdout.strip() or None
 
 
+LIMIT_NAMES = ("PER_TRADE", "OPEN_RISK", "DAILY_LOSS", "KILL_FRAC", "PER_TICKER")
+
+
 def run_settings(args, tickers: list[str], earnings) -> dict:
     """What a stage-2 run must share with the stage-1 run that selected its candidates."""
     path = None if earnings is None else Path(args.earnings)
     return {"tickers": sorted(tickers), "fee_per_contract": args.fee_per_contract,
             "earnings": "none" if path is None else str(path),
-            "earnings_sha256": None if path is None else hashlib.sha256(path.read_bytes()).hexdigest()}
+            "earnings_sha256": None if path is None else hashlib.sha256(path.read_bytes()).hexdigest(),
+            "data_end": data_end().isoformat(), "git_commit": git_commit(),
+            "limits": {n: getattr(limits, n) for n in LIMIT_NAMES},
+            "notional": args.notional, "owner_equity": args.owner_equity}
+
+
+def _num_differs(a, b) -> bool:
+    return a is None or not math.isclose(a, b, abs_tol=1e-12)
 
 
 def settings_mismatch(stage1: dict | None, now: dict) -> list[str]:
     if stage1 is None:
         return ["no stage1 settings in the ledger (stage1 predates them); re-run stage1"]
     out = []
+    for key in ("data_end", "git_commit"):
+        if stage1.get(key) != now[key]:
+            out.append(f"{key}: stage1 {stage1.get(key)} vs now {now[key]}")
+    if stage1.get("limits") != now["limits"]:
+        out.append(f"limits: stage1 {stage1.get('limits')} vs now {now['limits']}")
+    for key in ("notional", "owner_equity"):
+        if _num_differs(stage1.get(key), now[key]):
+            out.append(f"{key}: stage1 {stage1.get(key)} vs now {now[key]}")
     if stage1.get("tickers") != now["tickers"]:
         out.append(f"tickers: stage1 {','.join(stage1.get('tickers') or [])} "
                    f"vs now {','.join(now['tickers'])}")
@@ -205,6 +227,13 @@ def _verdict(ok: bool, reasons: list[str]) -> str:
     return "FAIL: " + ", ".join(reasons)
 
 
+def _with_returns(m: Metrics, trades, args) -> tuple[Metrics, run.PortfolioResult]:
+    """m with return_pct from the trades replayed at the notional, and the owner-size replay."""
+    notional = run.portfolio(trades, start_equity=args.notional)
+    return (replace(m, return_pct=notional.return_pct),
+            run.portfolio(trades, start_equity=args.owner_equity))
+
+
 def _out(args, name: str) -> Path:
     p = Path(args.out) / name
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -218,25 +247,23 @@ def cmd_stage1(args, ledger: Ledger) -> int:
     warn_missing_earnings(tickers, earnings)
     settings = run_settings(args, tickers, earnings)
     ctx, tickers = build_context(args, tickers, earnings)
-    ledger.record_settings("stage1_settings", {**settings, "tickers_used": tickers,
-                                               "data_end": data_end().isoformat(),
-                                               "git_commit": git_commit()})
+    ledger.record_settings("stage1_settings", {**settings, "tickers_used": tickers})
     cands = candidates()
     rows, all_skips = [], Counter()
     for i, c in enumerate(cands, 1):
         trades, skips = run.signal_level(c, tickers, *IN_SAMPLE, ctx)
         all_skips.update(skips)
-        m = summarize(trades)
-        structure = structure_of(c.setup)
+        m, owner = _with_returns(summarize(trades), trades, args)
+        structure = structure_of(c.setup, c.vehicle)
         ok, reasons = in_sample_pass(m, KIND[structure])
         ledger.record("stage1", c, m, ok, reasons, note=json.dumps(dict(skips)))
         rows.append(ReportRow(c, structure, m, None, None, _verdict(ok, reasons),
-                              stale_exit_share(trades), top_skips(skips)))
+                              stale_exit_share(trades), top_skips(skips), owner_view(owner)))
         print(f"[{i}/{len(cands)}] {c.id} {c.setup} n={m.n} win={m.win_rate:.0%} "
               f"{'PASS' if ok else 'fail'}", flush=True)
     path = _out(args, "report-stage1.md")
     write_report(path, rows, settings_lines(args, tickers, earnings, "1 (in-sample only)",
-                                            all_skips))
+                                            all_skips), args.notional, args.owner_equity)
     print(f"wrote {path}; {sum(r.verdict == 'PASS' for r in rows)} of {len(rows)} passed")
     return 0
 
@@ -265,7 +292,7 @@ def cmd_stage2(args, ledger: Ledger) -> int:
         if cid in by_id and line["metrics"] is not None:
             c, m = by_id[cid], _metrics(line["metrics"])
             is_metrics[cid] = m
-            results.append((c, m, KIND[structure_of(c.setup)]))
+            results.append((c, m, KIND[structure_of(c.setup, c.vehicle)]))
     selected = sorted(select_for_held_out(results), key=lambda c: (c.setup, c.id))
     if not selected:
         print("no candidates passed stage 1; held-out not touched")
@@ -283,18 +310,18 @@ def cmd_stage2(args, ledger: Ledger) -> int:
     rows = []
     try:
         for i, c in enumerate(selected, 1):
-            structure = structure_of(c.setup)
+            structure = structure_of(c.setup, c.vehicle)
             ho, ho_skips = run.signal_level(c, tickers, *HELD_OUT, ctx)
             full, _ = run.signal_level(c, tickers, *FULL, ctx)
-            m_ho, m_all = summarize(ho), summarize(full)
-            dd = run.portfolio(full)
+            (m_ho, owner), m_all = _with_returns(summarize(ho), ho, args), summarize(full)
+            dd = run.portfolio(full, start_equity=args.notional)
             ok, reasons = final_pass(m_all, m_ho, dd, KIND[structure])
             note = {"all_n": m_all.n, "all_pnl": m_all.pnl, "max_dd": dd.max_drawdown_frac,
                     "kill_switch_day": dd.kill_switch_day}
             ledger.record("stage2", c, m_ho, ok, reasons, note=json.dumps(note, default=str))
             rows.append(ReportRow(c, structure, is_metrics[c.id], m_ho, dd.max_drawdown_frac,
                                   _verdict(ok, reasons), stale_exit_share(ho),
-                                  top_skips(ho_skips)))
+                                  top_skips(ho_skips), owner_view(owner)))
             print(f"[{i}/{len(selected)}] {c.id} {c.setup} HO n={m_ho.n} "
                   f"win={m_ho.win_rate:.0%} {_verdict(ok, reasons)}", flush=True)
     finally:
@@ -305,7 +332,8 @@ def cmd_stage2(args, ledger: Ledger) -> int:
         ledger.mark_held_out(ids, args.rerun_reason)
     path = _out(args, "report-stage2.md")
     stage = "2 (held-out)" + (f"; rerun: {args.rerun_reason}" if args.rerun_reason else "")
-    write_report(path, rows, settings_lines(args, tickers, earnings, stage))
+    write_report(path, rows, settings_lines(args, tickers, earnings, stage),
+                 args.notional, args.owner_equity)
     print(f"wrote {path}; {sum(r.verdict == 'PASS' for r in rows)} of {len(rows)} passed")
     return 0
 
@@ -321,6 +349,7 @@ def cmd_combined(args, ledger: Ledger) -> int:
     path = _out(args, "report-combined.md")
     lines = ["# Combined portfolio trim", "",
              f"- Fee per contract per leg per side: ${args.fee_per_contract:.3f}",
+             f"- Notional start: ${args.notional:,.0f}",
              f"- Window: {FULL[0]} to {FULL[1]}", f"- Stage-2 passers: {len(passed)}", ""]
     if not passed:
         lines += ["## Kept", "", "(none: no candidate passed stage 2)"]
@@ -336,17 +365,21 @@ def cmd_combined(args, ledger: Ledger) -> int:
         c = by_id[line["candidate_id"]]
         trades, _ = run.signal_level(c, tickers, *FULL, ctx)
         passers.append((c, trades, line["metrics"]["expectancy"]))
-    kept = combined_trim(passers, run.portfolio)
+
+    def at_notional(trades):
+        return run.portfolio(trades, start_equity=args.notional)
+    kept = combined_trim(passers, at_notional)
     kept_ids = {c.id for c in kept}
-    book = run.portfolio([t for c, ts, _ in passers if c.id in kept_ids for t in ts])
+    book = at_notional([t for c, ts, _ in passers if c.id in kept_ids for t in ts])
 
     def item(c, exp):
-        return f"- {c.setup} [{'+'.join(c.filters) or 'none'}] {c.id} (HO expectancy ${exp:,.2f})"
+        return (f"- {c.setup} ({c.vehicle}) [{'+'.join(c.filters) or 'none'}] {c.id} "
+                f"(HO expectancy ${exp:,.2f})")
 
     lines += ["## Kept", ""] + [item(c, e) for c, _, e in passers if c.id in kept_ids]
     lines += ["", "## Dropped", ""] + ([item(c, e) for c, _, e in passers if c.id not in kept_ids]
                                        or ["(none)"])
-    lines += ["", "## Kept book ($500 start)", "",
+    lines += ["", f"## Kept book (${args.notional:,.0f} start)", "",
               f"- Final equity: ${book.final_equity:,.2f}",
               f"- Max drawdown: {book.max_drawdown_frac * 100:.1f}%",
               f"- Kill switch: {book.kill_switch_day or 'never'}",
@@ -385,6 +418,13 @@ def cmd_chart(args, ledger: Ledger) -> int:
 
 
 # ---- entry point --------------------------------------------------------------------------
+def _positive(text: str) -> float:
+    x = float(text)
+    if not x > 0:
+        raise argparse.ArgumentTypeError(f"must be > 0, got {text}")
+    return x
+
+
 def parse_args(argv):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--fee-per-contract", type=float, default=0.03)
@@ -394,6 +434,10 @@ def parse_args(argv):
     common.add_argument("--watchlist", default="data/watchlist.json")
     common.add_argument("--earnings", default="data/earnings.csv")
     common.add_argument("--no-earnings", action="store_true")
+    common.add_argument("--notional", type=_positive, default=limits.NOTIONAL_START,
+                        help="equity trades are sized and replayed at")
+    common.add_argument("--owner-equity", type=_positive, default=limits.OWNER_EQUITY,
+                        help="the owner's account, for the owner-view column")
     common.add_argument("--held-out-marker", default=HELD_OUT_MARKER,
                         help="fixed record of held-out looks; independent of --out")
 
