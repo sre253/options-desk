@@ -61,13 +61,30 @@ class CliError(Exception):
 
 
 # ---- seams tests replace ------------------------------------------------------------------
-def make_history(args):
+def alpaca_history(args):
     from desk.backtest.history import History
     from desk.broker.alpaca import AlpacaClient
     from desk.config import Settings
 
     Path(args.cache).parent.mkdir(parents=True, exist_ok=True)
     return History(AlpacaClient(Settings()), args.cache)
+
+
+OPTION_SOURCE_LABEL = {"theta": "ThetaData EOD bid/ask (sell at bid, buy at ask)",
+                       "alpaca": "Alpaca daily bars + slippage estimate"}
+
+
+def make_history(args):
+    """Stock bars, contracts and expiries from Alpaca; option prices from --option-source."""
+    base = alpaca_history(args)
+    if getattr(args, "option_source", "theta") != "theta":
+        return base
+    from thetadata import ThetaClient
+
+    from desk.backtest.theta import ThetaOptionHistory
+    # the client reads THETADATA_API_KEY from .env; the key is never logged
+    client = ThetaClient(dotenv_path=".env", dataframe_type="pandas")
+    return ThetaOptionHistory(base, client, args.cache)
 
 
 def candidates():
@@ -192,6 +209,7 @@ def benchmark_lines(ctx, windows: dict) -> dict:
 def settings_lines(args, tickers, earnings, stage: str, skips: Counter | None = None,
                    end: date | None = None) -> dict:
     out = {"Stage": stage,
+           "Option prices": OPTION_SOURCE_LABEL[args.option_source],
            "Fee per contract per leg per side": f"${args.fee_per_contract:.3f}",
            "Tickers": ", ".join(tickers),
            "Earnings blackout": "OFF (--no-earnings)" if earnings is None else args.earnings,
@@ -221,7 +239,7 @@ def run_settings(args, tickers: list[str], earnings) -> dict:
             "earnings": "none" if path is None else str(path),
             "earnings_sha256": None if path is None else hashlib.sha256(path.read_bytes()).hexdigest(),
             "data_end": data_end().isoformat(), "git_commit": git_commit(),
-            **sizing_settings(args)}
+            "option_source": args.option_source, **sizing_settings(args)}
 
 
 def sizing_settings(args) -> dict:
@@ -257,6 +275,9 @@ def settings_mismatch(stage1: dict | None, now: dict) -> list[str]:
     out = sizing_mismatch(stage1, now)
     if stage1.get("git_commit") != now["git_commit"]:
         out.append(f"git_commit: stage1 {stage1.get('git_commit')} vs now {now['git_commit']}")
+    if stage1.get("option_source", "alpaca") != now["option_source"]:
+        out.append(f"option_source: stage1 {stage1.get('option_source', 'alpaca')} "
+                   f"vs now {now['option_source']}")
     if stage1.get("tickers") != now["tickers"]:
         out.append(f"tickers: stage1 {','.join(stage1.get('tickers') or [])} "
                    f"vs now {','.join(now['tickers'])}")
@@ -560,6 +581,8 @@ def parse_args(argv):
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--fee-per-contract", type=float, default=0.03)
     common.add_argument("--cache", default="data/history.db")
+    common.add_argument("--option-source", choices=("theta", "alpaca"), default="theta",
+                        help="option prices: ThetaData EOD bid/ask (default) or Alpaca bars")
     common.add_argument("--out", default="backtests/")
     common.add_argument("--tickers", help="comma-separated; overrides the watchlist")
     common.add_argument("--watchlist", default="data/watchlist.json")

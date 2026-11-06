@@ -99,7 +99,11 @@ class FakeHistory:
         return df.astype(float)
 
     def expiries(self, underlying, start, end):
-        return [ts.date() for ts in pd.date_range(start, end, freq="W-FRI")]
+        # weekly Fridays only (no 3rd-Friday monthlies), so expiry choice is "nearest" and the
+        # synthetic results these workflow tests rely on stay stable; monthly-first choice is
+        # covered by the construct tests
+        return [ts.date() for ts in pd.date_range(start, end, freq="W-FRI")
+                if not 15 <= ts.day <= 21]
 
     def contracts(self, underlying, expiry, right):
         b = BASE[underlying]
@@ -521,3 +525,31 @@ def test_mirror_lines_from_an_older_stage1_are_ignored(cli, tmp_path):
     assert mirror_ids <= set(bt.current_stage1(led))
     assert cli("stage1")[0] == 0  # a fresh stage1 supersedes the old mirror results
     assert not (mirror_ids & set(bt.current_stage1(led)))
+
+
+def test_option_source_is_recorded_and_checked(cli, tmp_path):
+    assert cli("stage1", "--option-source", "alpaca")[0] == 0
+    h = [l for l in _ledger(tmp_path / "backtests" / "ledger.jsonl") if l["stage"] == "stage1_settings"][-1]
+    assert h["option_source"] == "alpaca"
+    report = (tmp_path / "backtests" / "report-stage1.md").read_text()
+    assert "- Option prices: Alpaca daily bars + slippage estimate" in report
+    marker = tmp_path / "data" / "held_out.jsonl"
+    code, cap = cli("stage2", "--option-source", "theta")
+    assert code == 1 and "option_source" in cap.err and not marker.exists()
+
+
+def test_theta_source_wraps_the_alpaca_history(monkeypatch, tmp_path):
+    import types
+    monkeypatch.chdir(tmp_path)
+    made = {}
+
+    class FakeClient:
+        def __init__(self, **kw):
+            made["kw"] = kw
+    monkeypatch.setitem(__import__("sys").modules, "thetadata", types.SimpleNamespace(ThetaClient=FakeClient))
+    monkeypatch.setattr(bt, "alpaca_history", lambda args: "alpaca-history")
+    args = bt.parse_args(["stage1", "--option-source", "theta", "--cache", str(tmp_path / "h.db")])
+    h = bt.make_history(args)
+    from desk.backtest.theta import ThetaOptionHistory
+    assert isinstance(h, ThetaOptionHistory) and h.base == "alpaca-history"
+    assert made["kw"]["dataframe_type"] == "pandas"

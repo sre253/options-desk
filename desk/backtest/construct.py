@@ -143,11 +143,27 @@ def _root(symbol: str) -> str | None:
         return None
 
 
-def _nearest_expiry(history, ticker: str, entry_day: date, dte: int) -> date | None:
+def _is_monthly(d: date) -> bool:
+    """Standard monthly expiry: the third Friday (listed many months ahead)."""
+    return d.weekday() == 4 and 15 <= d.day <= 21
+
+
+def _expiry_candidates(history, ticker: str, entry_day: date, dte: int) -> list[date]:
+    """Listed expiries within the tolerance of entry + dte: monthlies first, then the rest, each
+    by closeness. Short-dated expiries (dailies/weeklies) are listed only weeks ahead, so an
+    expiry in the contract list may not have been tradable yet on the entry day."""
     target = entry_day + timedelta(days=int(dte))
     cands = history.expiries(ticker, target - EXPIRY_TOLERANCE, target + EXPIRY_TOLERANCE)
     cands = [e for e in cands if abs(e - target) <= EXPIRY_TOLERANCE]
-    return min(cands, key=lambda e: (abs(e - target), e)) if cands else None
+    return sorted(cands, key=lambda e: (not _is_monthly(e), abs(e - target), e))
+
+
+def _nearest_expiry(history, ticker: str, entry_day: date, dte: int) -> date | None:
+    cands = _expiry_candidates(history, ticker, entry_day, dte)
+    return cands[0] if cands else None
+
+
+MAX_EXPIRY_TRIES = 3
 
 
 def _credit_net(fills: FillModel, short: tuple[_Ladder, float], long: tuple[_Ladder, float]):
@@ -239,14 +255,26 @@ def _debit_spread(ladder: _Ladder, close: float, target: float | None, fills):
 def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Series,
           fills: FillModel, params: dict, equity: float = NOTIONAL_START,
           earnings=None) -> Position | Skip:
-    ticker = signal.ticker
-    cap = per_trade_limit(equity)
     if entry_day < OPTION_HISTORY_START:
         return Skip("no_option_history")
-
-    expiry = _nearest_expiry(history, ticker, entry_day, params["dte"])
-    if expiry is None:
+    cands = _expiry_candidates(history, signal.ticker, entry_day, params["dte"])
+    if not cands:
         return Skip("no_expiry")
+    tries = cands[:MAX_EXPIRY_TRIES]
+    for i, expiry in enumerate(tries):
+        res = _build_at(signal, entry_day, raw_df, history, factor, fills, params, equity,
+                        earnings, expiry)
+        # no quote on the entry day: that expiry was not tradable yet; try the next one
+        if isinstance(res, Skip) and res.reason == "no_leg_bar" and i < len(tries) - 1:
+            continue
+        return res
+
+
+def _build_at(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Series,
+              fills: FillModel, params: dict, equity: float, earnings,
+              expiry: date) -> Position | Skip:
+    ticker = signal.ticker
+    cap = per_trade_limit(equity)
     if earnings is not None and earnings.blocks(ticker, entry_day, expiry):
         return Skip("earnings_blackout")
 

@@ -319,3 +319,22 @@ def test_quoted_size_counts_as_liquidity_when_nothing_traded():
                       ("put", 99.0): (0.80, 0.78, 0.82, 0, 9, 7)})
     pos = run(sig(atr=1.0), h, fills=FillModel(fee_per_contract=0.0))
     assert isinstance(pos, Position) and pos.qty == 7 and pos.max_qty == 7
+
+
+def test_monthly_expiry_preferred_over_a_closer_short_dated_one():
+    # 38 DTE from 2026-03-03 is 2026-04-10; 2026-04-07 (Tue) is closer, 2026-04-17 is the 3rd Friday
+    h = FakeHistory(STRIKES, {("put", 100.0): 1.5, ("put", 99.0): 0.8},
+                    expiries=(date(2026, 4, 7), date(2026, 4, 17)))
+    pos = run(sig(atr=1.0), h, params={**PARAMS, "dte": 38})
+    assert isinstance(pos, Position) and pos.expiry == date(2026, 4, 17)
+
+
+def test_falls_back_to_the_next_expiry_when_the_first_has_no_quotes():
+    class TwoExpiry(FakeHistory):
+        def option_bars(self, symbols, start, end):  # nothing quoted for the monthly yet
+            out = super().option_bars(symbols, start, end)
+            return {s: (df.iloc[0:0] if "260417" in s else df) for s, df in out.items()}
+    h = TwoExpiry(STRIKES, {("put", 100.0): 1.5, ("put", 99.0): 0.8},
+                  expiries=(date(2026, 4, 7), date(2026, 4, 17)))
+    pos = run(sig(atr=1.0), h, params={**PARAMS, "dte": 38})
+    assert isinstance(pos, Position) and pos.expiry == date(2026, 4, 7)
