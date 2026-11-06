@@ -482,3 +482,41 @@ def test_stock_split_window_is_the_30_day_hold(monkeypatch, split_after_entry, s
         assert trades == [] and skips == Counter(split_in_window=1)
     else:
         assert len(trades) == 1 and not skips
+
+
+def test_far_pre_window_detection_is_not_built_but_keeps_level_state(monkeypatch):
+    built = []
+
+    def builder(s, e, *a, **k):
+        built.append(e)
+        return fake_pos(e)
+
+    start = d(91)
+    # Entered 90 days before start, alone: never built; not consecutive with the window
+    # re-detection (entry d92), so that one is a new instance.
+    patch(monkeypatch, [sig(d(0)), sig(d(91))], builder)
+    trades, skips = R.signal_level(CAND, ["AAA"], start, d(99), make_ctx(days=100))
+    assert [t.entry_day for t in trades] == [d(92)] and not skips
+    assert built == [d(92)]
+    # A chain of daily same-level detections from 90 days before start through start is
+    # one instance (consecutive): nothing in the window is counted and nothing is built.
+    # After a gap, the same level is a new instance.
+    built.clear()
+    patch(monkeypatch, [sig(d(k)) for k in range(91)] + [sig(d(93))], builder)
+    trades, skips = R.signal_level(CAND, ["AAA"], start, d(99), make_ctx(days=100))
+    assert [t.entry_day for t in trades] == [d(94)] and not skips
+    assert built == [d(94)]
+
+
+def test_near_pre_window_detection_is_still_built(monkeypatch):
+    built = []
+
+    def builder(s, e, *a, **k):
+        built.append(e)
+        return fake_pos(e)
+
+    # Entered 59 days before start (inside the 60-day bound): built and simulated, not
+    # recorded. Entered 61 days before: not built.
+    patch(monkeypatch, [sig(d(29)), sig(d(31))], builder)
+    trades, skips = R.signal_level(CAND, ["AAA"], d(91), d(99), make_ctx(days=100))
+    assert built == [d(32)] and trades == [] and not skips
