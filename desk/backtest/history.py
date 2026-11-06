@@ -35,6 +35,16 @@ CREATE TABLE IF NOT EXISTS fetched(kind TEXT, key TEXT, start TEXT, end TEXT);
 """
 
 
+def _utc_start(d: date) -> str:
+    return f"{d.isoformat()}T00:00:00Z"
+
+
+def _utc_end(d: date) -> str:
+    # Explicit UTC: Alpaca reads a date-only `end` as end of day in New York time, which for
+    # "yesterday" can still be in the future in UTC and is refused as recent SIP data (403).
+    return f"{d.isoformat()}T23:59:59Z"
+
+
 class HistoryError(Exception):
     """A history fetch failed, or its pagination looped / exceeded the page cap."""
 
@@ -137,7 +147,7 @@ class History:
         key = f"{symbol}|{adjustment}"
         req_end = min(end, self._yesterday())
         if start <= req_end and not self._covered("stock_bars", key, start, req_end):
-            params = {"timeframe": "1Day", "start": start.isoformat(), "end": req_end.isoformat(),
+            params = {"timeframe": "1Day", "start": _utc_start(start), "end": _utc_end(req_end),
                       "adjustment": adjustment, "feed": "sip", "limit": 10000}
             rows = []
             for page in self._pages(self.client.s.ALPACA_DATA_URL,
@@ -221,7 +231,7 @@ class History:
         for i in range(0, len(missing), BATCH):
             batch = missing[i:i + BATCH]
             params = {"symbols": ",".join(batch), "timeframe": "1Day",
-                      "start": start.isoformat(), "end": req_end.isoformat(), "limit": 10000}
+                      "start": _utc_start(start), "end": _utc_end(req_end), "limit": 10000}
             rows = []
             for page in self._pages(self.client.s.ALPACA_DATA_URL,
                                     "/v1beta1/options/bars", params):

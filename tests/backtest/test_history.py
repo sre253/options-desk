@@ -254,3 +254,15 @@ def test_adjacent_ranges_cover_a_straddling_query_and_contracts(tmp_path):
     assert len(c.calls) == n
     h.expiries("AAPL", date(2026, 2, 20), date(2026, 3, 5))  # gap before: fetched
     assert len(c.calls) == n + 2
+
+
+def test_request_end_is_an_explicit_utc_timestamp(tmp_path):
+    # Alpaca reads a date-only `end` as end of that day in New York time, which for
+    # "yesterday" can still be in the future in UTC -> 403 "recent SIP data" on the free plan.
+    c = FakeClient(lambda base, path, params: (True, {"bars": {} if "options" in path else []}))
+    h = History(c, str(tmp_path / "h.db"), today=lambda: date(2026, 11, 6))
+    h.stock_bars("SPY", date(2026, 10, 1), date(2026, 11, 5), "all")
+    h.option_bars(["SPY261211C00700000"], date(2026, 10, 1), date(2026, 11, 5))
+    ends = [call[2]["end"] for call in c.calls]
+    assert ends and all(e == "2026-11-05T23:59:59Z" for e in ends)
+    assert all(call[2]["start"] == "2026-10-01T00:00:00Z" for call in c.calls)
