@@ -309,3 +309,27 @@ def test_option_pnl_scales_with_qty():
     capped = simulate(put_credit(entry_fees=2.0, qty=3, max_qty=4), h, raw({d: 105.0 for d in D}), fees)
     assert capped.max_qty == 4
     assert one.pnl != 50.0  # fees applied
+
+
+class QuoteFakeHistory:
+    def __init__(self, quotes):
+        self.quotes = quotes  # {sym: {day: (close, bid, ask)}}
+
+    def option_bars(self, symbols, start, end):
+        out = {}
+        for sym in symbols:
+            rows = self.quotes.get(sym, {})
+            idx = pd.DatetimeIndex([pd.Timestamp(d) for d in rows])
+            vals = list(rows.values())
+            out[sym] = pd.DataFrame({"close": [v[0] for v in vals], "bid": [v[1] for v in vals],
+                                     "ask": [v[2] for v in vals], "volume": 1.0}, index=idx)
+        return out
+
+
+def test_exit_crosses_the_quoted_spread():
+    # day 1: buy back short at its ask 0.45, sell long at its bid 0.04 -> cost 0.41 <= 0.5 target
+    h = QuoteFakeHistory({SP: {ENTRY: (1.5, 1.45, 1.55), D[0]: (0.43, 0.40, 0.45)},
+                          LP: {ENTRY: (0.5, 0.45, 0.55), D[0]: (0.05, 0.04, 0.06)}})
+    t = simulate(put_credit(), h, raw({ENTRY: 110.0, D[0]: 112.0, D[1]: 112.0}), FillModel(fee_per_contract=0.0))
+    assert t.exit_reason == "target"
+    assert t.pnl == pytest.approx((1.0 - (0.45 - 0.04)) * 100)

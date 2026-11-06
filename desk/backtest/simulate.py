@@ -17,7 +17,7 @@ from datetime import date
 import pandas as pd
 
 from desk.backtest.construct import Position
-from desk.backtest.fills import FillModel
+from desk.backtest.fills import FillModel, Quote
 
 DEFAULT_EXIT_PARAMS = {"tp_frac": 0.5, "stop_mult": 2.0, "debit_stop_frac": 0.5, "time_exit_days": 7}
 CREDIT = ("put_credit", "call_credit", "iron_condor")
@@ -43,6 +43,26 @@ class TradeResult:
     direction: str = "bull"  # "bull" | "bear" | "neutral"
     unit_cost: float = 0.0  # stock entry price per share; 0 for options
     max_qty: int | None = None  # liquidity cap on units (options); None = uncapped (stocks)
+
+
+def _day_quotes(df) -> dict:
+    """Per-day Quote from an option_bars frame: close plus closing bid/ask when the source has
+    them (ThetaData). A day counts if it has a close or a usable two-sided quote."""
+    out: dict = {}
+    if df is None or not len(df):
+        return out
+    has_q = "bid" in df.columns and "ask" in df.columns
+    for ts, row in df.iterrows():
+        close = row.get("close")
+        close = None if close is None or pd.isna(close) else float(close)
+        bid = ask = None
+        if has_q:
+            bid = None if pd.isna(row["bid"]) else float(row["bid"])
+            ask = None if pd.isna(row["ask"]) else float(row["ask"])
+        q = Quote(close if close is not None else ((bid or 0.0) + (ask or 0.0)) / 2, bid, ask)
+        if close is not None or q.usable:
+            out[ts] = q
+    return out
 
 
 class MissingEntryBar(ValueError):
@@ -74,16 +94,14 @@ def simulate(pos: Position, history, raw_df: pd.DataFrame, fills: FillModel,
     symbols = [leg.symbol for leg in pos.legs]
     bars = history.option_bars(symbols, pos.entry_day, pos.expiry)
 
-    closes: dict[str, pd.Series] = {}
-    last: dict[str, float] = {}
+    quotes: dict[str, dict[pd.Timestamp, Quote]] = {}
+    last: dict[str, Quote] = {}
     for sym in symbols:
-        df = bars.get(sym)
-        s = df["close"] if df is not None and len(df) else pd.Series(dtype=float)
-        closes[sym] = s
-        entry_px = s.get(pd.Timestamp(pos.entry_day))
-        if entry_px is None or pd.isna(entry_px):
-            raise MissingEntryBar(f"{sym} has no close on entry day {pos.entry_day}")
-        last[sym] = float(entry_px)
+        quotes[sym] = _day_quotes(bars.get(sym))
+        entry_q = quotes[sym].get(pd.Timestamp(pos.entry_day))
+        if entry_q is None:
+            raise MissingEntryBar(f"{sym} has no price on entry day {pos.entry_day}")
+        last[sym] = entry_q
 
     days = [ts for ts in raw_df.index if pos.entry_day < ts.date()]
     if not days:
@@ -115,15 +133,15 @@ def simulate(pos: Position, history, raw_df: pd.DataFrame, fills: FillModel,
         spot = float(raw_df.close.loc[ts])
         stale: dict[str, bool] = {}
         for sym in symbols:
-            s = closes[sym]
-            if ts in s.index:
-                last[sym] = float(s.loc[ts])
+            q = quotes[sym].get(ts)
+            if q is not None:
+                last[sym] = q
                 stale[sym] = False
             else:
                 stale[sym] = True
 
         def priced(leg, closing):
-            return fills.leg(last[leg.symbol], closing, stale[leg.symbol])
+            return fills.quote_leg(last[leg.symbol], closing, stale[leg.symbol])
 
         if ts == expiry_day:
             intrinsic = _net_close_cost(pos, lambda leg, _c: _intrinsic(leg.right, leg.strike, spot))

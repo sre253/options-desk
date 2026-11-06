@@ -281,3 +281,41 @@ def test_entry_before_option_history_skips_without_history_calls():
                 pd.Series(dtype=float), FillModel(), {"dte": 38, "buffer_atr": 0.0})
     assert out == Skip("no_option_history")
     assert OPTION_HISTORY_START == date(2024, 1, 1)
+
+
+class QuoteHistory(FakeHistory):
+    """FakeHistory whose frames carry closing bid/ask/sizes (ThetaData-style)."""
+
+    def __init__(self, strikes, quotes, **kw):
+        super().__init__(strikes, {k: q[0] for k, q in quotes.items()}, **kw)
+        self._quotes = quotes  # {(right, strike): (close, bid, ask, volume, bid_size, ask_size)}
+
+    def option_bars(self, symbols, start, end):
+        self.calls.append(list(symbols))
+        out = {}
+        for sym in symbols:
+            _, _, cp, k = parse_occ(sym)
+            q = self._quotes.get((cp, k))
+            cols = ("close", "bid", "ask", "volume", "bid_size", "ask_size")
+            out[sym] = (pd.DataFrame({c: [v] for c, v in zip(cols, q)}, index=[TS])
+                        if q is not None else pd.DataFrame({c: [] for c in cols}))
+        return out
+
+
+def test_credit_spread_fills_at_bid_and_ask_when_quoted():
+    # short 100P bid 1.48 / ask 1.52; long 99P bid 0.78 / ask 0.82 -> net = 1.48 - 0.82
+    h = QuoteHistory([95, 96, 97, 98, 99, 100, 101],
+                     {("put", 100.0): (1.50, 1.48, 1.52, 50, 20, 20),
+                      ("put", 99.0): (0.80, 0.78, 0.82, 50, 20, 20)})
+    pos = run(sig(atr=1.0), h, fills=FillModel(fee_per_contract=0.0))
+    assert isinstance(pos, Position), pos
+    assert pos.entry_net == pytest.approx(1.48 - 0.82)
+
+
+def test_quoted_size_counts_as_liquidity_when_nothing_traded():
+    # zero volume but 7 contracts quoted on each side -> qty capped at 7, not skipped
+    h = QuoteHistory([95, 96, 97, 98, 99, 100, 101],
+                     {("put", 100.0): (1.50, 1.48, 1.52, 0, 7, 9),
+                      ("put", 99.0): (0.80, 0.78, 0.82, 0, 9, 7)})
+    pos = run(sig(atr=1.0), h, fills=FillModel(fee_per_contract=0.0))
+    assert isinstance(pos, Position) and pos.qty == 7 and pos.max_qty == 7

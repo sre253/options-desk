@@ -12,7 +12,7 @@ from datetime import date, timedelta
 import pandas as pd
 
 from desk.backtest.calendar import to_raw
-from desk.backtest.fills import FillModel
+from desk.backtest.fills import FillModel, Quote
 from desk.broker.alpaca import parse_occ
 from desk.backtest.limits import NOTIONAL_START, per_trade_limit
 
@@ -57,35 +57,57 @@ class Skip:
     reason: str
 
 
+def _num(row, col) -> float | None:
+    if col not in row.index:
+        return None
+    v = row[col]
+    return None if pd.isna(v) else float(v)
+
+
 class _Prices:
-    """Entry-day option closes, fetched in batches and cached for one build."""
+    """Entry-day option prices, fetched in batches and cached for one build. Frames may carry the
+    closing bid/ask/sizes (ThetaData); then fills cross the spread and the quoted size counts as
+    liquidity. Without them, fills use slippage on the close and liquidity is the day's volume."""
 
     def __init__(self, history, entry_day: date):
         self._history, self._entry = history, entry_day
         self._day = pd.Timestamp(entry_day)
-        self._px: dict[str, float | None] = {}
-        self._vol: dict[str, float] = {}
+        self._q: dict[str, Quote | None] = {}
+        self._size: dict[str, dict[str, float]] = {}
 
     def load(self, symbols) -> None:
-        todo = [s for s in dict.fromkeys(symbols) if s not in self._px]
+        todo = [s for s in dict.fromkeys(symbols) if s not in self._q]
         if not todo:
             return
         bars = self._history.option_bars(todo, self._entry, self._entry)
         for sym in todo:
             df = bars.get(sym)
             ok = df is not None and len(df) and self._day in df.index
-            self._px[sym] = float(df.loc[self._day, "close"]) if ok else None
-            if ok:
-                vol = df.loc[self._day, "volume"] if "volume" in df.columns else 0.0
-                self._vol[sym] = 0.0 if pd.isna(vol) else float(vol)
+            if not ok:
+                self._q[sym] = None
+                continue
+            row = df.loc[self._day]
+            close, bid, ask = _num(row, "close"), _num(row, "bid"), _num(row, "ask")
+            quote = Quote(close if close is not None else ((bid or 0) + (ask or 0)) / 2, bid, ask)
+            self._q[sym] = quote if (close is not None or quote.usable) else None
+            vol = _num(row, "volume") or 0.0
+            self._size[sym] = {"sell": max(vol, _num(row, "bid_size") or 0.0) if quote.usable else vol,
+                               "buy": max(vol, _num(row, "ask_size") or 0.0) if quote.usable else vol}
 
     def get(self, symbol: str) -> float | None:
         self.load([symbol])
-        return self._px[symbol]
+        q = self._q[symbol]
+        return None if q is None else q.close
 
-    def volume(self, symbol: str) -> float:
+    def fill(self, symbol: str, side: str, fills: FillModel) -> float | None:
         self.load([symbol])
-        return self._vol.get(symbol, 0.0)
+        q = self._q[symbol]
+        return None if q is None else fills.quote_leg(q, side)
+
+    def liquidity(self, symbol: str, side: str) -> float:
+        """Contracts we could have traded on `side`: the day's volume, or the quoted size."""
+        self.load([symbol])
+        return self._size.get(symbol, {}).get(side, 0.0)
 
 
 class _Ladder:
@@ -107,6 +129,9 @@ class _Ladder:
     def price(self, strike: float) -> float | None:
         return self._prices.get(self.by_strike[strike])
 
+    def fill(self, strike: float, side: str, fills: FillModel) -> float | None:
+        return self._prices.fill(self.by_strike[strike], side, fills)
+
     def leg(self, strike: float, side: str) -> LegSpec:
         return LegSpec(self.by_strike[strike], side, self.right, strike)
 
@@ -126,10 +151,10 @@ def _nearest_expiry(history, ticker: str, entry_day: date, dte: int) -> date | N
 
 
 def _credit_net(fills: FillModel, short: tuple[_Ladder, float], long: tuple[_Ladder, float]):
-    sp, lp = short[0].price(short[1]), long[0].price(long[1])
+    sp, lp = short[0].fill(short[1], "sell", fills), long[0].fill(long[1], "buy", fills)
     if sp is None or lp is None:
         return None
-    return fills.leg(sp, "sell") - fills.leg(lp, "buy")
+    return sp - lp
 
 
 def _short_strike(strikes: list[float], level: float, below: bool) -> float | None:
@@ -201,10 +226,10 @@ def _debit_spread(ladder: _Ladder, close: float, target: float | None, fills):
     if short is None or not (short > long + EPS if calls else short < long - EPS):
         return "no_strike"
     ladder.load([long, short])
-    lp, sp = ladder.price(long), ladder.price(short)
+    lp, sp = ladder.fill(long, "buy", fills), ladder.fill(short, "sell", fills)
     if lp is None or sp is None:
         return "no_leg_bar"
-    net = fills.leg(lp, "buy") - fills.leg(sp, "sell")
+    net = lp - sp
     width = abs(short - long)
     if not 0 < net < width:
         return "over_cap"
@@ -244,7 +269,7 @@ def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Ser
     calls = _Ladder(history, prices, ticker, expiry, "call")
 
     def finish(legs, net, width, max_loss, max_gain):
-        liquidity = min(prices.volume(leg.symbol) for leg in legs)
+        liquidity = min(prices.liquidity(leg.symbol, leg.side) for leg in legs)
         qty = min(_quantity(max_loss, cap), int(liquidity))
         if qty < 1:
             return Skip("over_cap")
