@@ -19,7 +19,7 @@ def M(n=30, wr=0.7, pnl=100.0, y=None, exp=None):
 
 
 def PR(ks=None):
-    return PortfolioResult(500.0, 500.0, 0.0, ks, 1, {})
+    return PortfolioResult(500.0, 500.0, 0.0, ks, 1, {}, 0.0)
 
 
 def C(setup="double_bottom", filters=("trend",), **p):

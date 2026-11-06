@@ -2,9 +2,11 @@ from collections import Counter, namedtuple
 from datetime import date, timedelta
 
 import pandas as pd
+import pytest
 
 from desk.backtest import run as R
 from desk.backtest.construct import Skip
+from desk.backtest.limits import OWNER_EQUITY
 from desk.backtest.metrics import summarize
 from desk.backtest.simulate import TradeResult
 from desk.setups.candidates import Candidate
@@ -17,9 +19,12 @@ def d(n):
     return D0 + timedelta(days=n)
 
 
-def trade(entry, exit_, pnl, ticker="AAA", max_loss=70.0, marks=(), cid="c"):
-    return TradeResult(ticker, cid, "put_credit", d(entry), d(exit_), "target", pnl, max_loss,
-                       tuple((d(k), v) for k, v in marks))
+def trade(entry, exit_, pnl, ticker="AAA", unit_ml=1250.0, marks=(), cid="c", qty=1,
+          direction="bull", unit_cost=0.0, structure="put_credit"):
+    """pnl and marks are for the trade's own qty; portfolio() re-sizes them."""
+    return TradeResult(ticker, cid, structure, d(entry), d(exit_), "target", pnl,
+                       unit_ml * qty, tuple((d(k), v) for k, v in marks), qty=qty,
+                       unit_max_loss=unit_ml, direction=direction, unit_cost=unit_cost)
 
 
 def sig(day, ticker="AAA"):
@@ -86,43 +91,52 @@ def test_signal_level_scan_memoized_across_construction_params(monkeypatch):
 
 
 def test_portfolio_blocks_over_open_risk():
-    ts = [trade(0, 5, 10, "A"), trade(0, 5, 10, "B"), trade(0, 5, 10, "C")]
+    # Each trade risks 1250 = 5% of 25000; 30% open risk fits six, the seventh is blocked.
+    ts = [trade(0, 5, 10.0, tk) for tk in "ABCDEFG"]
     r = R.portfolio(ts)
-    assert r.taken == 2
+    assert r.taken == 6
     assert r.blocked == Counter(open_risk_cap=1)
-    assert r.final_equity == 520.0
+    assert r.final_equity == 25_060.0
+    assert r.return_pct == pytest.approx(60 / 25_000)
 
 
 def test_portfolio_daily_loss_blocks_rest_of_day():
-    ts = [trade(0, 1, -75.0, "A", max_loss=75.0, marks=[(1, -75.0)]),
-          trade(1, 3, 5.0, "B", max_loss=10.0),
-          trade(1, 3, 5.0, "C", max_loss=10.0),
-          trade(2, 3, 5.0, "D", max_loss=10.0)]
+    ts = [trade(0, 1, -1250.0, "A", marks=[(1, -1250.0)]),
+          trade(1, 3, 5.0, "B", unit_ml=100.0),
+          trade(1, 3, 5.0, "C", unit_ml=100.0),
+          trade(2, 3, 5.0, "D", unit_ml=100.0)]
     r = R.portfolio(ts)
+    # Day 1: equity 23750, realised -1250 <= -0.05 * 23750 = -1187.5.
     assert r.blocked == Counter(daily_loss_limit=2)  # B and C, both on the loss day
     assert r.taken == 2  # A, and D the next day
+    # D sized on 23750: floor(1187.5 / 100) = 11 units -> 55.
+    assert r.final_equity == pytest.approx(25_000 - 1250 + 55)
 
 
 def test_portfolio_open_mark_counts_toward_daily_loss():
-    ts = [trade(0, 5, -75.0, "A", max_loss=75.0, marks=[(1, -75.0)]),
-          trade(1, 3, 5.0, "B", max_loss=10.0)]
+    ts = [trade(0, 5, -1000.0, "A", marks=[(1, -1300.0)]),
+          trade(1, 3, 5.0, "B", unit_ml=100.0)]
     r = R.portfolio(ts)
-    assert r.blocked == Counter(daily_loss_limit=1)
+    assert r.blocked == Counter(daily_loss_limit=1)  # -1300 <= -1250
 
 
 def test_portfolio_kill_switch_trips_and_stays():
-    def t(e, x, pnl, tk, ml=50.0):
-        return trade(e, x, pnl, tk, max_loss=ml)
-
-    ts = [t(0, 1, -60.0, "A"), t(2, 3, -60.0, "B"), t(4, 5, -60.0, "C"),
-          t(6, 7, 100.0, "D"), t(8, 9, 1.0, "E")]
+    ts = [trade(0, 1, -1100.0, tk) for tk in "ABCDEF"]  # 6 x -1100: equity 18400
+    ts += [trade(2, 3, 1.0, "G", unit_ml=10.0), trade(4, 5, 500.0, "H", unit_ml=10.0)]
     r = R.portfolio(ts)
-    assert r.kill_switch_day == d(5)  # equity 320 <= 0.75 * 500 once C settles
-    assert r.taken == 3
-    assert r.blocked["kill_switch"] == 2  # D, and E even though nothing recovered
-    assert r.peak_equity == 500.0
-    assert r.final_equity == 320.0
-    assert r.max_drawdown_frac == 180 / 500
+    assert r.kill_switch_day == d(1)  # 18400 <= 0.75 * 25000 = 18750
+    assert r.taken == 6
+    assert r.blocked == Counter(kill_switch=2)  # G, and H even though nothing recovered
+    assert r.peak_equity == 25_000.0
+    assert r.final_equity == 18_400.0
+    assert r.max_drawdown_frac == pytest.approx(6600 / 25_000)
+    assert r.return_pct == pytest.approx(-6600 / 25_000)
+
+
+def test_kill_switch_beats_unaffordable():
+    ts = [trade(0, 1, -1100.0, tk) for tk in "ABCDEF"] + [trade(2, 3, 1.0, "G")]
+    r = R.portfolio(ts)  # G (1250/unit) is also unaffordable at 18400, but kill comes first
+    assert r.blocked == Counter(kill_switch=1)
 
 
 def test_summarize_win_is_net_positive():
@@ -137,15 +151,79 @@ def test_summarize_win_is_net_positive():
 
 
 def test_kill_switch_detected_without_later_entry():
-    r = R.portfolio([trade(0, 5, -50.0, "A", max_loss=50.0, marks=[(1, -130.0)])])
-    assert r.kill_switch_day == d(1)  # 500 - 130 = 370 <= 375, no further entries
+    # Stock with a $10 stop at $100: min(1250 / 10, 25000 / 100) = 125 shares.
+    # A $60 gap marks -7500: 17500 <= 18750.
+    s = trade(0, 5, -60.0, "A", unit_ml=10.0, unit_cost=100.0, marks=[(1, -60.0)])
+    r = R.portfolio([s])
+    assert r.kill_switch_day == d(1)
     assert r.taken == 1
+    assert r.final_equity == pytest.approx(25_000 - 7500)
 
 
-def test_portfolio_blocks_duplicate_underlying():
-    r = R.portfolio([trade(0, 5, 1.0, "A", max_loss=20.0), trade(1, 3, 1.0, "A", max_loss=20.0)])
-    assert r.taken == 1
-    assert r.blocked == Counter(duplicate_underlying=1)
+def test_resize_uses_entry_day_equity():
+    a = trade(0, 1, -1000.0, "A", unit_ml=125.0, qty=10)  # q = 1250/125 = 10, s = 1
+    c = trade(0, 5, 300.0, "C", unit_ml=125.0, qty=10)    # open until day 5: not in equity
+    b = trade(2, 3, 60.0, "B", unit_ml=125.0, qty=3)      # 20 per unit
+    r = R.portfolio([a, b, c])
+    # Day 2 equity = 25000 - 1000 = 24000 (C's +300 is future) -> q = floor(1200/125) = 9,
+    # s = 9/3 = 3 -> B pnl 180. With C's pnl counted, q would have been 10.
+    assert r.taken == 3
+    assert r.final_equity == pytest.approx(25_000 - 1000 + 180 + 300)
+
+
+def test_scaled_pnl_bounds():
+    # 300/unit -> q = floor(1250/300) = 4, s = 4/2 = 2: mark -1180, then pnl -800.
+    t = trade(0, 3, -400.0, "A", unit_ml=300.0, qty=2, marks=[(1, -590.0), (2, -100.0)])
+    r = R.portfolio([t])
+    assert r.final_equity == pytest.approx(24_200.0)
+    assert r.max_drawdown_frac == pytest.approx(1180 / 25_000)
+    assert 4 * 300 <= 0.05 * 25_000  # scaled worst case stays under the per-trade limit
+    # Full loss is bounded by the scaled worst case.
+    full = R.portfolio([trade(0, 3, -600.0, "A", unit_ml=300.0, qty=2)])
+    assert full.final_equity == pytest.approx(25_000 - 1200)
+    # Stock: tight $1 stop on a $200 share -> min(1250, 125) = 125 shares, not 1250.
+    s = trade(0, 3, -10.0, "S", unit_ml=1.0, unit_cost=200.0, qty=10)  # -1/share
+    assert R.portfolio([s]).final_equity == pytest.approx(25_000 - 125)
+
+
+def test_ticker_risk_cap_allows_two_blocks_third():
+    ts = [trade(0, 9, 10.0, "AAA"), trade(1, 9, 10.0, "AAA"), trade(2, 9, 10.0, "AAA"),
+          trade(2, 9, 10.0, "BBB")]
+    r = R.portfolio(ts)
+    # 1250 + 1250 = 2500 = 10% fits; a third 1250 would be 3750 > 2500.
+    assert r.taken == 3
+    assert r.blocked == Counter(ticker_risk_cap=1)
+
+
+def test_conflicting_position_blocked_condor_exempt():
+    ts = [trade(0, 5, 1.0, "AAA", unit_ml=500.0),                      # bull, q=2 -> 1000
+          trade(1, 3, 1.0, "AAA", unit_ml=500.0, direction="bear"),    # conflicts with bull
+          trade(2, 4, 1.0, "AAA", unit_ml=500.0, direction="neutral",
+                structure="iron_condor"),                               # condor: no conflict
+          trade(6, 7, 1.0, "AAA", unit_ml=500.0, direction="bear"),    # bull exited day 5
+          trade(0, 5, 1.0, "BBB", unit_ml=500.0, direction="neutral",
+                structure="iron_condor"),
+          trade(1, 5, 1.0, "BBB", unit_ml=500.0, direction="bear")]    # vs condor: fine
+    r = R.portfolio(ts)
+    assert r.blocked == Counter(conflicting_position=1)
+    assert r.taken == 5
+
+
+def test_owner_view_counts_unaffordable():
+    ts = [trade(0, 3, 30.0, "A", unit_ml=300.0),                   # 2000: 100/300 -> 0
+          trade(0, 3, 10.0, "B", unit_ml=50.0),                    # 2000: 2 units
+          trade(0, 3, 100.0, "C", unit_ml=5.0, unit_cost=3000.0)]  # 2000: 2000/3000 -> 0
+    notional = R.portfolio(ts)
+    # 25000: A 4 units (120), B 25 (250), C min(250, 8) = 8 shares (800).
+    assert notional.taken == 3 and notional.blocked == Counter()
+    assert notional.final_equity == pytest.approx(26_170.0)
+    owner = R.portfolio(ts, start_equity=OWNER_EQUITY)
+    assert owner.taken == 1
+    assert owner.blocked == Counter(unaffordable=2)
+    assert owner.final_equity == pytest.approx(2020.0)
+    assert owner.return_pct == pytest.approx(0.01)
+    # A trade with no defined unit risk is never sized.
+    assert R.portfolio([trade(0, 1, 5.0, unit_ml=0.0)]).blocked == Counter(unaffordable=1)
 
 
 def test_signal_level_excludes_entries_outside_window(monkeypatch):

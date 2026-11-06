@@ -1,17 +1,17 @@
-"""Signal-level runner and the $500 portfolio replay through the real risk gate."""
+"""Signal-level runner and the portfolio replay under the percentage risk limits."""
 from __future__ import annotations
 
+import math
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
-from types import SimpleNamespace
 
 import pandas as pd
 
-from desk import risk
 from desk.backtest.construct import Skip, build
-from desk.backtest.limits import NOTIONAL_START
+from desk.backtest.limits import (
+    DAILY_LOSS, KILL_FRAC, NOTIONAL_START, OPEN_RISK, PER_TICKER, PER_TRADE)
 from desk.backtest.stock import TIME_EXIT_DAYS, build_stock, simulate_stock
 from desk.backtest.simulate import MissingEntryBar, TradeResult, simulate
 from desk.setups.candidates import Candidate, scan
@@ -154,49 +154,83 @@ class PortfolioResult:
     kill_switch_day: date | None
     taken: int
     blocked: Counter
+    return_pct: float  # final / start - 1
 
 
-def portfolio(trades: list[TradeResult], start_equity: float = 500.0) -> PortfolioResult:
-    marks = {id(t): dict(t.marks) for t in trades}
+_OPPOSITE = {"bull": "bear", "bear": "bull"}
+
+
+def _units(t: TradeResult, equity: float) -> int:
+    """Units of t affordable on `equity`: the per-trade limit, and full cost for stocks."""
+    if t.unit_max_loss <= 0 or t.qty <= 0:  # no defined unit risk: never sized
+        return 0
+    q = math.floor(PER_TRADE * equity / t.unit_max_loss)
+    if t.unit_cost > 0:
+        q = min(q, math.floor(equity / t.unit_cost))
+    return max(q, 0)
+
+
+@dataclass(frozen=True)
+class _Open:
+    trade: TradeResult
+    scale: float  # q / trade.qty
+    worst: float  # unit_max_loss * q
+    marks: dict
+
+    def mark(self, day: date) -> float:
+        return self.scale * self.marks.get(day, 0.0)
+
+
+def portfolio(trades: list[TradeResult], start_equity: float = NOTIONAL_START) -> PortfolioResult:
+    """Replay trades in date order under the percentage limits, re-sizing each entry to the
+    equity realised by its entry day (after that day's exits)."""
     days = sorted({t.entry_day for t in trades} | {t.exit_day for t in trades}
-                  | {d for m in marks.values() for d in m})
+                  | {d for t in trades for d, _ in t.marks})
     entries: dict[date, list[TradeResult]] = {}
     for t in sorted(trades, key=lambda t: (t.entry_day, t.ticker, t.candidate_id)):
         entries.setdefault(t.entry_day, []).append(t)
 
     equity = peak = start_equity
-    open_trades: list[TradeResult] = []
+    open_pos: list[_Open] = []
     blocked: Counter = Counter()
     taken, max_dd, kill_day = 0, 0.0, None
     for day in days:
         realized_today = 0.0
-        for t in [t for t in open_trades if t.exit_day <= day]:
-            open_trades.remove(t)
-            equity += t.pnl
-            realized_today += t.pnl
+        for o in [o for o in open_pos if o.trade.exit_day <= day]:
+            open_pos.remove(o)
+            pnl = o.scale * o.trade.pnl
+            equity += pnl
+            realized_today += pnl
         peak = max(peak, equity)
-        if kill_day is None:
-            mtm_now = equity + sum(marks[id(o)].get(day, 0.0) for o in open_trades)
-            if mtm_now <= risk.KILL_SWITCH_FRAC * peak:
-                kill_day = day
+        open_marks = sum(o.mark(day) for o in open_pos)
+        if kill_day is None and equity + open_marks <= KILL_FRAC * peak:
+            kill_day = day
         for t in entries.get(day, []):
-            open_marks = sum(marks[id(o)].get(day, 0.0) for o in open_trades)
-            decision = risk.check(
-                SimpleNamespace(max_loss=t.max_loss), equity=equity, peak_equity=peak,
-                open_risk=sum(o.max_loss for o in open_trades),
-                day_pnl=realized_today + min(0.0, open_marks),
-                has_position_on_underlying=any(o.ticker == t.ticker for o in open_trades),
-                kill_switch_reset=False)
-            reasons = list(decision.reasons)
-            if kill_day is not None and "kill_switch" not in reasons:
-                reasons.append("kill_switch")
-            if "kill_switch" in reasons and kill_day is None:
-                kill_day = day  # unreachable in practice: the daily check trips first
-            if reasons:
-                blocked.update(reasons)
+            q = _units(t, equity)
+            worst = t.unit_max_loss * q
+            on_ticker = [o for o in open_pos if o.trade.ticker == t.ticker]
+            if kill_day is not None:
+                reason = "kill_switch"
+            elif q == 0:
+                reason = "unaffordable"
+            elif realized_today + min(0.0, open_marks) <= -DAILY_LOSS * equity:
+                reason = "daily_loss_limit"
+            elif sum(o.worst for o in open_pos) + worst > OPEN_RISK * equity:
+                reason = "open_risk_cap"
+            elif sum(o.worst for o in on_ticker) + worst > PER_TICKER * equity:
+                reason = "ticker_risk_cap"
+            elif any(o.trade.direction == _OPPOSITE.get(t.direction) for o in on_ticker):
+                reason = "conflicting_position"
             else:
-                open_trades.append(t)
-                taken += 1
-        mtm = equity + sum(marks[id(o)].get(day, 0.0) for o in open_trades)
+                reason = None
+            if reason:
+                blocked[reason] += 1
+                continue
+            o = _Open(t, q / t.qty, worst, dict(t.marks))
+            open_pos.append(o)
+            open_marks += o.mark(day)
+            taken += 1
+        mtm = equity + open_marks
         max_dd = max(max_dd, (peak - mtm) / peak if peak > 0 else 0.0)
-    return PortfolioResult(equity, peak, max_dd, kill_day, taken, blocked)
+    return PortfolioResult(equity, peak, max_dd, kill_day, taken, blocked,
+                           equity / start_equity - 1.0)
