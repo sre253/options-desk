@@ -309,3 +309,21 @@ allow more later; start conservative.
 - **Unchanged:** the 30% open-risk cap, the 5% daily loss limit and the 25% kill switch still apply. Blocked
   ideas are still logged, with what-if tracking.
 - This supersedes the controller ruling "one open trade per (ticker, candidate)" in the backtest runner.
+
+### 8.4 Option mirrors of the passing stock setups (owner decided, 2026-11-06)
+Stage 1 passed 17 stock candidates and no option candidates. Diagnosis on `bb_lower`: the sold put sat
+at the floor, almost at the money, so the 2× money stop shook it out within about 4 days, before the bounce
+the stock trade caught. The owner asked to test option versions that match the stock edge.
+
+- They run on the **stage-1 stock passers only**: same setup, filters and detector params. This keeps the
+  multiple-testing count small.
+- **Two vehicles per passer:**
+
+  | Vehicle | Structure | DTE | Strikes | Exits |
+  |---|---|---|---|---|
+  | `call_spread` | Call debit spread | 30 | Long at the money; short at the stock trade's target (the setup's target, else 2R above the signal-day close) | Standard debit exits: chart invalidation, target, 50% debit stop, time |
+  | `put_wide` | Put credit spread | 38 | Short strike 1.0 or 1.5 ATR below the floor | **No 2× money stop**: only chart invalidation, the profit target, time and expiry |
+
+- **Grading:** `call_spread` is graded against the debit bar (45%), `put_wide` against the credit bar (65%).
+- **Recording:** mirrors are evaluated in-sample by `stage1-mirror` and recorded as stage-1 results, so the
+  single held-out look (stage 2) covers them too.

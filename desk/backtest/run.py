@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_right
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 
 import pandas as pd
@@ -80,6 +80,18 @@ def _levels_differ(a: tuple, b: tuple, atr: float) -> bool:
     return False
 
 
+def _call_spread_signal(sig, features: pd.DataFrame):
+    """The stock trade's bet as a call debit spread: target is the setup's own target, else
+    2R above the signal-day close (stock-trade rule); None if there is no stop level."""
+    if sig.invalid_below is None:
+        return None
+    target = sig.target
+    if target is None:
+        close = float(features.close.loc[pd.Timestamp(sig.day)])
+        target = close + 2 * (close - sig.invalid_below)
+    return replace(sig, structure="call_debit", target=target)
+
+
 def signal_level(candidate: Candidate, tickers, start: date, end: date,
                  ctx: Context) -> tuple[list[TradeResult], Counter]:
     """One trade per pattern instance. A detection is a new instance if its level moved by
@@ -94,6 +106,9 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
     skips: Counter = Counter()
     params = dict(candidate.params) | {"candidate_id": candidate.id}
     stock = candidate.vehicle == "stock"
+    exit_params = ctx.exit_params
+    if candidate.vehicle == "put_wide":  # exit only on the chart level, target or time
+        exit_params = {**(ctx.exit_params or {}), "stop_mult": math.inf}
     for ticker in tickers:
         raw_df, factor = ctx.raw_frames[ticker], ctx.factors[ticker]
         days = ctx.entry_days(ticker)
@@ -130,7 +145,18 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
                                   earnings=ctx.earnings, candidate_id=candidate.id)
                 window_end = days[min(days.index(entry) + TIME_EXIT_DAYS, len(days) - 1)]
             else:
-                pos = build(sig, entry, raw_df, ctx.history, factor, ctx.fills, params,
+                opt_sig = sig
+                if candidate.vehicle == "put_wide":  # always a put credit below the floor
+                    if sig.floor is None:
+                        tally["no_floor"] += 1
+                        continue
+                    opt_sig = replace(sig, structure="put_credit")
+                if candidate.vehicle == "call_spread":
+                    opt_sig = _call_spread_signal(sig, ctx.feature_frames[ticker])
+                    if opt_sig is None:
+                        tally["no_stop"] += 1
+                        continue
+                pos = build(opt_sig, entry, raw_df, ctx.history, factor, ctx.fills, params,
                             equity=ctx.equity, earnings=ctx.earnings)
                 window_end = None if isinstance(pos, Skip) else pos.expiry
             if isinstance(pos, Skip):
@@ -141,7 +167,7 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
                 continue
             try:
                 trade = (simulate_stock(pos, raw_df) if stock
-                         else simulate(pos, ctx.history, raw_df, ctx.fills, ctx.exit_params))
+                         else simulate(pos, ctx.history, raw_df, ctx.fills, exit_params))
             except MissingEntryBar:
                 tally["no_entry_bar"] += 1
                 continue

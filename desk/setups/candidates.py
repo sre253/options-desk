@@ -19,7 +19,9 @@ class Candidate:
     setup: str
     filters: tuple[str, ...]
     params: tuple[tuple[str, object], ...]
-    vehicle: Literal["option", "stock"] = "option"
+    # option: the setup's own structure; stock: buy shares; call_spread / put_wide: option
+    # mirrors of a passing stock setup (see mirror_candidates).
+    vehicle: Literal["option", "stock", "call_spread", "put_wide"] = "option"
 
     @property
     def id(self) -> str:
@@ -49,6 +51,27 @@ def enumerate_candidates(max_candidates: int = 400) -> list[Candidate]:
                 out.append(Candidate(name, tuple(fs), tuple(zip(keys, vals)), "stock"))
     if len(out) > max_candidates:
         raise ValueError(f"{len(out)} candidates exceeds max_candidates={max_candidates}")
+    return out
+
+
+PUT_WIDE_BUFFERS = (1.0, 1.5)  # ATRs below the floor for the short put
+
+
+def mirror_candidates(stock_passers: list[Candidate]) -> list[Candidate]:
+    """Option versions of passing stock setups (spec §8.4), same signals and detector params:
+    - call_spread: buy a call spread toward the stock trade's target (30 DTE);
+    - put_wide: sell a put spread 1.0 or 1.5 ATR below the floor (38 DTE), no 2x money stop.
+    Only stock candidates are mirrored; order is deterministic."""
+    out: list[Candidate] = []
+    for c in stock_passers:
+        if c.vehicle != "stock":
+            continue
+        base = dict(c.params)
+        out.append(Candidate(c.setup, c.filters,
+                             tuple((base | {"dte": 30, "buffer_atr": 0}).items()), "call_spread"))
+        for b in PUT_WIDE_BUFFERS:
+            out.append(Candidate(c.setup, c.filters,
+                                 tuple((base | {"dte": 38, "buffer_atr": b}).items()), "put_wide"))
     return out
 
 

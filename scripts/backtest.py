@@ -44,7 +44,7 @@ from desk.backtest.proof import (HELD_OUT, IN_SAMPLE, KIND, HeldOutAlreadyRun, L
 from desk.backtest.report import (ReportRow, owner_view, stale_exit_share, top_skips,
                                   write_report)
 from desk.backtest.simulate import DEFAULT_EXIT_PARAMS
-from desk.setups.candidates import enumerate_candidates, scan
+from desk.setups.candidates import enumerate_candidates, mirror_candidates, scan
 from desk.ta.indicators import features
 
 WARMUP_START = date(2023, 1, 1)  # sma200 is ready by IN_SAMPLE start (2024-02-01)
@@ -72,6 +72,18 @@ def make_history(args):
 
 def candidates():
     return enumerate_candidates()
+
+
+def stock_passers(ledger: Ledger) -> list:
+    stage1 = _latest(ledger, "stage1")
+    return [c for c in candidates()
+            if c.vehicle == "stock" and stage1.get(c.id, {}).get("passed")]
+
+
+def known_candidates(ledger: Ledger) -> list:
+    """Every candidate stage2/combined may meet: the enumerated set plus the option mirrors of
+    the stock setups that passed stage 1 (spec §8.4)."""
+    return candidates() + mirror_candidates(stock_passers(ledger))
 
 
 def data_end() -> date:
@@ -293,14 +305,8 @@ def _out(args, name: str) -> Path:
 
 
 # ---- subcommands --------------------------------------------------------------------------
-def cmd_stage1(args, ledger: Ledger) -> int:
-    tickers = load_tickers(args)
-    earnings = load_earnings(args)
-    warn_missing_earnings(tickers, earnings)
-    settings = run_settings(args, tickers, earnings)
-    ctx, tickers = build_context(args, tickers, earnings)
-    ledger.record_settings("stage1_settings", {**settings, "tickers_used": tickers})
-    cands = candidates()
+def evaluate_in_sample(cands, tickers, ctx, args, ledger: Ledger):
+    """Stage-1 evaluation of `cands`: in-sample metrics, proof bars, ledger line, report row."""
     rows, all_skips = [], Counter()
     for i, c in enumerate(cands, 1):
         trades, skips = run.signal_level(c, tickers, *IN_SAMPLE, ctx)
@@ -311,8 +317,49 @@ def cmd_stage1(args, ledger: Ledger) -> int:
         ledger.record("stage1", c, m, ok, reasons, note=json.dumps(dict(skips)))
         rows.append(ReportRow(c, structure, m, None, None, _verdict(ok, reasons),
                               stale_exit_share(trades), top_skips(skips), owner_view(owner)))
-        print(f"[{i}/{len(cands)}] {c.id} {c.setup} n={m.n} win={m.win_rate:.0%} "
+        print(f"[{i}/{len(cands)}] {c.id} {c.setup} {c.vehicle} n={m.n} win={m.win_rate:.0%} "
               f"{'PASS' if ok else 'fail'}", flush=True)
+    return rows, all_skips
+
+
+def cmd_stage1_mirror(args, ledger: Ledger) -> int:
+    """Option mirrors of the stock setups that passed stage 1, evaluated in-sample only and
+    recorded as stage-1 results, so the one held-out look (stage2) covers them too."""
+    if not _latest(ledger, "stage1"):
+        raise CliError("no stage1 results in the ledger; run stage1 first")
+    cands = mirror_candidates(stock_passers(ledger))
+    if not cands:
+        print("no stock setups passed stage 1; nothing to mirror")
+        return 0
+    tickers = load_tickers(args)
+    earnings = load_earnings(args)
+    warn_missing_earnings(tickers, earnings)
+    s1_settings = ledger.latest("stage1_settings")
+    if refuse_on_mismatch(settings_mismatch(s1_settings, run_settings(args, tickers, earnings)),
+                          args, "stage1-mirror"):
+        return 1
+    end = stage1_data_end(s1_settings)
+    ctx, tickers = build_context(args, tickers, earnings, end)
+    rows, all_skips = evaluate_in_sample(cands, tickers, ctx, args, ledger)
+    path = _out(args, "report-stage1-mirror.md")
+    write_report(path, rows, {**settings_lines(args, tickers, earnings,
+                                               "1 (in-sample only; option mirrors)", all_skips,
+                                               end=end),
+                              **benchmark_lines(ctx, {"in-sample": IN_SAMPLE})},
+                 args.notional, args.owner_equity)
+    print(f"wrote {path}; {sum(r.verdict == 'PASS' for r in rows)} of {len(rows)} passed")
+    return 0
+
+
+def cmd_stage1(args, ledger: Ledger) -> int:
+    tickers = load_tickers(args)
+    earnings = load_earnings(args)
+    warn_missing_earnings(tickers, earnings)
+    settings = run_settings(args, tickers, earnings)
+    ctx, tickers = build_context(args, tickers, earnings)
+    ledger.record_settings("stage1_settings", {**settings, "tickers_used": tickers})
+    cands = candidates()
+    rows, all_skips = evaluate_in_sample(cands, tickers, ctx, args, ledger)
     path = _out(args, "report-stage1.md")
     write_report(path, rows, {**settings_lines(args, tickers, earnings, "1 (in-sample only)",
                                                all_skips),
@@ -334,7 +381,7 @@ def cmd_stage2(args, ledger: Ledger) -> int:
                           args, "stage2"):
         return 1
     end = stage1_data_end(s1_settings)
-    by_id = {c.id: c for c in candidates()}
+    by_id = {c.id: c for c in known_candidates(ledger)}
     results, is_metrics = [], {}
     for cid, line in stage1.items():
         if cid in by_id and line["metrics"] is not None:
@@ -397,7 +444,7 @@ def cmd_combined(args, ledger: Ledger) -> int:
         return 1
     end = stage1_data_end(s1_settings)
     stage2 = _latest(ledger, "stage2")
-    by_id = {c.id: c for c in candidates()}
+    by_id = {c.id: c for c in known_candidates(ledger)}
     passed = [stage2[cid] for cid in runs[-1]["candidate_ids"]
               if cid in stage2 and stage2[cid]["passed"] and cid in by_id]
     path = _out(args, "report-combined.md")
@@ -500,6 +547,9 @@ def parse_args(argv):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("stage1", parents=[common])
+    sm = sub.add_parser("stage1-mirror", parents=[common],
+                        help="option versions of the stock setups that passed stage1")
+    sm.add_argument("--rerun-reason", help="continue despite a settings mismatch with stage1")
     s2 = sub.add_parser("stage2", parents=[common])
     s2.add_argument("--rerun-reason")
     cb = sub.add_parser("combined", parents=[common])
@@ -511,7 +561,8 @@ def parse_args(argv):
     return ap.parse_args(argv)
 
 
-COMMANDS = {"stage1": cmd_stage1, "stage2": cmd_stage2, "combined": cmd_combined,
+COMMANDS = {"stage1": cmd_stage1, "stage1-mirror": cmd_stage1_mirror, "stage2": cmd_stage2,
+            "combined": cmd_combined,
             "chart": cmd_chart}
 
 

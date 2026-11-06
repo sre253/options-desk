@@ -452,3 +452,43 @@ def test_report_shows_spy_buy_and_hold(cli, tmp_path):
     report = (tmp_path / "backtests" / "report-stage1.md").read_text()
     assert "- SPY buy-and-hold (in-sample):" in report
     assert "%" in report.split("- SPY buy-and-hold (in-sample):")[1].splitlines()[0]
+
+
+def _force_stock_pass(tmp_path):
+    """Append a stage1 line marking the bb_lower stock candidate as passed (latest wins)."""
+    path = tmp_path / "backtests" / "ledger.jsonl"
+    stock = next(c for c in SUBSET if c.vehicle == "stock" and c.setup == "bb_lower")
+    line = next(l for l in _ledger(path) if l.get("candidate_id") == stock.id)
+    with path.open("a") as f:
+        f.write(json.dumps({**line, "passed": True, "reasons": []}) + "\n")
+    return stock
+
+
+def test_stage1_mirror_runs_option_versions_of_stock_passers(cli, tmp_path):
+    from desk.setups.candidates import mirror_candidates
+    assert cli("stage1")[0] == 0
+    stock = _force_stock_pass(tmp_path)
+    code, cap = cli("stage1-mirror")
+    assert code == 0, cap.err
+    report = (tmp_path / "backtests" / "report-stage1-mirror.md").read_text()
+    assert report.count("| bb_lower | call_spread |") == 1
+    assert report.count("| bb_lower | put_wide |") == 2
+    lines = [l for l in _ledger(tmp_path / "backtests" / "ledger.jsonl") if l.get("stage") == "stage1"]
+    mirror_ids = {c.id for c in mirror_candidates([stock])}
+    assert mirror_ids <= {l["candidate_id"] for l in lines}
+    # stage2 / combined must be able to resolve the mirror ids
+    from desk.backtest.proof import Ledger
+    known = {c.id for c in bt.known_candidates(Ledger(tmp_path / "backtests" / "ledger.jsonl"))}
+    assert mirror_ids <= known
+
+
+def test_stage1_mirror_with_no_stock_passers_does_nothing(cli, tmp_path):
+    assert cli("stage1")[0] == 0
+    path = tmp_path / "backtests" / "ledger.jsonl"
+    with path.open("a") as f:  # make sure no stock candidate is marked passed
+        for l in _ledger(path):
+            if l.get("stage") == "stage1" and l.get("vehicle") == "stock":
+                f.write(json.dumps({**l, "passed": False}) + "\n")
+    code, cap = cli("stage1-mirror")
+    assert code == 0 and "no stock setups passed stage 1" in cap.out
+    assert not (tmp_path / "backtests" / "report-stage1-mirror.md").exists()

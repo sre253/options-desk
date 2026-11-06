@@ -32,8 +32,11 @@ STRUCTURE_OF = {
 }
 
 
+_VEHICLE_STRUCTURE = {"stock": "stock_long", "call_spread": "call_debit", "put_wide": "put_credit"}
+
+
 def structure_of(setup_name: str, vehicle: str = "option") -> str:
-    return "stock_long" if vehicle == "stock" else STRUCTURE_OF[setup_name]
+    return _VEHICLE_STRUCTURE.get(vehicle) or STRUCTURE_OF[setup_name]
 
 
 class HeldOutAlreadyRun(RuntimeError):
