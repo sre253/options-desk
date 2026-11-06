@@ -237,6 +237,9 @@ def portfolio(trades: list[TradeResult], start_equity: float = NOTIONAL_START) -
                 reason = "kill_switch"
             elif q == 0:
                 reason = "unaffordable" if cash_ok else "cash_limit"
+            # Daily loss = today's realised P&L plus the cumulative unrealised loss of every
+            # open position (not just today's change in marks). Intentionally conservative:
+            # an old drawdown still on the book keeps counting against new entries.
             elif realized_today + min(0.0, open_marks) <= -DAILY_LOSS * equity:
                 reason = "daily_loss_limit"
             elif sum(o.worst for o in open_pos) + worst > OPEN_RISK * equity:
