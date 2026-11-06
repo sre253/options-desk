@@ -173,12 +173,17 @@ def _units(t: TradeResult, equity: float) -> int:
     return max(q, 0)
 
 
+def _unit_cash(t: TradeResult) -> float:
+    """Cash one unit ties up with no margin: the share price, or an option's worst case."""
+    return t.unit_cost if t.unit_cost > 0 else t.unit_max_loss
+
+
 @dataclass(frozen=True)
 class _Open:
     trade: TradeResult
     scale: float  # q / trade.qty
     worst: float  # unit_max_loss * q
-    cost: float  # unit_cost * q (stock cash tied up; 0 for options)
+    cash: float  # cash tied up (no margin): stock cost, or the option's worst case
     marks: dict
 
     def mark(self, day: date) -> float:
@@ -211,10 +216,12 @@ def portfolio(trades: list[TradeResult], start_equity: float = NOTIONAL_START) -
             kill_day = day
         for t in entries.get(day, []):
             q = _units(t, equity)
+            # No margin: open stock cost + open option worst cases + the new trade <= equity.
+            unit_cash = _unit_cash(t)
             cash_ok = True
-            if q > 0 and t.unit_cost > 0:  # no margin: open stock cost + new <= equity
-                free = equity - sum(o.cost for o in open_pos)
-                q = min(q, max(0, math.floor(free / t.unit_cost)))
+            if q > 0:
+                free = equity - sum(o.cash for o in open_pos)
+                q = min(q, max(0, math.floor(free / unit_cash)))
                 cash_ok = q > 0
             worst = t.unit_max_loss * q
             on_ticker = [o for o in open_pos if o.trade.ticker == t.ticker]
@@ -235,7 +242,7 @@ def portfolio(trades: list[TradeResult], start_equity: float = NOTIONAL_START) -
             if reason:
                 blocked[reason] += 1
                 continue
-            o = _Open(t, q / t.qty, worst, t.unit_cost * q, dict(t.marks))
+            o = _Open(t, q / t.qty, worst, unit_cash * q, dict(t.marks))
             open_pos.append(o)
             open_marks += o.mark(day)
             taken += 1

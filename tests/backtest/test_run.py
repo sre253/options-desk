@@ -217,11 +217,11 @@ def test_stock_cash_limit_across_positions():
     ts = [trade(0, 5, 2.0, "A", unit_ml=20.0, unit_cost=300.0),  # min(62, 83) = 62 sh, 18600
           trade(1, 5, 1.0, "B", unit_ml=10.0, unit_cost=100.0),  # 125 by limit; cash 6400 -> 64
           trade(2, 5, 1.0, "C", unit_ml=10.0, unit_cost=100.0),  # no cash left
-          trade(2, 5, 10.0, "D")]                                 # option: no cash rule
+          trade(2, 5, 10.0, "D")]                                 # option collateral: none left
     r = R.portfolio(ts)
-    assert r.blocked == Counter(cash_limit=1)
-    assert r.taken == 3
-    assert r.final_equity == pytest.approx(25_000 + 62 * 2 + 64 * 1 + 10)  # B not 125 sh
+    assert r.blocked == Counter(cash_limit=2)
+    assert r.taken == 2
+    assert r.final_equity == pytest.approx(25_000 + 62 * 2 + 64 * 1)  # B not 125 sh
 
 
 def test_owner_view_counts_unaffordable():
@@ -229,9 +229,10 @@ def test_owner_view_counts_unaffordable():
           trade(0, 3, 10.0, "B", unit_ml=50.0),                    # 2000: 2 units
           trade(0, 3, 100.0, "C", unit_ml=5.0, unit_cost=3000.0)]  # 2000: 2000/3000 -> 0
     notional = R.portfolio(ts)
-    # 25000: A 4 units (120), B 25 (250), C min(250, 8) = 8 shares (800).
+    # 25000: A 4 units (120, $1,200 collateral), B 25 (250, $1,250), C min(250, 8) = 8 by
+    # equity but only 22,550 / 3000 = 7 shares of free cash (700).
     assert notional.taken == 3 and notional.blocked == Counter()
-    assert notional.final_equity == pytest.approx(26_170.0)
+    assert notional.final_equity == pytest.approx(26_070.0)
     owner = R.portfolio(ts, start_equity=OWNER_EQUITY)
     assert owner.taken == 1
     assert owner.blocked == Counter(unaffordable=2)
@@ -355,3 +356,37 @@ def test_resize_never_exceeds_liquidity_cap():
     loose = trade(0, 1, 50.0, "A", unit_ml=100.0, max_qty=40)
     assert R.portfolio([loose]).final_equity == pytest.approx(25_000 + 12 * 50)
     assert R._units(trade(0, 1, 1.0, unit_ml=100.0, max_qty=3), 1_000_000.0) == 3
+
+
+def test_cash_check_counts_option_collateral():
+    # No margin: a $1,200 put credit's worst case is cash set aside, like stock cost.
+    stock = trade(0, 9, 1.0, "S", unit_ml=1.0, unit_cost=100.0)    # 250 sh = $25,000 cash
+    put = trade(1, 5, 10.0, "P", unit_ml=1200.0)                   # needs $1,200 collateral
+    r = R.portfolio([stock, put])
+    assert r.taken == 1 and r.blocked == Counter(cash_limit=1)
+    # Option first: the stock gets what the collateral leaves, 23,800 / 100 = 238 shares.
+    put0 = trade(0, 9, 10.0, "P", unit_ml=1200.0)
+    stock1 = trade(1, 9, 1.0, "S", unit_ml=1.0, unit_cost=100.0)
+    r = R.portfolio([put0, stock1])
+    assert r.taken == 2 and r.final_equity == pytest.approx(25_000 + 10 + 238)
+    # Enough free cash: stock min(1250/10, 25000/100) = 125 sh = 12,500 leaves 12,500, and
+    # the option's 12 units (1,200) fit.
+    opt = trade(1, 9, 1.0, "P", unit_ml=100.0)
+    r = R.portfolio([trade(0, 9, 0.0, "S", unit_ml=10.0, unit_cost=100.0), opt])
+    assert r.taken == 2 and r.final_equity == pytest.approx(25_000 + 12)
+    big = trade(0, 9, 0.0, "S", unit_ml=1.0, unit_cost=100.0)      # 250 sh -> 25,000
+    small = trade(0, 9, 0.0, "T", unit_ml=1.0, unit_cost=10.0)     # no cash left
+    assert R.portfolio([big, small]).blocked == Counter(cash_limit=1)
+    part = trade(0, 9, 0.0, "S", unit_ml=1.0, unit_cost=95.0)      # 263 sh = 24,985 -> 15 free
+    tiny = trade(1, 9, 3.0, "P", unit_ml=5.0, qty=1)               # 250 by limit, 3 by cash
+    r = R.portfolio([part, tiny])
+    assert r.taken == 2 and r.final_equity == pytest.approx(25_000 + 3 * 3)
+
+
+def test_freed_cash_is_reused_after_exit():
+    stock = trade(0, 3, 0.0, "S", unit_ml=1.0, unit_cost=100.0)    # all $25,000 until day 3
+    put_blocked = trade(2, 6, 10.0, "P", unit_ml=1200.0)
+    put_ok = trade(3, 6, 10.0, "Q", unit_ml=1200.0)                # day 3: the stock has exited
+    r = R.portfolio([stock, put_blocked, put_ok])
+    assert r.blocked == Counter(cash_limit=1)
+    assert r.taken == 2 and r.final_equity == pytest.approx(25_010.0)
