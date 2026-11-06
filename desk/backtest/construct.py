@@ -14,7 +14,7 @@ import pandas as pd
 from desk.backtest.calendar import to_raw
 from desk.backtest.fills import FillModel
 from desk.broker.alpaca import parse_occ
-from desk.risk import per_trade_cap
+from desk.backtest.limits import NOTIONAL_START, per_trade_limit
 
 EXPIRY_TOLERANCE = timedelta(days=10)
 MIN_CREDIT = 0.10
@@ -45,6 +45,7 @@ class Position:
     invalid_above_raw: float | None
     target_raw: float | None
     entry_fees: float
+    qty: int = 1  # contracts per leg; money fields above are per unit
 
 
 @dataclass(frozen=True)
@@ -119,23 +120,6 @@ def _credit_net(fills: FillModel, short: tuple[_Ladder, float], long: tuple[_Lad
     return fills.leg(sp, "sell") - fills.leg(lp, "buy")
 
 
-def _credit_reason(options: list[tuple[float, float | None]]) -> str:
-    """Skip reason when no (width, net) candidate is acceptable; judged on the narrowest priced one."""
-    priced = [(w, n) for w, n in options if n is not None]
-    if not priced:
-        return "no_leg_bar"
-    w, n = priced[0]
-    if n >= w:
-        return "credit_ge_width"
-    if n < MIN_CREDIT:
-        return "credit_too_low"
-    return "over_cap"
-
-
-def _acceptable(width: float, net: float | None, cap: float) -> bool:
-    return net is not None and MIN_CREDIT <= net < width and (width - net) * 100 <= cap + EPS
-
-
 def _short_strike(strikes: list[float], level: float, below: bool) -> float | None:
     if below:
         ok = [k for k in strikes if k <= level + EPS]
@@ -144,49 +128,56 @@ def _short_strike(strikes: list[float], level: float, below: bool) -> float | No
     return min(ok) if ok else None
 
 
-def _credit_spread(ladder: _Ladder, short: float, fills, cap):
-    """Widest acceptable vertical off `short`. Returns (long_strike, width, net) or a reason."""
+def _wing_strike(ladder: _Ladder, short: float, atr_raw: float) -> float | None:
+    """Listed strike on the wing side nearest 1 ATR from the short (ties narrower), >= 1 strike away."""
     puts = ladder.right == "put"
     wing = [k for k in ladder.strikes if (k < short - EPS if puts else k > short + EPS)]
-    wing.sort(reverse=puts)  # nearest to the short first = ascending width
     if not wing:
+        return None
+    return min(wing, key=lambda k: (abs(abs(short - k) - atr_raw), abs(short - k)))
+
+
+def _quantity(max_loss: float, cap: float) -> int:
+    return int((cap + EPS) // max_loss) if max_loss > 0 else 0
+
+
+def _credit_reason(width: float, net: float | None) -> str | None:
+    if net is None:
+        return "no_leg_bar"
+    if net >= width:
+        return "credit_ge_width"
+    if net < MIN_CREDIT:
+        return "credit_too_low"
+    return None
+
+
+def _credit_spread(ladder: _Ladder, short: float, atr_raw: float, fills):
+    """Vertical off `short` with the long ~1 ATR away. Returns (long, width, net) or a reason."""
+    long = _wing_strike(ladder, short, atr_raw)
+    if long is None:
         return "no_strike"
-    # The long fill is >= 0, so max_loss >= (width - short sell fill) * 100.
-    max_w = fills.leg(ladder.price(short), "sell") + cap / 100 + EPS
-    wing = [k for k in wing if abs(short - k) <= max_w] or wing[:1]
-    ladder.load(wing)
-    options = [(abs(short - k), _credit_net(fills, (ladder, short), (ladder, k))) for k in wing]
-    best = None
-    for k, (w, n) in zip(wing, options):
-        if _acceptable(w, n, cap):
-            best = (k, w, n)
-    return best if best else _credit_reason(options)
+    ladder.load([long])
+    width = abs(short - long)
+    net = _credit_net(fills, (ladder, short), (ladder, long))
+    return _credit_reason(width, net) or (long, width, net)
 
 
-def _build_condor(puts, calls, ps, cs, fills, cap):
-    pw = {round(ps - k, 4): k for k in puts.strikes if k < ps - EPS}
-    cw = {round(k - cs, 4): k for k in calls.strikes if k > cs + EPS}
-    widths = sorted(set(pw) & set(cw))
-    if not widths:
+def _build_condor(puts, calls, ps, cs, atr_raw, fills):
+    """Each side gets its own ~1 ATR wing. Returns (width, net, put_long, call_long) or a reason."""
+    pl, cl = _wing_strike(puts, ps, atr_raw), _wing_strike(calls, cs, atr_raw)
+    if pl is None or cl is None:
         return "no_strike"
-    max_w = (fills.leg(puts.price(ps), "sell") + fills.leg(calls.price(cs), "sell")
-             + cap / 100 + EPS)
-    widths = [w for w in widths if w <= max_w] or widths[:1]
-    puts.load(pw[w] for w in widths)
-    calls.load(cw[w] for w in widths)
-    options, best = [], None
-    for w in widths:
-        pn = _credit_net(fills, (puts, ps), (puts, pw[w]))
-        cn = _credit_net(fills, (calls, cs), (calls, cw[w]))
-        net = None if pn is None or cn is None else pn + cn
-        options.append((w, net))
-        if _acceptable(w, net, cap):
-            best = (w, net, pw[w], cw[w])
-    return best if best else _credit_reason(options)
+    puts.load([pl])
+    calls.load([cl])
+    pn = _credit_net(fills, (puts, ps), (puts, pl))
+    cn = _credit_net(fills, (calls, cs), (calls, cl))
+    width = max(ps - pl, cl - cs)
+    net = None if pn is None or cn is None else pn + cn
+    return _credit_reason(width, net) or (width, net, pl, cl)
 
 
-def _debit_spread(ladder: _Ladder, close: float, target: float | None, fills, cap):
-    """Long at/just beyond the close, short at the target level, pulled toward the long until it fits."""
+def _debit_spread(ladder: _Ladder, close: float, target: float | None, fills):
+    """Long at/just beyond the close, short at the target level (no shrinking)."""
     calls = ladder.right == "call"
     if target is None:
         return "no_strike"
@@ -194,33 +185,25 @@ def _debit_spread(ladder: _Ladder, close: float, target: float | None, fills, ca
     if not longs:
         return "no_strike"
     long = min(longs) if calls else max(longs)
-    shorts = [k for k in ladder.strikes
-              if (long + EPS < k <= target + EPS if calls else target - EPS <= k < long - EPS)]
-    if not shorts:
+    short = _short_strike(ladder.strikes, target, below=calls)
+    if short is None or not (short > long + EPS if calls else short < long - EPS):
         return "no_strike"
-    shorts.sort(reverse=calls)  # furthest from the long first, then toward it
-    ladder.load([long, *shorts])
-    lp = ladder.price(long)
-    if lp is None:
+    ladder.load([long, short])
+    lp, sp = ladder.price(long), ladder.price(short)
+    if lp is None or sp is None:
         return "no_leg_bar"
-    saw_bar = False
-    for short in shorts:
-        sp = ladder.price(short)
-        if sp is None:
-            continue
-        saw_bar = True
-        net = fills.leg(lp, "buy") - fills.leg(sp, "sell")
-        width = abs(short - long)
-        if 0 < net < width and net * 100 <= cap + EPS:
-            return long, short, width, net
-    return "over_cap" if saw_bar else "no_leg_bar"
+    net = fills.leg(lp, "buy") - fills.leg(sp, "sell")
+    width = abs(short - long)
+    if not 0 < net < width:
+        return "over_cap"
+    return long, short, width, net
 
 
 def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Series,
-          fills: FillModel, params: dict, equity: float = 500.0,
+          fills: FillModel, params: dict, equity: float = NOTIONAL_START,
           earnings=None) -> Position | Skip:
     ticker = signal.ticker
-    cap = per_trade_cap(equity)
+    cap = per_trade_limit(equity)
 
     expiry = _nearest_expiry(history, ticker, entry_day, params["dte"])
     if expiry is None:
@@ -236,7 +219,8 @@ def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Ser
         scale = float(factor.loc[pd.Timestamp(entry_day)])
     except KeyError:
         return Skip("no_strike")
-    buffer = params["buffer_atr"] * signal.atr * scale
+    atr_raw = signal.atr * scale
+    buffer = params["buffer_atr"] * atr_raw
     floor, ceiling = raw(signal.floor), raw(signal.ceiling)
     inv_below, inv_above, target = raw(signal.invalid_below), raw(signal.invalid_above), raw(signal.target)
 
@@ -246,11 +230,14 @@ def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Ser
     calls = _Ladder(history, prices, ticker, expiry, "call")
 
     def finish(legs, net, width, max_loss, max_gain):
+        qty = _quantity(max_loss, cap)
+        if qty < 1:
+            return Skip("over_cap")
         return Position(
             ticker=ticker, candidate_id=params.get("candidate_id", ""), structure=structure,
             legs=tuple(legs), expiry=expiry, entry_day=entry_day, entry_net=net, width=width,
             max_loss=max_loss, max_gain=max_gain, invalid_below_raw=inv_below,
-            invalid_above_raw=inv_above, target_raw=target, entry_fees=fills.fees(len(legs)))
+            invalid_above_raw=inv_above, target_raw=target, entry_fees=fills.fees(len(legs)), qty=qty)
 
     if structure in ("put_credit", "call_credit"):
         ladder = puts if structure == "put_credit" else calls
@@ -263,7 +250,7 @@ def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Ser
             return Skip("no_strike")
         if ladder.price(short) is None:
             return Skip("no_leg_bar")
-        res = _credit_spread(ladder, short, fills, cap)
+        res = _credit_spread(ladder, short, atr_raw, fills)
         if isinstance(res, str):
             return Skip(res)
         long, width, net = res
@@ -280,7 +267,7 @@ def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Ser
         prices.load([puts.by_strike[ps], calls.by_strike[cs]])
         if puts.price(ps) is None or calls.price(cs) is None:
             return Skip("no_leg_bar")
-        res = _build_condor(puts, calls, ps, cs, fills, cap)
+        res = _build_condor(puts, calls, ps, cs, atr_raw, fills)
         if isinstance(res, str):
             return Skip(res)
         width, net, pl, cl = res
@@ -289,7 +276,7 @@ def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Ser
 
     if structure in ("call_debit", "put_debit"):
         ladder = calls if structure == "call_debit" else puts
-        res = _debit_spread(ladder, close, target, fills, cap)
+        res = _debit_spread(ladder, close, target, fills)
         if isinstance(res, str):
             return Skip(res)
         long, short, width, net = res

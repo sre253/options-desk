@@ -69,10 +69,9 @@ def run(signal, hist, params=PARAMS, fills=NOFEE, factor=1.0, close=105.0, **kw)
 STRIKES = list(range(90, 121))
 
 
-def test_put_credit_short_below_floor_and_widest_fitting_width():
-    # width1: 0.60-0.10 = 0.50 -> loss $50 fits; width2: 0.60-0.05=0.55 -> $145 no; width3 no
+def test_put_credit_short_below_floor_and_one_atr_long():
     prices = {("put", 100.0): 0.60, ("put", 99.0): 0.10, ("put", 98.0): 0.05, ("put", 97.0): 0.04}
-    pos = run(sig(), FakeHistory(STRIKES, prices))
+    pos = run(sig(atr=1.0), FakeHistory(STRIKES, prices))
     assert isinstance(pos, Position)
     sides = {leg.side: leg.strike for leg in pos.legs}
     assert sides == {"sell": 100.0, "buy": 99.0}
@@ -81,34 +80,56 @@ def test_put_credit_short_below_floor_and_widest_fitting_width():
     assert pos.expiry == EXPIRY and pos.invalid_below_raw == 95.0 and pos.target_raw == 108.0
 
 
-def test_widest_fitting_picks_wider_when_it_fits():
-    prices = {("put", 100.0): 1.00, ("put", 99.0): 0.50, ("put", 98.0): 0.20, ("put", 97.0): 0.10}
-    pos = run(sig(), FakeHistory(STRIKES, prices))
-    # w1: net .5 loss 50; w2: net .8 loss 120 no; w3: net .9 loss 210 no
-    assert {l.side: l.strike for l in pos.legs}["buy"] == 99.0
-    prices = {("put", 100.0): 1.00, ("put", 99.0): 0.60, ("put", 98.0): 0.20}
-    pos = run(sig(), FakeHistory(STRIKES, prices))
-    # w1: net .4 loss 60 fits; w2: net .8 loss 120 no
-    assert pos.width == 1.0
+def test_credit_long_strike_nearest_one_atr():
+    prices = {("put", 100.0): 1.00, ("put", 98.0): 0.20, ("put", 97.0): 0.10}
+    pos = run(sig(atr=2.0), FakeHistory(STRIKES, prices))  # 2 away is exact
+    assert {l.side: l.strike for l in pos.legs}["buy"] == 98.0 and pos.width == 2.0
+    # atr 2.4 -> nearest listed is 2 away; 2.5 ties 2 vs 3 -> narrower
+    pos = run(sig(atr=2.4), FakeHistory(STRIKES, prices))
+    assert pos.width == 2.0
+    pos = run(sig(atr=2.5), FakeHistory(STRIKES, prices))
+    assert pos.width == 2.0
+    # tiny ATR still needs at least one strike away
+    prices = {("put", 100.0): 0.60, ("put", 99.0): 0.10}
+    assert run(sig(atr=0.1), FakeHistory(STRIKES, prices)).width == 1.0
+    # 5-wide grid: atr 4 -> 5-wide strike
+    grid = list(range(50, 151, 5))
+    prices = {("put", 100.0): 3.0, ("put", 95.0): 1.0, ("put", 90.0): 0.5}
+    pos = run(sig(atr=4.0), FakeHistory(grid, prices))
+    assert pos.width == 5.0
+
+
+def test_qty_fills_five_percent():
+    prices = {("put", 100.0): 0.60, ("put", 99.0): 0.10}  # max_loss $50 per unit
+    pos = run(sig(atr=1.0), FakeHistory(STRIKES, prices), equity=25_000.0)
+    assert pos.qty == 25 and pos.max_loss == pytest.approx(50.0)  # 1250 / 50
+    pos = run(sig(atr=1.0), FakeHistory(STRIKES, prices), equity=2_000.0)
+    assert pos.qty == 2  # 100 / 50 -> exactly 2
+
+
+def test_over_cap_when_one_unit_exceeds_limit():
+    prices = {("put", 100.0): 0.60, ("put", 99.0): 0.10}  # $50 per unit
+    assert run(sig(atr=1.0), FakeHistory(STRIKES, prices), equity=800.0) == Skip("over_cap")
+    assert isinstance(run(sig(atr=1.0), FakeHistory(STRIKES, prices), equity=1_000.0), Position)
 
 
 def test_buffer_moves_short_strike_down():
-    prices = {("put", 98.0): 0.60, ("put", 97.0): 0.10}
+    prices = {("put", 98.0): 0.60, ("put", 96.0): 0.10}
     # buffer = 1.0 * atr 2.0 * factor 1 = 2 -> short <= 98
     pos = run(sig(), FakeHistory(STRIKES, prices), params={**PARAMS, "buffer_atr": 1.0})
     assert {l.side: l.strike for l in pos.legs}["sell"] == 98.0
 
 
 def test_call_credit_mirror():
-    prices = {("call", 110.0): 0.60, ("call", 111.0): 0.10, ("call", 112.0): 0.05}
+    prices = {("call", 110.0): 0.60, ("call", 112.0): 0.10}
     pos = run(sig("call_credit", direction="bear"), FakeHistory(STRIKES, prices))
-    assert {l.side: l.strike for l in pos.legs} == {"sell": 110.0, "buy": 111.0}
+    assert {l.side: l.strike for l in pos.legs} == {"sell": 110.0, "buy": 112.0}
     assert all(l.right == "call" for l in pos.legs)
 
 
 def test_condor_max_loss_one_side():
     prices = {("put", 100.0): 0.60, ("put", 99.0): 0.10, ("call", 110.0): 0.50, ("call", 111.0): 0.10}
-    pos = run(sig("iron_condor", direction="neutral"), FakeHistory(STRIKES, prices),
+    pos = run(sig("iron_condor", direction="neutral", atr=1.0), FakeHistory(STRIKES, prices),
               fills=FillModel(0, 0, 0, 0.03))
     assert len(pos.legs) == 4 and pos.width == 1.0
     assert pos.entry_net == pytest.approx(0.90)
@@ -116,20 +137,39 @@ def test_condor_max_loss_one_side():
     assert pos.entry_fees == pytest.approx(0.12)
 
 
-def test_call_debit_targets_level_and_respects_cap():
-    # close 105 -> long 105; target 108 -> short 108 (net 3.0-1.0=2.0 -> $200 > cap), pull in
-    prices = {("call", 105.0): 1.20, ("call", 106.0): 0.80, ("call", 107.0): 0.60, ("call", 108.0): 0.40}
+def test_condor_max_loss_uses_wider_side():
+    grid = [90, 95, 98, 100, 110, 112, 115, 120]
+    prices = {("put", 100.0): 0.60, ("put", 98.0): 0.10, ("call", 110.0): 0.50, ("call", 112.0): 0.10}
+    pos = run(sig("iron_condor", direction="neutral", atr=2.0), FakeHistory(grid, prices))
+    assert pos.width == 2.0 and pos.entry_net == pytest.approx(0.90)
+    grid = [90, 99, 100, 110, 113, 120]  # put wing 1 wide, call wing 3 wide (atr 2 -> nearest 113)
+    prices = {("put", 100.0): 0.60, ("put", 99.0): 0.10, ("call", 110.0): 0.50, ("call", 113.0): 0.10}
+    pos = run(sig("iron_condor", direction="neutral", atr=2.0), FakeHistory(grid, prices))
+    assert pos.width == 3.0 and pos.entry_net == pytest.approx(0.90)
+    assert pos.max_loss == pytest.approx((3.0 - 0.90) * 100)
+    assert pos.qty == 5  # 1250 / 210
+
+
+def test_call_debit_short_at_target_not_shrunk():
+    prices = {("call", 105.0): 1.20, ("call", 108.0): 0.40}
     pos = run(sig("call_debit"), FakeHistory(STRIKES, prices))
-    # 108: 0.80 -> $80 > 75; 107: 0.60 -> $60 fits
-    assert {l.side: l.strike for l in pos.legs} == {"buy": 105.0, "sell": 107.0}
-    assert pos.entry_net == pytest.approx(0.60) and pos.max_loss == pytest.approx(60.0)
-    assert pos.max_gain == pytest.approx((2.0 - 0.60) * 100)
+    assert {l.side: l.strike for l in pos.legs} == {"buy": 105.0, "sell": 108.0}
+    assert pos.entry_net == pytest.approx(0.80) and pos.max_loss == pytest.approx(80.0)
+    assert pos.max_gain == pytest.approx((3.0 - 0.80) * 100) and pos.qty == 15
+
+
+def test_debit_short_at_target_not_shrunk():
+    # a $2.00 debit used to be pulled in under the $75 cap; now it stands and qty follows the cap
+    prices = {("call", 105.0): 3.0, ("call", 108.0): 1.0}
+    pos = run(sig("call_debit"), FakeHistory(STRIKES, prices), equity=25_000.0)
+    assert {l.side: l.strike for l in pos.legs} == {"buy": 105.0, "sell": 108.0}
+    assert pos.max_loss == pytest.approx(200.0) and pos.qty == 6
 
 
 def test_put_debit_mirror():
-    prices = {("put", 105.0): 1.20, ("put", 104.0): 0.80, ("put", 103.0): 0.60, ("put", 102.0): 0.40}
+    prices = {("put", 105.0): 1.20, ("put", 102.0): 0.40}
     pos = run(sig("put_debit", direction="bear", target=102.0), FakeHistory(STRIKES, prices))
-    assert {l.side: l.strike for l in pos.legs} == {"buy": 105.0, "sell": 103.0}
+    assert {l.side: l.strike for l in pos.legs} == {"buy": 105.0, "sell": 102.0}
 
 
 def test_debit_short_not_above_long_is_no_strike():
@@ -145,16 +185,16 @@ def test_entry_skipped_without_leg_bar():
 
 def test_credit_ge_width_rejected():
     prices = {("put", 100.0): 1.50, ("put", 99.0): 0.10}
-    assert run(sig(), FakeHistory(STRIKES, prices)) == Skip("credit_ge_width")
+    assert run(sig(atr=1.0), FakeHistory(STRIKES, prices)) == Skip("credit_ge_width")
 
 
 def test_credit_too_low_and_over_cap():
+    one = sig(atr=1.0)
     prices = {("put", 100.0): 0.15, ("put", 99.0): 0.10}
-    assert run(sig(), FakeHistory(STRIKES, prices)) == Skip("credit_too_low")
-    prices = {("put", 100.0): 0.30, ("put", 99.0): 0.0}  # net 0.30 w1 -> loss $70 fits
-    assert isinstance(run(sig(), FakeHistory(STRIKES, prices)), Position)
-    prices = {("put", 100.0): 0.20, ("put", 99.0): 0.01}  # net .19 -> loss $81 > 75
-    assert run(sig(), FakeHistory(STRIKES, prices)) == Skip("over_cap")
+    assert run(one, FakeHistory(STRIKES, prices)) == Skip("credit_too_low")
+    prices = {("put", 100.0): 0.30, ("put", 99.0): 0.0}  # net 0.30 w1 -> loss $70
+    assert isinstance(run(one, FakeHistory(STRIKES, prices), equity=1_400.0), Position)
+    assert run(one, FakeHistory(STRIKES, prices), equity=1_000.0) == Skip("over_cap")  # limit $50
 
 
 def test_no_expiry():
@@ -163,16 +203,17 @@ def test_no_expiry():
 
 def test_earnings_blackout(tmp_path):
     cal = EarningsCalendar({"XYZ": [date(2026, 3, 20)]})
-    prices = {("put", 100.0): 0.60, ("put", 99.0): 0.10}
+    prices = {("put", 100.0): 0.60, ("put", 98.0): 0.10}
     assert run(sig(), FakeHistory(STRIKES, prices), earnings=cal) == Skip("earnings_blackout")
 
 
 def test_levels_converted_to_raw_across_split():
     strikes = list(range(950, 1051))
-    prices = {("put", 1000.0): 0.60, ("put", 999.0): 0.10}
-    pos = run(sig(invalid_below=95.0), FakeHistory(strikes, prices), factor=10.0, close=1050.0)
+    prices = {("put", 1000.0): 0.60, ("put", 980.0): 0.10}  # atr 2.0 * factor 10 = 20 raw
+    pos = run(sig(invalid_below=95.0), FakeHistory(strikes, prices), factor=10.0, close=1050.0,
+              equity=100_000.0)
     assert {l.side: l.strike for l in pos.legs}["sell"] == 1000.0
-    assert pos.invalid_below_raw == pytest.approx(950.0)
+    assert pos.invalid_below_raw == pytest.approx(950.0) and pos.width == 20.0
 
 
 def test_fill_slippage_and_fees():
@@ -184,18 +225,9 @@ def test_fill_slippage_and_fees():
     assert f.leg(0.01, "sell") == 0.0
     assert f.fees(2) == pytest.approx(0.06)
     prices = {("put", 100.0): 1.00, ("put", 99.0): 0.50}
-    pos = run(sig(), FakeHistory(STRIKES, prices), fills=f)
+    pos = run(sig(atr=1.0), FakeHistory(STRIKES, prices), fills=f)
     assert pos.entry_net == pytest.approx(0.425)
     assert pos.entry_fees == pytest.approx(0.06)
-
-
-def test_wider_width_beats_narrower_that_also_fits():
-    prices = {("put", 100.0): 1.50, ("put", 99.0): 0.80, ("put", 98.0): 0.10}
-    pos = run(sig(), FakeHistory(STRIKES, prices))
-    assert pos.width == 2.0
-    assert {l.side: l.strike for l in pos.legs}["buy"] == 98.0
-    assert pos.entry_net == pytest.approx(1.40)
-    assert pos.max_loss == pytest.approx(60.0)
 
 
 def test_option_bars_batched_and_wing_bounded():
@@ -204,10 +236,10 @@ def test_option_bars_batched_and_wing_bounded():
     prices[("put", 100.0)] = 0.60
     prices[("put", 99.0)] = 0.10
     hist = FakeHistory(strikes, prices)
-    pos = run(sig(), hist)
+    pos = run(sig(atr=1.0), hist)
     assert pos.width == 1.0 and pos.max_loss == pytest.approx(50.0)
     assert len(hist.calls) <= 2
-    assert max(len(c) for c in hist.calls) < 10  # wing bounded, not 100 symbols
+    assert max(len(c) for c in hist.calls) < 10  # only the candidate long is priced
 
 
 def test_nonstandard_contracts_with_same_strike_are_ignored():
@@ -217,5 +249,5 @@ def test_nonstandard_contracts_with_same_strike_are_ignored():
     odd2 = Contract(occ("XYZ1", EXPIRY, "put", 99.0), "XYZ", EXPIRY, "put", 99.0)
     odd3 = Contract(occ("XYZA", EXPIRY, "put", 100.0), "XYZ", EXPIRY, "put", 100.0)
     hist.extra = {"put": [odd, odd2, odd3]}  # listed after the standard ones, would overwrite
-    pos = run(sig(), hist)
+    pos = run(sig(atr=1.0), hist)
     assert all(parse_occ(l.symbol)[0] == "XYZ" for l in pos.legs)
