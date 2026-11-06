@@ -162,13 +162,14 @@ def test_kill_switch_detected_without_later_entry():
 
 def test_resize_uses_entry_day_equity():
     a = trade(0, 1, -1000.0, "A", unit_ml=125.0, qty=10)  # q = 1250/125 = 10, s = 1
-    c = trade(0, 5, 300.0, "C", unit_ml=125.0, qty=10)    # open until day 5: not in equity
+    c = trade(0, 5, 3000.0, "C", unit_ml=125.0, qty=10)   # open until day 5: not in equity
     b = trade(2, 3, 60.0, "B", unit_ml=125.0, qty=3)      # 20 per unit
     r = R.portfolio([a, b, c])
-    # Day 2 equity = 25000 - 1000 = 24000 (C's +300 is future) -> q = floor(1200/125) = 9,
-    # s = 9/3 = 3 -> B pnl 180. With C's pnl counted, q would have been 10.
+    # Day 2 equity = 25000 - 1000 = 24000 (C's +3000 is future) -> q = floor(1200/125) = 9,
+    # s = 9/3 = 3 -> B pnl 180. Had C leaked in, equity 27000 -> q = floor(1350/125) = 10,
+    # B pnl 200, final 27200.
     assert r.taken == 3
-    assert r.final_equity == pytest.approx(25_000 - 1000 + 180 + 300)
+    assert r.final_equity == pytest.approx(25_000 - 1000 + 180 + 3000)
 
 
 def test_scaled_pnl_bounds():
@@ -177,7 +178,7 @@ def test_scaled_pnl_bounds():
     r = R.portfolio([t])
     assert r.final_equity == pytest.approx(24_200.0)
     assert r.max_drawdown_frac == pytest.approx(1180 / 25_000)
-    assert 4 * 300 <= 0.05 * 25_000  # scaled worst case stays under the per-trade limit
+    assert r.max_drawdown_frac * 25_000 <= 0.05 * 25_000  # worst scaled mark within 5%
     # Full loss is bounded by the scaled worst case.
     full = R.portfolio([trade(0, 3, -600.0, "A", unit_ml=300.0, qty=2)])
     assert full.final_equity == pytest.approx(25_000 - 1200)
@@ -203,10 +204,23 @@ def test_conflicting_position_blocked_condor_exempt():
           trade(6, 7, 1.0, "AAA", unit_ml=500.0, direction="bear"),    # bull exited day 5
           trade(0, 5, 1.0, "BBB", unit_ml=500.0, direction="neutral",
                 structure="iron_condor"),
-          trade(1, 5, 1.0, "BBB", unit_ml=500.0, direction="bear")]    # vs condor: fine
+          trade(1, 5, 1.0, "BBB", unit_ml=500.0, direction="bear"),    # vs condor: fine
+          trade(0, 5, 1.0, "CCC", unit_ml=500.0, direction="bear"),
+          trade(1, 3, 1.0, "CCC", unit_ml=500.0)]                     # bull vs open bear
     r = R.portfolio(ts)
-    assert r.blocked == Counter(conflicting_position=1)
-    assert r.taken == 5
+    assert r.blocked == Counter(conflicting_position=2)
+    assert r.taken == 6
+
+
+def test_stock_cash_limit_across_positions():
+    ts = [trade(0, 5, 2.0, "A", unit_ml=20.0, unit_cost=300.0),  # min(62, 83) = 62 sh, 18600
+          trade(1, 5, 1.0, "B", unit_ml=10.0, unit_cost=100.0),  # 125 by limit; cash 6400 -> 64
+          trade(2, 5, 1.0, "C", unit_ml=10.0, unit_cost=100.0),  # no cash left
+          trade(2, 5, 10.0, "D")]                                 # option: no cash rule
+    r = R.portfolio(ts)
+    assert r.blocked == Counter(cash_limit=1)
+    assert r.taken == 3
+    assert r.final_equity == pytest.approx(25_000 + 62 * 2 + 64 * 1 + 10)  # B not 125 sh
 
 
 def test_owner_view_counts_unaffordable():

@@ -175,6 +175,7 @@ class _Open:
     trade: TradeResult
     scale: float  # q / trade.qty
     worst: float  # unit_max_loss * q
+    cost: float  # unit_cost * q (stock cash tied up; 0 for options)
     marks: dict
 
     def mark(self, day: date) -> float:
@@ -207,12 +208,17 @@ def portfolio(trades: list[TradeResult], start_equity: float = NOTIONAL_START) -
             kill_day = day
         for t in entries.get(day, []):
             q = _units(t, equity)
+            cash_ok = True
+            if q > 0 and t.unit_cost > 0:  # no margin: open stock cost + new <= equity
+                free = equity - sum(o.cost for o in open_pos)
+                q = min(q, max(0, math.floor(free / t.unit_cost)))
+                cash_ok = q > 0
             worst = t.unit_max_loss * q
             on_ticker = [o for o in open_pos if o.trade.ticker == t.ticker]
             if kill_day is not None:
                 reason = "kill_switch"
             elif q == 0:
-                reason = "unaffordable"
+                reason = "unaffordable" if cash_ok else "cash_limit"
             elif realized_today + min(0.0, open_marks) <= -DAILY_LOSS * equity:
                 reason = "daily_loss_limit"
             elif sum(o.worst for o in open_pos) + worst > OPEN_RISK * equity:
@@ -226,7 +232,7 @@ def portfolio(trades: list[TradeResult], start_equity: float = NOTIONAL_START) -
             if reason:
                 blocked[reason] += 1
                 continue
-            o = _Open(t, q / t.qty, worst, dict(t.marks))
+            o = _Open(t, q / t.qty, worst, t.unit_cost * q, dict(t.marks))
             open_pos.append(o)
             open_marks += o.mark(day)
             taken += 1
