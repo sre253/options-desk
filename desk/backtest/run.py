@@ -84,7 +84,12 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
                  ctx: Context) -> tuple[list[TradeResult], Counter]:
     """One trade per pattern instance. A detection is a new instance if its level moved by
     more than 0.5 ATR or the previous instance's trade has exited; a skipped instance
-    lasts while its detections recur on consecutive trading days."""
+    lasts while its detections recur on consecutive trading days.
+
+    The de-dup state walks every detection, including those entered before `start`:
+    those are built and simulated (not recorded) so an instance open or skipped at the
+    window's start is not counted again inside it. Only entries in [start, end] are
+    recorded as trades or skips."""
     trades: list[TradeResult] = []
     skips: Counter = Counter()
     params = dict(candidate.params) | {"candidate_id": candidate.id}
@@ -101,8 +106,10 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
                 if start <= sig.day <= end:
                     skips["no_days_after_entry"] += 1
                 continue
-            if not (start <= entry <= end):
+            if entry > end:
                 continue
+            record = entry >= start  # before start: walk the de-dup state, record nothing
+            tally = skips if record else Counter()
             level = _level(sig)
             if last_level is not None and not _levels_differ(level, last_level, sig.atr):
                 if last_skipped:
@@ -117,7 +124,7 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
             last_level, last_exit, last_skipped = level, entry, True
             if stock:
                 if sig.direction != "bull":
-                    skips["not_bullish"] += 1
+                    tally["not_bullish"] += 1
                     continue
                 pos = build_stock(sig, entry, raw_df, factor, equity=ctx.equity,
                                   earnings=ctx.earnings, candidate_id=candidate.id)
@@ -127,21 +134,22 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
                             equity=ctx.equity, earnings=ctx.earnings)
                 window_end = None if isinstance(pos, Skip) else pos.expiry
             if isinstance(pos, Skip):
-                skips[pos.reason] += 1
+                tally[pos.reason] += 1
                 continue
             if split_in_window(factor, entry, window_end):
-                skips["split_in_window"] += 1
+                tally["split_in_window"] += 1
                 continue
             try:
                 trade = (simulate_stock(pos, raw_df) if stock
                          else simulate(pos, ctx.history, raw_df, ctx.fills, ctx.exit_params))
             except MissingEntryBar:
-                skips["no_entry_bar"] += 1
+                tally["no_entry_bar"] += 1
                 continue
             except ValueError:
-                skips["no_days_after_entry"] += 1
+                tally["no_days_after_entry"] += 1
                 continue
-            trades.append(trade)
+            if record:
+                trades.append(trade)
             last_exit, last_skipped = trade.exit_day, False
     return trades, skips
 

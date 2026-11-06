@@ -390,3 +390,40 @@ def test_freed_cash_is_reused_after_exit():
     r = R.portfolio([stock, put_blocked, put_ok])
     assert r.blocked == Counter(cash_limit=1)
     assert r.taken == 2 and r.final_equity == pytest.approx(25_010.0)
+
+
+def lvl_sig(day, floor, ticker="AAA"):
+    return Signal(ticker, day, "s", "bull", "put_credit", floor, None, None, None, None, 1.0, "")
+
+
+def test_pre_window_instance_still_dedups_window_detections(monkeypatch):
+    built = []
+
+    def builder(s, e, *a, **k):
+        built.append(e)
+        return fake_pos(e)
+
+    # d0 -> entry d1 (before start d2), open until d4. d2 re-detects the same level
+    # (entry d3, still open): the same instance, not a new held-out trade. d3 is a new
+    # level (> 0.5 ATR away): a new instance inside the window.
+    patch(monkeypatch, [lvl_sig(d(0), 100.0), lvl_sig(d(2), 100.2), lvl_sig(d(3), 101.0)],
+          builder)
+    trades, skips = R.signal_level(CAND, ["AAA"], d(2), d(9), make_ctx())
+    assert [t.entry_day for t in trades] == [d(4)]
+    assert not skips
+    assert built[0] == d(1)  # the pre-window instance was built (and simulated) for its exit
+
+
+def test_pre_window_skipped_instance_suppresses_its_window_recurrence(monkeypatch):
+    # Skipped before start (entry d1), recurs the next trading day (entry d2 = start):
+    # the same skipped instance, so neither a trade nor a skip is recorded in the window.
+    patch(monkeypatch, [sig(d(0)), sig(d(1))], builder=lambda s, e, *a, **k: Skip("no_expiry"))
+    trades, skips = R.signal_level(CAND, ["AAA"], d(2), d(9), make_ctx())
+    assert trades == [] and skips == Counter()
+
+
+def test_pre_window_exit_frees_the_level_for_the_window(monkeypatch):
+    # Entered d1 before start, exited d4: the same level detected again with entry d5 is new.
+    patch(monkeypatch, [sig(d(0)), sig(d(4))])
+    trades, skips = R.signal_level(CAND, ["AAA"], d(3), d(9), make_ctx())
+    assert [t.entry_day for t in trades] == [d(5)] and not skips
