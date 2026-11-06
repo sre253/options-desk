@@ -103,6 +103,20 @@ def current_stage1(ledger: Ledger) -> dict[str, dict]:
     return out
 
 
+def option_subset(cands: list, prior: Ledger) -> list:
+    """All stock candidates, plus the option candidates whose setup, filters and detector params
+    match a stock candidate that passed stage 1 in `prior` (a finished stage-1 ledger)."""
+    winners = {(c.setup, c.filters, _detector_params(c)) for c in stock_passers(prior)}
+    if not winners:
+        raise CliError(f"no passing stock candidates in {prior.path}")
+    return [c for c in cands if c.vehicle == "stock"
+            or (c.vehicle == "option" and (c.setup, c.filters, _detector_params(c)) in winners)]
+
+
+def _detector_params(c) -> tuple:
+    return tuple(sorted((k, v) for k, v in c.params if k not in ("buffer_atr", "dte", "candidate_id")))
+
+
 def stock_passers(ledger: Ledger) -> list:
     stage1 = current_stage1(ledger)
     return [c for c in candidates()
@@ -405,8 +419,13 @@ def cmd_stage1(args, ledger: Ledger) -> int:
     warn_missing_earnings(tickers, earnings)
     settings = run_settings(args, tickers, earnings)
     ctx, tickers = build_context(args, tickers, earnings)
-    ledger.record_settings("stage1_settings", {**settings, "tickers_used": tickers})
+    ledger.record_settings("stage1_settings", {**settings, "tickers_used": tickers,
+                                               "option_subset_from": args.option_subset_from})
     cands = candidates()
+    if args.option_subset_from:
+        cands = option_subset(cands, Ledger(Path(args.option_subset_from)))
+        print(f"option subset: {len(cands)} candidates (all stock + option versions of the "
+              f"stock winners in {args.option_subset_from})")
     rows, all_skips = evaluate_in_sample(cands, tickers, ctx, args, ledger)
     path = _out(args, "report-stage1.md")
     write_report(path, rows, {**settings_lines(args, tickers, earnings, "1 (in-sample only)",
@@ -598,7 +617,9 @@ def parse_args(argv):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("stage1", parents=[common])
+    s1 = sub.add_parser("stage1", parents=[common])
+    s1.add_argument("--option-subset-from", metavar="LEDGER",
+                    help="only option versions of the stock winners in this finished stage-1 ledger")
     sm = sub.add_parser("stage1-mirror", parents=[common],
                         help="option versions of the stock setups that passed stage1")
     sm.add_argument("--accept-settings-mismatch", metavar="TEXT",

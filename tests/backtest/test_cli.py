@@ -553,3 +553,22 @@ def test_theta_source_wraps_the_alpaca_history(monkeypatch, tmp_path):
     from desk.backtest.theta import ThetaOptionHistory
     assert isinstance(h, ThetaOptionHistory) and h.base == "alpaca-history"
     assert made["kw"]["dataframe_type"] == "pandas"
+
+
+def test_stage1_option_subset_keeps_stocks_and_only_winners_option_versions(cli, tmp_path):
+    assert cli("stage1")[0] == 0
+    prior = tmp_path / "backtests" / "ledger.jsonl"
+    stock = _force_stock_pass(tmp_path)  # marks the bb_lower stock candidate as passed
+    code, cap = cli("stage1", "--out", "narrow", "--option-subset-from", str(prior))
+    assert code == 0, cap.err
+    lines = _ledger(tmp_path / "narrow" / "ledger.jsonl")
+    s1 = [l for l in lines if l["stage"] == "stage1"]
+    vehicles = {l["vehicle"] for l in s1}
+    assert "stock" in vehicles
+    opts = [l for l in s1 if l["vehicle"] == "option"]
+    assert opts and all(l["setup"] == stock.setup and l["filters"] == list(stock.filters) for l in opts)
+    stock_params = dict(stock.params)
+    assert all({k: v for k, v in l["params"].items() if k not in ("buffer_atr", "dte")} == stock_params
+               for l in opts)
+    header = [l for l in lines if l["stage"] == "stage1_settings"][-1]
+    assert header["option_subset_from"] == str(prior)
