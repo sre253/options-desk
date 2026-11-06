@@ -27,6 +27,7 @@ class FakeHistory:
         """prices: {(right, strike): close}; missing means no bar."""
         self._strikes, self._prices, self._exp = strikes, prices, list(expiries)
         self.extra, self.calls = {}, []
+        self.volume = 1_000.0
 
     def expiries(self, underlying, start, end):
         return [e for e in self._exp if start <= e <= end]
@@ -41,7 +42,7 @@ class FakeHistory:
         for sym in symbols:
             _, _, cp, k = parse_occ(sym)
             px = self._prices.get((cp, k))
-            out[sym] = (pd.DataFrame({"close": [px], "volume": [10.0]}, index=[TS])
+            out[sym] = (pd.DataFrame({"close": [px], "volume": [self.volume]}, index=[TS])
                         if px is not None else pd.DataFrame({"close": [], "volume": []}))
         return out
 
@@ -105,6 +106,16 @@ def test_qty_fills_five_percent():
     assert pos.qty == 25 and pos.max_loss == pytest.approx(50.0)  # 1250 / 50
     pos = run(sig(atr=1.0), FakeHistory(STRIKES, prices), equity=2_000.0)
     assert pos.qty == 2  # 100 / 50 -> exactly 2
+
+
+def test_qty_capped_by_leg_volume():
+    prices = {("put", 100.0): 0.60, ("put", 99.0): 0.10}  # cap alone would give 25
+    hist = FakeHistory(STRIKES, prices)
+    hist.volume = 7.0
+    pos = run(sig(atr=1.0), hist, equity=25_000.0)
+    assert pos.qty == 7
+    hist.volume = 0.0
+    assert run(sig(atr=1.0), hist, equity=25_000.0) == Skip("over_cap")
 
 
 def test_over_cap_when_one_unit_exceeds_limit():

@@ -22,6 +22,8 @@ from desk.backtest.fills import FillModel
 DEFAULT_EXIT_PARAMS = {"tp_frac": 0.5, "stop_mult": 2.0, "debit_stop_frac": 0.5, "time_exit_days": 7}
 CREDIT = ("put_credit", "call_credit", "iron_condor")
 BEAR_DEBIT = "put_debit"
+DIRECTION = {"put_credit": "bull", "call_debit": "bull", "stock_long": "bull",
+             "call_credit": "bear", "put_debit": "bear", "iron_condor": "neutral"}
 
 
 @dataclass(frozen=True)
@@ -33,9 +35,13 @@ class TradeResult:
     exit_day: date
     exit_reason: str
     pnl: float  # net dollars after all fees
-    max_loss: float
+    max_loss: float  # unit_max_loss * qty
     marks: tuple[tuple[date, float], ...]  # unrealised $ P&L before fees, each day incl. exit day
     exit_stale: bool = False  # a leg had no bar on the exit day (priced at its last close)
+    qty: int = 1
+    unit_max_loss: float = 0.0  # dollars per unit (contract set or share)
+    direction: str = "bull"  # "bull" | "bear" | "neutral"
+    unit_cost: float = 0.0  # stock entry price per share; 0 for options
 
 
 class MissingEntryBar(ValueError):
@@ -97,11 +103,12 @@ def simulate(pos: Position, history, raw_df: pd.DataFrame, fills: FillModel,
         return min(max(net_close, 0.0), pos.width)
 
     def finish(ts, reason, net_close, fees, stale_exit=False):
-        mark = unrealised(net_close)
+        mark = unrealised(net_close) * pos.qty
         marks.append((ts.date(), mark))
         return TradeResult(pos.ticker, pos.candidate_id, pos.structure, pos.entry_day, ts.date(),
-                           reason, mark - pos.entry_fees - fees, pos.max_loss, tuple(marks),
-                           stale_exit)
+                           reason, mark - (pos.entry_fees + fees) * pos.qty,
+                           pos.max_loss * pos.qty, tuple(marks), stale_exit, pos.qty,
+                           pos.max_loss, DIRECTION[pos.structure])
 
     for ts in days:
         spot = float(raw_df.close.loc[ts])
@@ -146,7 +153,7 @@ def simulate(pos: Position, history, raw_df: pd.DataFrame, fills: FillModel,
 
         if reason:
             return finish(ts, reason, net_close, closing_fees, any_stale)
-        marks.append((ts.date(), marks_now))
+        marks.append((ts.date(), marks_now * pos.qty))
 
     # Data ran out before any exit fired: close at the last day's prices.
     ts = days[-1]

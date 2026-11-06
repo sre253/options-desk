@@ -60,6 +60,7 @@ class _Prices:
         self._history, self._entry = history, entry_day
         self._day = pd.Timestamp(entry_day)
         self._px: dict[str, float | None] = {}
+        self._vol: dict[str, float] = {}
 
     def load(self, symbols) -> None:
         todo = [s for s in dict.fromkeys(symbols) if s not in self._px]
@@ -70,10 +71,17 @@ class _Prices:
             df = bars.get(sym)
             ok = df is not None and len(df) and self._day in df.index
             self._px[sym] = float(df.loc[self._day, "close"]) if ok else None
+            if ok:
+                vol = df.loc[self._day, "volume"] if "volume" in df.columns else 0.0
+                self._vol[sym] = 0.0 if pd.isna(vol) else float(vol)
 
     def get(self, symbol: str) -> float | None:
         self.load([symbol])
         return self._px[symbol]
+
+    def volume(self, symbol: str) -> float:
+        self.load([symbol])
+        return self._vol.get(symbol, 0.0)
 
 
 class _Ladder:
@@ -230,7 +238,8 @@ def build(signal, entry_day: date, raw_df: pd.DataFrame, history, factor: pd.Ser
     calls = _Ladder(history, prices, ticker, expiry, "call")
 
     def finish(legs, net, width, max_loss, max_gain):
-        qty = _quantity(max_loss, cap)
+        liquidity = min(prices.volume(leg.symbol) for leg in legs)
+        qty = min(_quantity(max_loss, cap), int(liquidity))
         if qty < 1:
             return Skip("over_cap")
         return Position(

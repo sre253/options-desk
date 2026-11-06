@@ -294,3 +294,15 @@ def test_pnl_always_within_defined_risk_bounds():
         assert lo <= r.pnl <= pos.max_gain + 1e-6, (pos.structure, r)
         assert all(-pos.max_loss - 1e-6 <= m <= pos.max_gain + 1e-6 for _, m in r.marks)
     assert {"expiry", "stop", "target", "data_end"} <= reasons
+
+
+def test_option_pnl_scales_with_qty():
+    fees = FillModel(slip_abs=0.0, slip_frac=0.0, stale_penalty=0.0, fee_per_contract=1.0)
+    h = FakeHistory({SP: {ENTRY: 1.5, D[0]: 1.2, D[1]: 0.9}, LP: {ENTRY: 0.5, D[0]: 0.4, D[1]: 0.4}})
+    one = simulate(put_credit(entry_fees=2.0), h, raw({d: 105.0 for d in D}), fees)
+    three = simulate(put_credit(entry_fees=2.0, qty=3), h, raw({d: 105.0 for d in D}), fees)
+    assert three.pnl == pytest.approx(3 * one.pnl)
+    assert three.marks == tuple((d, 3 * m) for d, m in one.marks)
+    assert (three.qty, three.unit_max_loss, three.max_loss) == (3, 400.0, 1200.0)
+    assert (three.direction, three.unit_cost) == ("bull", 0.0)
+    assert one.pnl != 50.0  # fees applied
