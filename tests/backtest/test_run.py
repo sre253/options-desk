@@ -187,3 +187,61 @@ def test_signal_level_skips_split_in_window(monkeypatch):
     trades, skips = R.signal_level(CAND, ["AAA"], d(0), d(13), ctx)
     assert [t.entry_day for t in trades] == [d(1), d(9)]
     assert skips == Counter(split_in_window=1)
+
+
+def test_same_level_consecutive_days_is_one_instance(monkeypatch):
+    # three detections at the same level while the first trade (entry d1, exit d4) is open
+    patch(monkeypatch, [sig(d(0)), sig(d(1)), sig(d(2))])
+    trades, skips = R.signal_level(CAND, ["AAA"], d(0), d(9), make_ctx())
+    assert [t.entry_day for t in trades] == [d(1)]
+    assert not skips
+
+
+def test_new_level_is_new_instance(monkeypatch):
+    def lvl(day, floor):
+        return Signal("AAA", day, "s", "bull", "put_credit", floor, None, None, None, None, 1.0, "")
+
+    # d1 trade open until d4; floor moves 100 -> 100.4 (same) -> 101 (> 0.5 ATR: new instance)
+    patch(monkeypatch, [lvl(d(0), 100.0), lvl(d(1), 100.4), lvl(d(2), 101.0)])
+    trades, _ = R.signal_level(CAND, ["AAA"], d(0), d(9), make_ctx())
+    assert [t.entry_day for t in trades] == [d(1), d(3)]
+
+
+def test_same_level_after_exit_is_new_instance(monkeypatch):
+    patch(monkeypatch, [sig(d(0)), sig(d(4))])  # entry d1 exits d4; entry d5 > exit
+    trades, _ = R.signal_level(CAND, ["AAA"], d(0), d(9), make_ctx())
+    assert [t.entry_day for t in trades] == [d(1), d(5)]
+
+
+def test_skipped_instance_still_counts_as_instance(monkeypatch):
+    patch(monkeypatch, [sig(d(0)), sig(d(1)), sig(d(2))],
+          builder=lambda s, e, *a, **k: Skip("no_expiry"))
+    trades, skips = R.signal_level(CAND, ["AAA"], d(0), d(9), make_ctx())
+    assert trades == [] and skips == Counter(no_expiry=1)
+
+
+def test_stock_candidate_routes_to_stock_builder(monkeypatch):
+    calls = []
+    monkeypatch.setattr(R, "scan", lambda df, t, c: [sig(d(0))])
+    monkeypatch.setattr(R, "build", lambda *a, **k: calls.append("option"))
+    monkeypatch.setattr(R, "simulate", lambda *a, **k: calls.append("option"))
+
+    def bs(s, e, raw_df, factor, equity, earnings, candidate_id):
+        calls.append(("build_stock", equity, candidate_id))
+        return fake_pos(e)
+
+    monkeypatch.setattr(R, "build_stock", bs)
+    monkeypatch.setattr(R, "simulate_stock", lambda pos, raw_df: trade(1, 4, 5.0))
+    cand = Candidate("s", (), (), "stock")
+    ctx = make_ctx()
+    ctx.equity = 1234.0
+    trades, skips = R.signal_level(cand, ["AAA"], d(0), d(9), ctx)
+    assert len(trades) == 1 and not skips
+    assert calls == [("build_stock", 1234.0, cand.id)]
+
+
+def test_stock_candidate_skips_non_bullish(monkeypatch):
+    bear = Signal("AAA", d(0), "s", "bear", "call_credit", None, None, None, None, None, 1.0, "")
+    monkeypatch.setattr(R, "scan", lambda df, t, c: [bear])
+    trades, skips = R.signal_level(Candidate("s", (), (), "stock"), ["AAA"], d(0), d(9), make_ctx())
+    assert trades == [] and skips == Counter(not_bullish=1)

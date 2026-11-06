@@ -11,6 +11,8 @@ import pandas as pd
 
 from desk import risk
 from desk.backtest.construct import Skip, build
+from desk.backtest.limits import NOTIONAL_START
+from desk.backtest.stock import TIME_EXIT_DAYS, build_stock, simulate_stock
 from desk.backtest.simulate import MissingEntryBar, TradeResult, simulate
 from desk.setups.candidates import Candidate, scan
 
@@ -30,6 +32,7 @@ class Context:
     feature_frames: dict[str, pd.DataFrame]
     raw_frames: dict[str, pd.DataFrame]
     factors: dict[str, pd.Series]
+    equity: float = NOTIONAL_START
     _scan_cache: dict = field(default_factory=dict, init=False, repr=False)
     _entry_days: dict = field(default_factory=dict, init=False, repr=False)
 
@@ -62,15 +65,36 @@ def split_in_window(factor: pd.Series, start: date, end: date) -> bool:
     return bool(((w / w.shift(1)).iloc[1:] - 1.0).abs().gt(SPLIT_JUMP).any())
 
 
+def _level(sig) -> tuple:
+    if sig.structure == "iron_condor":
+        return (sig.floor, sig.ceiling)
+    return (sig.floor if sig.floor is not None else sig.ceiling,)
+
+
+def _levels_differ(a: tuple, b: tuple, atr: float) -> bool:
+    for x, y in zip(a, b):
+        if (x is None) != (y is None):
+            return True
+        if x is not None and abs(x - y) > 0.5 * atr:
+            return True
+    return False
+
+
 def signal_level(candidate: Candidate, tickers, start: date, end: date,
                  ctx: Context) -> tuple[list[TradeResult], Counter]:
+    """One trade per pattern instance. A detection is a new instance if its level moved by
+    more than 0.5 ATR or the previous instance's trade has exited; a skipped instance
+    lasts while its detections recur on consecutive trading days."""
     trades: list[TradeResult] = []
     skips: Counter = Counter()
     params = dict(candidate.params) | {"candidate_id": candidate.id}
+    stock = candidate.vehicle == "stock"
     for ticker in tickers:
         raw_df, factor = ctx.raw_frames[ticker], ctx.factors[ticker]
         days = ctx.entry_days(ticker)
-        busy_until: date | None = None
+        last_level: tuple | None = None
+        last_exit: date | None = None  # trade exit, or the latest detection day if skipped
+        last_skipped = False
         for sig in ctx.signals(ticker, candidate):
             entry = _entry_day(sig.day, days)
             if entry is None:
@@ -79,18 +103,38 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
                 continue
             if not (start <= entry <= end):
                 continue
-            if busy_until is not None and entry <= busy_until:
-                continue
-            pos = build(sig, entry, raw_df, ctx.history, factor, ctx.fills, params,
-                        earnings=ctx.earnings)
+            level = _level(sig)
+            if last_level is not None and not _levels_differ(level, last_level, sig.atr):
+                if last_skipped:
+                    i = days.index(last_exit)
+                    same = entry <= days[min(i + 1, len(days) - 1)]
+                else:
+                    same = entry <= last_exit
+                if same:
+                    if last_skipped:
+                        last_exit = entry
+                    continue
+            last_level, last_exit, last_skipped = level, entry, True
+            if stock:
+                if sig.direction != "bull":
+                    skips["not_bullish"] += 1
+                    continue
+                pos = build_stock(sig, entry, raw_df, factor, equity=ctx.equity,
+                                  earnings=ctx.earnings, candidate_id=candidate.id)
+                window_end = days[min(days.index(entry) + TIME_EXIT_DAYS, len(days) - 1)]
+            else:
+                pos = build(sig, entry, raw_df, ctx.history, factor, ctx.fills, params,
+                            equity=ctx.equity, earnings=ctx.earnings)
+                window_end = None if isinstance(pos, Skip) else pos.expiry
             if isinstance(pos, Skip):
                 skips[pos.reason] += 1
                 continue
-            if split_in_window(factor, entry, pos.expiry):
+            if split_in_window(factor, entry, window_end):
                 skips["split_in_window"] += 1
                 continue
             try:
-                trade = simulate(pos, ctx.history, raw_df, ctx.fills, ctx.exit_params)
+                trade = (simulate_stock(pos, raw_df) if stock
+                         else simulate(pos, ctx.history, raw_df, ctx.fills, ctx.exit_params))
             except MissingEntryBar:
                 skips["no_entry_bar"] += 1
                 continue
@@ -98,7 +142,7 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
                 skips["no_days_after_entry"] += 1
                 continue
             trades.append(trade)
-            busy_until = trade.exit_day
+            last_exit, last_skipped = trade.exit_day, False
     return trades, skips
 
 
