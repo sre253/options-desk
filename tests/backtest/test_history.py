@@ -149,7 +149,7 @@ def clocked(tmp_path, responder, clock):
 
 def _bars_through(q, key):
     """Daily bars from q['start'] through q['end'] plus a partial bar for 'today' (2 days on)."""
-    days = pd.bdate_range(q["start"], date.fromisoformat(q["end"]) + pd.Timedelta(days=2))
+    days = pd.bdate_range(q["start"][:10], date.fromisoformat(q["end"][:10]) + pd.Timedelta(days=2))
     return [{"t": f"{ts.date().isoformat()}T05:00:00Z", "o": 1, "h": 1, "l": 1,
              "c": float(ts.day), "v": 1} for ts in days]
 
@@ -162,14 +162,14 @@ def test_option_bars_future_end_is_clamped_and_refetched_after_clock_moves(tmp_p
     c, h = clocked(tmp_path, resp, clock)
     sym = "XYZ260328P00100000"
     out = h.option_bars([sym], date(2026, 3, 2), date(2026, 3, 28))  # end = expiry, in the future
-    assert c.calls[-1][2]["end"] == "2026-03-09"  # request clamped to yesterday
+    assert c.calls[-1][2]["end"] == "2026-03-09T23:59:59Z"  # request clamped to yesterday
     assert out[sym].index[-1] == pd.Timestamp("2026-03-09")  # partial/future bars not stored
     h.option_bars([sym], date(2026, 3, 2), date(2026, 3, 28))
     assert len(c.calls) == 1  # same day: cached
 
     clock.day = date(2026, 3, 20)
     out = h.option_bars([sym], date(2026, 3, 2), date(2026, 3, 28))
-    assert len(c.calls) == 2 and c.calls[-1][2]["end"] == "2026-03-19"
+    assert len(c.calls) == 2 and c.calls[-1][2]["end"] == "2026-03-19T23:59:59Z"
     assert out[sym].index[-1] == pd.Timestamp("2026-03-19")
     # A fresh History on the same file and day sees the range through yesterday as cached.
     c2, h2 = clocked(tmp_path, resp, clock)
@@ -182,7 +182,7 @@ def test_stock_bars_future_end_is_clamped_and_refetched_after_clock_moves(tmp_pa
     c, h = clocked(tmp_path, lambda b, p, q: (True, {"bars": _bars_through(q, "c"),
                                                      "next_page_token": None}), clock)
     df = h.stock_bars("AAPL", date(2026, 3, 2), date(2026, 12, 31), "all")
-    assert c.calls[-1][2]["end"] == "2026-03-09" and df.index[-1] == pd.Timestamp("2026-03-09")
+    assert c.calls[-1][2]["end"] == "2026-03-09T23:59:59Z" and df.index[-1] == pd.Timestamp("2026-03-09")
     h.stock_bars("AAPL", date(2026, 3, 2), date(2026, 12, 31), "all")
     assert len(c.calls) == 1
     clock.day = date(2026, 3, 13)
