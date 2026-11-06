@@ -74,8 +74,20 @@ def candidates():
     return enumerate_candidates()
 
 
+def current_stage1(ledger: Ledger) -> dict[str, dict]:
+    """Latest stage-1 line per candidate, counting only lines written after the latest
+    stage1_settings record, so results (incl. mirrors) from an older stage1 run never mix in."""
+    lines = ledger._lines()
+    starts = [i for i, l in enumerate(lines) if l.get("stage") == "stage1_settings"]
+    out: dict[str, dict] = {}
+    for line in lines[(starts[-1] + 1) if starts else 0:]:
+        if line.get("stage") == "stage1":
+            out[line["candidate_id"]] = line
+    return out
+
+
 def stock_passers(ledger: Ledger) -> list:
-    stage1 = _latest(ledger, "stage1")
+    stage1 = current_stage1(ledger)
     return [c for c in candidates()
             if c.vehicle == "stock" and stage1.get(c.id, {}).get("passed")]
 
@@ -163,8 +175,17 @@ def benchmark_lines(ctx, windows: dict) -> dict:
     spy = ctx.feature_frames.get("SPY") if ctx is not None else None
     out = {}
     for label, (start, end) in windows.items():
-        r = buy_and_hold(spy, start, end) if spy is not None else None
-        out[f"SPY buy-and-hold ({label})"] = "n/a (SPY not loaded)" if r is None else f"{r:+.1%}"
+        key = f"SPY buy-and-hold ({label})"
+        if spy is None:
+            out[key] = "n/a (SPY not loaded)"
+            continue
+        r = buy_and_hold(spy, start, end)
+        if r is None:
+            out[key] = "n/a (no SPY bars in window)"
+            continue
+        w = spy.index[(spy.index >= pd.Timestamp(start)) & (spy.index <= pd.Timestamp(end))]
+        out[key] = (f"{r:+.1%} fully invested, {w[0].date()} to {w[-1].date()} "
+                    "(strategies run under risk limits)")
     return out
 
 
@@ -269,16 +290,18 @@ def stage1_data_end(stage1_settings: dict | None) -> date | None:
 
 
 def refuse_on_mismatch(diffs: list[str], args, cmd: str) -> bool:
-    """Print the differences; True if the command must stop (no --rerun-reason)."""
+    """Print the differences; True if the command must stop. Only --accept-settings-mismatch
+    waives this; --rerun-reason is reserved for authorising another held-out look."""
     if not diffs:
         return False
     for d in diffs:
         print(f"settings differ from stage1: {d}", file=sys.stderr)
-    if not args.rerun_reason:
-        print(f"refusing {cmd}: re-run stage1 with these settings, or pass --rerun-reason",
-              file=sys.stderr)
+    reason = getattr(args, "accept_settings_mismatch", None)
+    if not reason:
+        print(f"refusing {cmd}: re-run stage1 with these settings, or pass "
+              "--accept-settings-mismatch TEXT", file=sys.stderr)
         return True
-    print(f"WARNING: continuing despite the mismatch (--rerun-reason {args.rerun_reason!r})",
+    print(f"WARNING: continuing despite the mismatch (--accept-settings-mismatch {reason!r})",
           file=sys.stderr)
     return False
 
@@ -325,8 +348,12 @@ def evaluate_in_sample(cands, tickers, ctx, args, ledger: Ledger):
 def cmd_stage1_mirror(args, ledger: Ledger) -> int:
     """Option mirrors of the stock setups that passed stage 1, evaluated in-sample only and
     recorded as stage-1 results, so the one held-out look (stage2) covers them too."""
-    if not _latest(ledger, "stage1"):
+    if not current_stage1(ledger):
         raise CliError("no stage1 results in the ledger; run stage1 first")
+    if Ledger(Path(args.held_out_marker)).held_out_done() or ledger.held_out_done():
+        print("refusing stage1-mirror: the held-out window has already been looked at; new "
+              "candidates added now could be shaped by it", file=sys.stderr)
+        return 1
     cands = mirror_candidates(stock_passers(ledger))
     if not cands:
         print("no stock setups passed stage 1; nothing to mirror")
@@ -370,7 +397,7 @@ def cmd_stage1(args, ledger: Ledger) -> int:
 
 
 def cmd_stage2(args, ledger: Ledger) -> int:
-    stage1 = _latest(ledger, "stage1")
+    stage1 = current_stage1(ledger)
     if not stage1:
         raise CliError("no stage1 results in the ledger; run stage1 first")
     tickers = load_tickers(args)
@@ -427,6 +454,8 @@ def cmd_stage2(args, ledger: Ledger) -> int:
         ledger.mark_held_out(ids, args.rerun_reason)
     path = _out(args, "report-stage2.md")
     stage = "2 (held-out)" + (f"; rerun: {args.rerun_reason}" if args.rerun_reason else "")
+    if getattr(args, "accept_settings_mismatch", None):
+        stage += f"; settings mismatch accepted: {args.accept_settings_mismatch}"
     write_report(path, rows, {**settings_lines(args, tickers, earnings, stage, end=end),
                               **benchmark_lines(ctx, {"in-sample": IN_SAMPLE,
                                                       "held-out": HELD_OUT})},
@@ -549,11 +578,15 @@ def parse_args(argv):
     sub.add_parser("stage1", parents=[common])
     sm = sub.add_parser("stage1-mirror", parents=[common],
                         help="option versions of the stock setups that passed stage1")
-    sm.add_argument("--rerun-reason", help="continue despite a settings mismatch with stage1")
+    sm.add_argument("--accept-settings-mismatch", metavar="TEXT",
+                    help="continue despite a settings mismatch with stage1 (reason recorded)")
     s2 = sub.add_parser("stage2", parents=[common])
-    s2.add_argument("--rerun-reason")
+    s2.add_argument("--rerun-reason", help="authorise another held-out look (reason recorded)")
+    s2.add_argument("--accept-settings-mismatch", metavar="TEXT",
+                    help="continue despite a settings mismatch with stage1 (reason recorded)")
     cb = sub.add_parser("combined", parents=[common])
-    cb.add_argument("--rerun-reason", help="continue despite a sizing mismatch with stage1")
+    cb.add_argument("--accept-settings-mismatch", metavar="TEXT",
+                    help="continue despite a sizing mismatch with stage1 (reason recorded)")
     ch = sub.add_parser("chart", parents=[common])
     ch.add_argument("ticker")
     ch.add_argument("day")

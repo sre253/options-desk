@@ -55,6 +55,7 @@ def enumerate_candidates(max_candidates: int = 400) -> list[Candidate]:
 
 
 PUT_WIDE_BUFFERS = (1.0, 1.5)  # ATRs below the floor for the short put
+NO_FLOOR_SETUPS = {"cup_handle"}  # signals carry no floor, so put_wide could never trade
 
 
 def mirror_candidates(stock_passers: list[Candidate]) -> list[Candidate]:
@@ -69,7 +70,7 @@ def mirror_candidates(stock_passers: list[Candidate]) -> list[Candidate]:
         base = dict(c.params)
         out.append(Candidate(c.setup, c.filters,
                              tuple((base | {"dte": 30, "buffer_atr": 0}).items()), "call_spread"))
-        for b in PUT_WIDE_BUFFERS:
+        for b in (() if c.setup in NO_FLOOR_SETUPS else PUT_WIDE_BUFFERS):
             out.append(Candidate(c.setup, c.filters,
                                  tuple((base | {"dte": 38, "buffer_atr": b}).items()), "put_wide"))
     return out

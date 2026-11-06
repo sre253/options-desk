@@ -118,3 +118,10 @@ def test_put_wide_without_floor_is_skipped(monkeypatch):
     _, skips = R.signal_level(w, ["XYZ"], date(2024, 1, 1), date(2024, 12, 31),
                               _ctx(replace(_sig(), floor=None)))
     assert skips == Counter(no_floor=1)
+
+
+
+def test_cup_handle_gets_no_put_wide_mirror():
+    # cup_handle signals carry no floor, so a put sold below the floor can never trade
+    cup = Candidate("cup_handle", (), (), "stock")
+    assert [c.vehicle for c in mirror_candidates([cup])] == ["call_spread"]

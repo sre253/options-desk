@@ -277,10 +277,16 @@ def test_stage2_refuses_settings_that_differ_from_stage1(cli, tmp_path):
     (tmp_path / "data" / "earnings.csv").write_text("symbol,date\nAAPL,2026-01-29\n")
     code, cap = cli("stage2")
     assert code == 1 and "earnings" in cap.err and not marker.exists()
+    # --rerun-reason only authorises another held-out look; it no longer waives a mismatch
     code, cap = cli("stage2", "--rerun-reason", "calendar refreshed after stage1")
+    assert code == 1 and "--accept-settings-mismatch" in cap.err and not marker.exists()
+    code, cap = cli("stage2", "--accept-settings-mismatch", "calendar refreshed after stage1")
     assert code == 0, cap.err
     assert "WARNING: continuing despite the mismatch" in cap.err
-    assert _runs(marker)[0]["rerun_reason"] == "calendar refreshed after stage1"
+    assert _runs(marker)[0]["rerun_reason"] is None  # the first look is not a rerun
+    report = (tmp_path / "backtests" / "report-stage2.md").read_text()
+    assert "settings mismatch accepted: calendar refreshed after stage1" in report
+    assert "rerun:" not in report
 
 
 def test_stage2_refuses_notional_mismatch(cli, tmp_path):
@@ -303,7 +309,7 @@ def test_stage2_refuses_notional_mismatch(cli, tmp_path):
     led.write_text("\n".join(json.dumps(l) for l in lines) + "\n")
     code, cap = cli("stage2")
     assert code == 1 and "limits" in cap.err and not marker.exists()
-    code, cap = cli("stage2", "--rerun-reason", "limits changed on purpose")
+    code, cap = cli("stage2", "--accept-settings-mismatch", "limits changed on purpose")
     assert code == 0, cap.err
 
 
@@ -348,7 +354,7 @@ def test_combined_refuses_sizing_mismatch(cli, tmp_path):
     led.write_text("\n".join(json.dumps(l) for l in lines) + "\n")
     code, cap = cli("combined")
     assert code == 1 and "limits" in cap.err and not out.exists()
-    code, cap = cli("combined", "--rerun-reason", "limits changed on purpose")
+    code, cap = cli("combined", "--accept-settings-mismatch", "limits changed on purpose")
     assert code == 0, cap.err
     assert "WARNING: continuing despite the mismatch" in cap.err and out.exists()
 
@@ -492,3 +498,26 @@ def test_stage1_mirror_with_no_stock_passers_does_nothing(cli, tmp_path):
     code, cap = cli("stage1-mirror")
     assert code == 0 and "no stock setups passed stage 1" in cap.out
     assert not (tmp_path / "backtests" / "report-stage1-mirror.md").exists()
+
+
+
+def test_stage1_mirror_refused_after_held_out_look(cli, tmp_path):
+    assert cli("stage1")[0] == 0
+    _force_stock_pass(tmp_path)
+    assert cli("stage2")[0] == 0  # the one held-out look
+    code, cap = cli("stage1-mirror")
+    assert code == 1 and "held-out" in cap.err
+    assert not (tmp_path / "backtests" / "report-stage1-mirror.md").exists()
+
+
+def test_mirror_lines_from_an_older_stage1_are_ignored(cli, tmp_path):
+    from desk.backtest.proof import Ledger
+    from desk.setups.candidates import mirror_candidates
+    assert cli("stage1")[0] == 0
+    stock = _force_stock_pass(tmp_path)
+    assert cli("stage1-mirror")[0] == 0
+    mirror_ids = {c.id for c in mirror_candidates([stock])}
+    led = Ledger(tmp_path / "backtests" / "ledger.jsonl")
+    assert mirror_ids <= set(bt.current_stage1(led))
+    assert cli("stage1")[0] == 0  # a fresh stage1 supersedes the old mirror results
+    assert not (mirror_ids & set(bt.current_stage1(led)))
