@@ -5,7 +5,7 @@ import math
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date
 
 import pandas as pd
 
@@ -21,10 +21,6 @@ _CONSTRUCTION_PARAMS = {"buffer_atr", "dte", "candidate_id"}
 # A day-over-day move in the raw/adjusted factor above this is a split (or a special
 # dividend): the raw spot path no longer matches the raw levels fixed at entry.
 SPLIT_JUMP = 0.01
-# Pre-window instances entered this close to `start` are built and simulated for their exit
-# day. The longest hold (45 DTE options, 30 trading days stocks) is shorter, so nothing
-# entered earlier can still be open at `start`.
-PRE_WINDOW_BUILD = timedelta(days=60)
 
 
 @dataclass
@@ -90,11 +86,10 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
     more than 0.5 ATR or the previous instance's trade has exited; a skipped instance
     lasts while its detections recur on consecutive trading days.
 
-    The de-dup state walks every detection, including those entered before `start`, so
-    an instance open or skipped at the window's start is not counted again inside it.
-    Pre-window instances entered within PRE_WINDOW_BUILD of `start` are built and
-    simulated (not recorded) for their exit day; earlier ones only update the level
-    state, as skipped instances. Only entries in [start, end] are recorded."""
+    The de-dup state walks every detection, including those entered before `start`:
+    those are built and simulated (not recorded) so an instance open or skipped at the
+    window's start is not counted again inside it. Only entries in [start, end] are
+    recorded as trades or skips."""
     trades: list[TradeResult] = []
     skips: Counter = Counter()
     params = dict(candidate.params) | {"candidate_id": candidate.id}
@@ -127,8 +122,6 @@ def signal_level(candidate: Candidate, tickers, start: date, end: date,
                         last_exit = entry
                     continue
             last_level, last_exit, last_skipped = level, entry, True
-            if entry < start - PRE_WINDOW_BUILD:
-                continue  # cannot be open at start: level state only, never built
             if stock:
                 if sig.direction != "bull":
                     tally["not_bullish"] += 1
