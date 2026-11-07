@@ -21,7 +21,8 @@ from desk.broker.alpaca import parse_occ
 
 # Longest hold is 38 DTE + 10 days expiry tolerance (48 days); 75 covers it with room.
 LIFE_BEFORE_EXPIRY = timedelta(days=75)
-RETRY_WAITS = (2, 4, 8, 16)
+# Rides out a server outage of up to ~8 minutes (ThetaData has returned INTERNAL for minutes).
+RETRY_WAITS = (2, 4, 8, 16, 30, 60, 120, 240)
 COLUMNS = ["close", "volume", "bid", "ask", "bid_size", "ask_size"]
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS theta_eod(symbol TEXT, day TEXT, close REAL, volume REAL, bid REAL,
@@ -90,7 +91,7 @@ class ThetaOptionHistory:
     def _fetch(self, sym: str, start: date, end: date) -> None:
         root, expiry, right, strike = parse_occ(sym)
         df = self._request(symbol=root, expiration=expiry, strike=f"{strike:.2f}", right=right,
-                           start_date=start, end_date=end)
+                           start_date=start, end_date=end, contract=sym)
         rows = []
         if df is not None and len(df):
             for r in df.itertuples(index=False):
@@ -103,7 +104,7 @@ class ThetaOptionHistory:
             self.db.execute("INSERT INTO theta_fetched VALUES (?,?,?)",
                             (sym, start.isoformat(), end.isoformat()))
 
-    def _request(self, **kw):
+    def _request(self, contract: str = "", **kw):
         for wait in (*RETRY_WAITS, None):
             self._throttle()
             try:
@@ -112,7 +113,8 @@ class ThetaOptionHistory:
                 if type(exc).__name__ == "NoDataFoundError":
                     return None
                 if wait is None:
-                    raise HistoryError(f"thetadata option_history_eod failed: {type(exc).__name__}")
+                    raise HistoryError(f"thetadata option_history_eod failed for {contract}: "
+                                      f"{type(exc).__name__}")
                 self._sleep(wait)
 
     def _throttle(self) -> None:

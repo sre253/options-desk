@@ -82,6 +82,21 @@ def test_transient_failures_are_retried(tmp_path):
     assert len(th.calls) == 3
 
 
+def test_a_server_outage_of_minutes_is_waited_out(tmp_path):
+    waits = []
+    th = FakeTheta(fail=8)  # an outage several minutes long
+    h = ThetaOptionHistory(Base(), th, str(tmp_path / "t.db"), today=lambda: date(2026, 11, 6),
+                           sleep=waits.append)
+    assert len(h.option_bars([SYM], date(2024, 2, 1), date(2024, 2, 2))[SYM]) == 2
+    assert sum(waits) >= 300  # backs off for minutes, not seconds
+
+
+def test_a_persistent_failure_names_the_contract(tmp_path):
+    from desk.backtest.history import HistoryError
+    with pytest.raises(HistoryError, match=SYM):
+        make(FakeTheta(fail=99), tmp_path).option_bars([SYM], date(2024, 2, 1), date(2024, 2, 2))
+
+
 def test_contract_still_trading_is_fetched_only_through_yesterday(tmp_path):
     th = FakeTheta()
     h = make(th, tmp_path, today=date(2024, 3, 1))
