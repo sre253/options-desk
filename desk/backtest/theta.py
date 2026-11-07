@@ -9,6 +9,7 @@ request rate, retried on transient errors, and never recorded as complete past y
 from __future__ import annotations
 
 import sqlite3
+import sys
 import time
 from collections import deque
 from datetime import date, timedelta
@@ -21,8 +22,12 @@ from desk.broker.alpaca import parse_occ
 
 # Longest hold is 38 DTE + 10 days expiry tolerance (48 days); 75 covers it with room.
 LIFE_BEFORE_EXPIRY = timedelta(days=75)
-# Rides out a server outage of up to ~8 minutes (ThetaData has returned INTERNAL for minutes).
-RETRY_WAITS = (2, 4, 8, 16, 30, 60, 120, 240)
+RETRY_WAITS = (2, 4, 8, 16, 30, 60)  # ~2 minutes
+# ThetaData intermittently returns INTERNAL for single contracts, sometimes for many minutes
+# (the same request later succeeds). After the retries such a contract is treated as unquoted
+# for this run only (not cached, so a later run asks again) and logged. Several in a row means
+# the service itself is down, and the run stops rather than silently losing its prices.
+MAX_UNAVAILABLE_IN_A_ROW = 5
 COLUMNS = ["close", "volume", "bid", "ask", "bid_size", "ask_size"]
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS theta_eod(symbol TEXT, day TEXT, close REAL, volume REAL, bid REAL,
@@ -54,6 +59,8 @@ class ThetaOptionHistory:
         self._sent: deque[float] = deque()
         self.db = sqlite3.connect(cache_path)
         self.db.executescript(_SCHEMA)
+        self.unavailable: list[str] = []  # contracts that kept failing in this run
+        self._failed_in_a_row = 0
 
     _DELEGATED = ("stock_bars", "contracts", "expiries")
 
@@ -69,9 +76,22 @@ class ThetaOptionHistory:
             _, expiry, _, _ = parse_occ(sym)
             last_final = min(expiry, self._today() - timedelta(days=1))
             req_end = min(end, last_final)
+            if sym in self.unavailable:
+                out[sym] = self._read(sym, start, end)  # nothing new is fetched for it
+                continue
             if start <= req_end and not self._covered(sym, start, req_end):
                 # whole life in one call, so the simulation after the build is a cache hit
-                self._fetch(sym, min(start, expiry - LIFE_BEFORE_EXPIRY), last_final)
+                try:
+                    self._fetch(sym, min(start, expiry - LIFE_BEFORE_EXPIRY), last_final)
+                    self._failed_in_a_row = 0
+                except HistoryError as exc:
+                    self._failed_in_a_row += 1
+                    if self._failed_in_a_row >= MAX_UNAVAILABLE_IN_A_ROW:
+                        raise HistoryError(f"{self._failed_in_a_row} contracts in a row failed; "
+                                           f"ThetaData looks down (last: {exc})") from exc
+                    self.unavailable.append(sym)
+                    print(f"WARNING: {exc}; treated as unquoted for this run", file=sys.stderr,
+                          flush=True)
             out[sym] = self._read(sym, start, end)
         return out
 

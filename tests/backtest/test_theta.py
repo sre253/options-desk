@@ -82,19 +82,35 @@ def test_transient_failures_are_retried(tmp_path):
     assert len(th.calls) == 3
 
 
-def test_a_server_outage_of_minutes_is_waited_out(tmp_path):
+def test_a_short_server_outage_is_waited_out(tmp_path):
     waits = []
-    th = FakeTheta(fail=8)  # an outage several minutes long
+    th = FakeTheta(fail=5)
     h = ThetaOptionHistory(Base(), th, str(tmp_path / "t.db"), today=lambda: date(2026, 11, 6),
                            sleep=waits.append)
     assert len(h.option_bars([SYM], date(2024, 2, 1), date(2024, 2, 2))[SYM]) == 2
-    assert sum(waits) >= 300  # backs off for minutes, not seconds
+    assert sum(waits) >= 60  # backs off for a minute or more, not seconds
 
 
-def test_a_persistent_failure_names_the_contract(tmp_path):
+def test_a_contract_that_keeps_failing_is_unquoted_for_this_run_not_cached(tmp_path):
+    th = FakeTheta(fail=99)  # ThetaData has returned INTERNAL for single contracts for minutes
+    h = make(th, tmp_path)
+    assert h.option_bars([SYM], date(2024, 2, 1), date(2024, 2, 2))[SYM].empty
+    assert h.unavailable == [SYM]
+    n = len(th.calls)
+    h.option_bars([SYM], date(2024, 2, 1), date(2024, 2, 2))
+    assert len(th.calls) == n  # not retried again in this run
+    th.fail = 0
+    later = make(th, tmp_path)  # a later run asks again: the failure was not cached as "no data"
+    assert len(later.option_bars([SYM], date(2024, 2, 1), date(2024, 2, 2))[SYM]) == 2
+
+
+def test_many_failing_contracts_in_a_row_stop_the_run(tmp_path):
     from desk.backtest.history import HistoryError
-    with pytest.raises(HistoryError, match=SYM):
-        make(FakeTheta(fail=99), tmp_path).option_bars([SYM], date(2024, 2, 1), date(2024, 2, 2))
+    from desk.backtest.theta import MAX_UNAVAILABLE_IN_A_ROW
+    h = make(FakeTheta(fail=10_000), tmp_path)
+    syms = [f"SPY240315P00{480 + i}000" for i in range(MAX_UNAVAILABLE_IN_A_ROW)]
+    with pytest.raises(HistoryError, match="in a row"):
+        h.option_bars(syms, date(2024, 2, 1), date(2024, 2, 2))
 
 
 def test_contract_still_trading_is_fetched_only_through_yesterday(tmp_path):
