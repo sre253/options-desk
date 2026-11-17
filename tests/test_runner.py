@@ -731,6 +731,7 @@ def test_exit_not_submitted_when_capped_limit_nonpositive(j, settings):
     # take profit (debit mid < 0.15) but natural = 0.05 - 0.06 < 0
     c, out = FakeClient(chains=quotes(0.04, 0.05, 0.06, 0.07)), Outbox()
     manage(j, settings, c, out)
+    manage(j, settings, c, out, now=NOW + timedelta(minutes=5))  # v0.2: TP confirms on cycle 2
     assert c.submitted == [] and positions(j)[0]["status"] == "open"
     assert events(j, "exit_limit_nonpositive")
 
@@ -968,3 +969,78 @@ def test_entry_resubmit_reply_lost_but_order_at_broker_is_adopted(j, settings):
     manage(j, settings, c, out, now=later(11))
     [p] = positions(j)
     assert p["status"] == "pending" and p["entry_order_id"] == "late" and out == []
+
+
+# ---------------- take-profit guards (v0.2) ----------------
+# open_position: idea credit_mid 0.30 -> take profit at a 0.15 debit, TP cap 0.6 x 0.30 = 0.18.
+
+TP_QUOTES = (0.40, 0.42, 0.26, 0.28)  # debit mid 0.41 - 0.27 = 0.14, legs 2c wide
+
+
+def test_take_profit_needs_two_consecutive_cycles(j, settings):
+    open_position(j)
+    c, out = FakeClient(chains=quotes(*TP_QUOTES)), Outbox()
+    manage(j, settings, c, out)
+    assert c.submitted == [] and positions(j)[0]["status"] == "open"
+    manage(j, settings, c, out, now=later(5))
+    [sub] = c.submitted
+    assert sub["limit"] == 0.15 and positions(j)[0]["exit_reason"] == "take_profit"
+
+
+def test_take_profit_streak_resets_when_the_mid_bounces(j, settings):
+    open_position(j)
+    c, out = FakeClient(chains=quotes(*TP_QUOTES)), Outbox()
+    manage(j, settings, c, out)
+    c.chains = quotes(0.50, 0.52, 0.26, 0.28)  # debit 0.24: no take profit
+    manage(j, settings, c, out, now=later(5))
+    c.chains = quotes(*TP_QUOTES)
+    manage(j, settings, c, out, now=later(10))
+    assert c.submitted == []
+
+
+def test_take_profit_needs_tight_legs(j, settings):
+    open_position(j)
+    # debit mid 0.41 - 0.27 = 0.14 but the short leg is 12c wide (v0.1's gate allowed 15c)
+    c, out = FakeClient(chains=quotes(0.35, 0.47, 0.26, 0.28)), Outbox()
+    for k in range(3):
+        manage(j, settings, c, out, now=later(5 * k))
+    assert c.submitted == []
+    assert events(j, "quotes_suspect")[0]["why"] == "short_leg_wide_for_take_profit"
+
+
+def tp_closing(j, limit):
+    iid, p = open_position(j)
+    j.log_event("exit_submit", {"pos_id": p, "client_order_id": f"desk-v0.2-{j.salt}-{iid}-x1",
+                                "limit": limit, "reason": "take_profit"})
+    j.mark_closing(p, "x1", "take_profit")
+    order = {"id": "x1", "status": "new", "limit_price": str(limit),
+             "client_order_id": f"desk-v0.2-{j.salt}-{iid}-x1",
+             "submitted_at": (NOW - timedelta(minutes=11)).isoformat()}
+    return iid, p, order
+
+
+def test_take_profit_ladder_is_capped_below_entry_credit(j, settings):
+    iid, p, order = tp_closing(j, 0.17)
+    # natural 0.50 - 0.20 = 0.30 would allow 0.19; the TP cap is 0.18
+    c, out = FakeClient(chains=quotes(0.40, 0.50, 0.20, 0.28), orders={"x1": order}), Outbox()
+    c.cancel_sets["x1"] = "canceled"
+    manage(j, settings, c, out)
+    assert c.submitted[-1]["limit"] == 0.18
+
+
+def test_take_profit_at_cap_is_cancelled_and_position_kept(j, settings):
+    iid, p, order = tp_closing(j, 0.18)
+    c, out = FakeClient(chains=quotes(0.40, 0.50, 0.20, 0.28), orders={"x1": order}), Outbox()
+    c.cancel_sets["x1"] = "canceled"
+    manage(j, settings, c, out)
+    assert c.cancelled == ["x1"] and c.submitted == []
+    assert positions(j)[0]["status"] == "open"
+    assert events(j, "take_profit_abandoned") == [{"pos_id": p, "limit": 0.18}]
+
+
+def test_stop_ladder_is_not_capped_by_take_profit_rule(j, settings):
+    iid, p, order = closing_position(j, age_min=11, limit="0.63")
+    c, out = FakeClient(chains=quotes(0.80, 0.84, 0.20, 0.24), orders={"x1": order}), Outbox()
+    c.cancel_sets["x1"] = "canceled"
+    manage(j, settings, c, out)
+    assert c.submitted[-1]["limit"] == 0.64

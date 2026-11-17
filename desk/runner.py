@@ -397,7 +397,14 @@ def _width(pos: dict) -> float:
     return round(abs(parse_occ(short_sym)[3] - parse_occ(long_sym)[3]), 2)
 
 
-def _exit_limit(pos: dict, s, l, journal, prev_limit: float | None = None) -> float:
+def _tp_cap(pos: dict) -> float:
+    """Most a take-profit exit may pay: tp_cap_frac x the entry credit, so it stays a profit."""
+    basis = float(pos.get("credit_mid") or pos["entry_price"])
+    return round(RULES_V0["tp_cap_frac"] * basis, 2)
+
+
+def _exit_limit(pos: dict, s, l, journal, prev_limit: float | None = None,
+                reason: str | None = None) -> float:
     """Debit limit for a new exit attempt.
 
     mid + 1c, but at least 2c above the last attempt for this position (the ladder is carried
@@ -412,7 +419,8 @@ def _exit_limit(pos: dict, s, l, journal, prev_limit: float | None = None) -> fl
     if prior:
         limit = max(limit, round(max(prior) + REPRICE_STEP, 2))
     natural = round(s.ask - l.bid, 2)
-    return round(min(limit, natural, _width(pos)), 2)
+    caps = [limit, natural, _width(pos)] + ([_tp_cap(pos)] if reason == "take_profit" else [])
+    return round(min(caps), 2)
 
 
 def _quotes_suspect(s, l) -> str | None:
@@ -425,8 +433,20 @@ def _quotes_suspect(s, l) -> str | None:
     return None
 
 
-def _set_streak(journal, pos_id: int, n: int) -> None:
-    key = f"suspect_streak:{pos_id}"
+TP_LEG_ABS = 0.10   # v0.2: a take profit needs both legs within max(abs, frac x mid)
+TP_LEG_FRAC = 0.10
+
+
+def _tp_quotes_loose(s, l) -> str | None:
+    """Why the legs are too wide to trust a take-profit mid, or None (stricter than stops)."""
+    for name, q in (("short", s), ("long", l)):
+        if round(q.ask - q.bid, 4) > round(max(TP_LEG_ABS, TP_LEG_FRAC * q.mid), 4):
+            return f"{name}_leg_wide_for_take_profit"
+    return None
+
+
+def _set_streak(journal, pos_id: int, n: int, kind: str = "suspect") -> None:
+    key = f"{kind}_streak:{pos_id}"
     if journal.counter(key) != n:
         journal.set_counter(key, n)
 
@@ -505,10 +525,22 @@ def _manage_open(pos, today, settings, client, journal, send) -> None:
                 _exit_blocked_alert(pos, "quotes suspect", today, journal, send)
             return
     _set_streak(journal, pos["id"], 0)
+    if reason == "take_profit":
+        why = _tp_quotes_loose(s, l)
+        if why:
+            journal.log_event("quotes_suspect", {"pos_id": pos["id"], "reason": reason,
+                                                 "why": why})
+            _set_streak(journal, pos["id"], 0, "tp")
+            return
+        n = journal.counter(f"tp_streak:{pos['id']}") + 1
+        _set_streak(journal, pos["id"], n, "tp")
+        if n < RULES_V0["tp_confirm_cycles"]:
+            return  # one low mid can be a bad print: wait for the next cycle to confirm
+    _set_streak(journal, pos["id"], 0, "tp")
     if reason is None:
         return
-    _place_exit(pos, _exit_limit(pos, s, l, journal), reason, today, settings, client, journal,
-                send)
+    _place_exit(pos, _exit_limit(pos, s, l, journal, reason=reason), reason, today, settings,
+                client, journal, send)
 
 
 def _manage_stale(pos, q, now, settings, client, journal, send) -> None:
@@ -540,7 +572,12 @@ def _manage_stale(pos, q, now, settings, client, journal, send) -> None:
         _mark_attempt_dead(journal, pos["id"], after["client_order_id"], after.get("status"))
     journal.revert_to_open(pos["id"])
     reason = pos.get("exit_reason") or "reprice"
-    _place_exit(pos, _exit_limit(pos, s, l, journal, prev_limit=prev), reason,
+    if reason == "take_profit" and round(prev, 2) >= _tp_cap(pos):
+        # The ladder reached the cap unfilled: the profit isn't really there. Keep holding;
+        # the next cycle re-checks stop / take profit / time exit from fresh quotes.
+        journal.log_event("take_profit_abandoned", {"pos_id": pos["id"], "limit": prev})
+        return
+    _place_exit(pos, _exit_limit(pos, s, l, journal, prev_limit=prev, reason=reason), reason,
                 now.astimezone(ET).date(), settings, client, journal, send)
 
 
