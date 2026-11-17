@@ -412,8 +412,10 @@ def _exit_limit(pos: dict, s, l, journal, prev_limit: float | None = None,
     the natural price (short ask - long bid) and at the spread width."""
     mid = round(s.mid - l.mid, 2)
     limit = max(round(mid + EXIT_CONCESSION, 2), 0.01)
-    prior = [float(a["limit"]) for a in journal.exit_attempt_list(pos["id"])[-1:]
-             if a.get("limit") is not None]
+    attempts = journal.exit_attempt_list(pos["id"])
+    # attempts before an abandoned take profit belong to a finished episode: start fresh
+    attempts = attempts[journal.counter(f"tp_abandoned_at:{pos['id']}"):]
+    prior = [float(a["limit"]) for a in attempts[-1:] if a.get("limit") is not None]
     if prev_limit is not None:
         prior.append(prev_limit)
     if prior:
@@ -480,6 +482,10 @@ def _manage_open(pos, today, settings, client, journal, send) -> None:
     basis = pos.get("credit_mid") or pos["entry_price"]  # same basis as the entry alert
     short_sym, _ = _legs(pos)
     expiry = parse_occ(short_sym)[1]
+    time_due = (expiry - today).days <= RULES_V0["time_exit_dte"]
+    # The take-profit streak only survives a cycle that confirms it again (back-to-back).
+    tp_seen = journal.counter(f"tp_streak:{pos['id']}")
+    _set_streak(journal, pos["id"], 0, "tp")
     q = _leg_quotes(client, pos)
     if q is None:
         journal.log_event("quotes_missing", {"pos_id": pos["id"]})
@@ -527,16 +533,17 @@ def _manage_open(pos, today, settings, client, journal, send) -> None:
     _set_streak(journal, pos["id"], 0)
     if reason == "take_profit":
         why = _tp_quotes_loose(s, l)
-        if why:
+        if why and time_due:
+            reason = "time_exit"  # a loose TP must never hide a due time exit
+        elif why:
             journal.log_event("quotes_suspect", {"pos_id": pos["id"], "reason": reason,
                                                  "why": why})
-            _set_streak(journal, pos["id"], 0, "tp")
             return
-        n = journal.counter(f"tp_streak:{pos['id']}") + 1
-        _set_streak(journal, pos["id"], n, "tp")
-        if n < RULES_V0["tp_confirm_cycles"]:
-            return  # one low mid can be a bad print: wait for the next cycle to confirm
-    _set_streak(journal, pos["id"], 0, "tp")
+        else:
+            n = tp_seen + 1
+            if n < RULES_V0["tp_confirm_cycles"]:
+                _set_streak(journal, pos["id"], n, "tp")
+                return  # one low mid can be a bad print: wait for the next cycle to confirm
     if reason is None:
         return
     _place_exit(pos, _exit_limit(pos, s, l, journal, reason=reason), reason, today, settings,
@@ -571,14 +578,26 @@ def _manage_stale(pos, q, now, settings, client, journal, send) -> None:
     if after.get("client_order_id"):
         _mark_attempt_dead(journal, pos["id"], after["client_order_id"], after.get("status"))
     journal.revert_to_open(pos["id"])
+    today = now.astimezone(ET).date()
     reason = pos.get("exit_reason") or "reprice"
-    if reason == "take_profit" and round(prev, 2) >= _tp_cap(pos):
-        # The ladder reached the cap unfilled: the profit isn't really there. Keep holding;
-        # the next cycle re-checks stop / take profit / time exit from fresh quotes.
-        journal.log_event("take_profit_abandoned", {"pos_id": pos["id"], "limit": prev})
-        return
+    # Re-judge from fresh quotes: a stop (or a due time exit) outranks a working take profit.
+    basis = pos.get("credit_mid") or pos["entry_price"]
+    expiry = parse_occ(_legs(pos)[0])[1]
+    fresh = exit_reason(basis, round(s.mid - l.mid, 2), expiry, today, RULES_V0)
+    if fresh == "stop":
+        reason = "stop"
+    elif reason == "take_profit":
+        if (expiry - today).days <= RULES_V0["time_exit_dte"]:
+            reason = "time_exit"
+        elif fresh != "take_profit" or round(prev, 2) >= _tp_cap(pos):
+            # The profit isn't really there (gone, or not fillable at the cap). Keep holding;
+            # the next cycles re-check from fresh quotes and start a new ladder if it returns.
+            journal.log_event("take_profit_abandoned", {"pos_id": pos["id"], "limit": prev})
+            journal.set_counter(f"tp_abandoned_at:{pos['id']}",
+                                journal.exit_attempts(pos["id"]))
+            return
     _place_exit(pos, _exit_limit(pos, s, l, journal, prev_limit=prev, reason=reason), reason,
-                now.astimezone(ET).date(), settings, client, journal, send)
+                today, settings, client, journal, send)
 
 
 def _sync_message(kind: str, pos: dict | None) -> str | None:
