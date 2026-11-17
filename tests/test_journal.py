@@ -24,7 +24,7 @@ def test_blocked_idea_is_logged(j):
     row = j.conn.execute("select * from ideas where id=?", (iid,)).fetchone()
     assert row["decision"] == "blocked"
     assert json.loads(row["reasons_json"]) == ["max_loss_over_cap"]
-    assert row["max_loss"] == 80 and row["rules_version"] == "v0"
+    assert row["max_loss"] == 80 and row["rules_version"] == "v0.2"
 
 
 def test_log_idea_none_and_update(j):

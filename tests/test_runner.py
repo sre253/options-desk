@@ -201,8 +201,8 @@ def test_scan_skips_underlying_with_open_broker_order(j, settings):
     scan(j, settings, c, out)
     [row] = ideas(j)
     assert row["decision"] == "blocked"
-    assert json.loads(row["reasons_json"]) == ["duplicate_underlying"]
-    assert c.submitted == [] and out == []  # duplicate-only blocks are logged, not alerted
+    assert json.loads(row["reasons_json"]) == ["strike_overlap"]  # broker order uses the 640P
+    assert c.submitted == [] and out == []  # per-ticker blocks are logged, not alerted
 
 
 def test_scan_ignores_non_desk_and_other_underlying_orders(j, settings):
@@ -217,16 +217,61 @@ def test_scan_blocks_when_open_orders_unreachable(j, settings):
     c = FakeClient(chains={"SPY": entry_chain()}, open_orders=None)
     scan(j, settings, c, Outbox())
     [row] = ideas(j)
-    assert row["decision"] == "blocked" and "duplicate_underlying" in json.loads(row["reasons_json"])
+    assert row["decision"] == "blocked" and json.loads(row["reasons_json"]) == ["broker_unreachable"]
     assert c.submitted == []
 
 
-def test_scan_blocks_on_journal_position(j, settings):
-    c = FakeClient(chains={"SPY": entry_chain()})
-    scan(j, settings, c, Outbox())
-    scan(j, settings, c, Outbox())  # second scan: pending SPY position exists
+def test_scan_blocks_second_trade_on_same_strikes(j, settings):
+    c, out = FakeClient(chains={"SPY": entry_chain()}), Outbox()
+    scan(j, settings, c, out)
+    scan(j, settings, c, out)  # second scan: pending SPY position already uses 640/635
     assert [r["decision"] for r in ideas(j)] == ["taken", "blocked"]
-    assert len(c.submitted) == 1
+    assert json.loads(ideas(j)[1]["reasons_json"]) == ["strike_overlap"]
+    assert len(c.submitted) == 1 and len(out) == 1  # only the entry alert
+
+
+def alt_chain(underlying="SPY"):
+    s = f"{underlying}261211P00630000"
+    l = f"{underlying}261211P00625000"
+    return [oq(s, 630.0, 1.80, 1.84, -0.20, underlying), oq(l, 625.0, 0.90, 0.94, -0.12, underlying)]
+
+
+def test_scan_takes_second_trade_on_ticker_with_different_strikes(j, settings):
+    c, out = FakeClient(chains={"SPY": entry_chain()}), Outbox()
+    scan(j, settings, c, out)
+    c.chains["SPY"] = alt_chain()  # a later scan finds different strikes
+    scan(j, settings, c, out)
+    assert [r["decision"] for r in ideas(j)] == ["taken", "taken"]
+    assert [s["legs"][0]["symbol"] for s in c.submitted] == [SHORT, "SPY261211P00630000"]
+
+
+def test_scan_blocks_third_trade_on_ticker_without_alert(j, settings):
+    c, out = FakeClient(chains={"SPY": entry_chain()}), Outbox()
+    scan(j, settings, c, out)
+    c.chains["SPY"] = alt_chain()
+    scan(j, settings, c, out)
+    c.chains["SPY"] = [oq("SPY261211P00620000", 620.0, 1.80, 1.84, -0.20),
+                       oq("SPY261211P00615000", 615.0, 0.90, 0.94, -0.12)]
+    scan(j, settings, c, out)
+    assert json.loads(ideas(j)[2]["reasons_json"]) == ["ticker_limit"]
+    assert len(c.submitted) == 2 and len(out) == 2  # two entry alerts, no block alert
+
+
+def test_ticker_count_includes_broker_entry_orders_but_not_exit_orders(j, settings):
+    def order(oid, cid, short, long):
+        return {"id": oid, "client_order_id": cid, "status": "new",
+                "legs": [{"symbol": short}, {"symbol": long}]}
+    entries = [order("a", f"desk-v0.2-{j.salt}-1", "SPY261211P00600000", "SPY261211P00595000"),
+               order("b", f"desk-v0.2-{j.salt}-2", "SPY261211P00610000", "SPY261211P00605000")]
+    c = FakeClient(chains={"SPY": entry_chain()}, open_orders=entries)
+    scan(j, settings, c, Outbox())
+    assert json.loads(ideas(j)[0]["reasons_json"]) == ["ticker_limit"]
+    j2 = Journal(":memory:")
+    exits = [order("a", f"desk-v0.2-{j2.salt}-1-x1", "SPY261211P00600000", "SPY261211P00595000"),
+             order("b", f"desk-v0.2-{j2.salt}-2-x3", "SPY261211P00610000", "SPY261211P00605000")]
+    c2 = FakeClient(chains={"SPY": entry_chain()}, open_orders=exits)
+    scan(j2, settings, c2, Outbox())
+    assert ideas(j2)[0]["decision"] == "taken"
 
 
 def test_scan_submit_failure_keeps_idea_unpositioned(j, settings):
@@ -497,7 +542,7 @@ def test_scan_blocks_when_broker_holds_option_on_underlying(j, settings):
     j2 = Journal(":memory:")
     scan(j2, settings, c2, Outbox())
     r = ideas(j2)[0]
-    assert r["decision"] == "blocked" and json.loads(r["reasons_json"]) == ["duplicate_underlying"]
+    assert r["decision"] == "blocked" and json.loads(r["reasons_json"]) == ["strike_overlap"]
 
 
 def test_scan_blocks_when_positions_unreachable(j, settings):
@@ -505,7 +550,7 @@ def test_scan_blocks_when_positions_unreachable(j, settings):
     c.held = None
     scan(j, settings, c, Outbox())
     r = ideas(j)[0]
-    assert r["decision"] == "blocked" and "duplicate_underlying" in json.loads(r["reasons_json"])
+    assert r["decision"] == "blocked" and json.loads(r["reasons_json"]) == ["broker_unreachable"]
     assert c.submitted == []
 
 
@@ -795,14 +840,14 @@ def test_nightly_summary_survives_sync_and_reconcile_errors(j, settings, monkeyp
     assert {e["job"] for e in events(j, "job_error")} == {"nightly:sync", "nightly:reconcile"}
 
 
-def test_block_alert_sent_when_duplicate_plus_other_reason(j, settings):
+def test_block_alert_sent_when_routine_plus_other_reason(j, settings):
     iid = j.log_idea(None, underlying="IWM", decision="taken", reasons=[])
     p = j.add_pending(iid, "old")
     j.mark_open(p, 0.30, NOW)
     j.mark_closing(p, "oldx", "stop")
-    j.mark_closed(p, 1.10, NOW, -80.0)
+    j.mark_closed(p, 1.10, NOW, -1300.0)
     c, out = FakeClient(chains={"SPY": entry_chain()}, open_orders=None), Outbox()
     scan(j, settings, c, out)
     reasons = json.loads(ideas(j)[-1]["reasons_json"])
-    assert "duplicate_underlying" in reasons and "daily_loss_limit" in reasons
+    assert "broker_unreachable" in reasons and "daily_loss_limit" in reasons
     assert len(out) == 1 and "daily_loss_limit" in out[0]

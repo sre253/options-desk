@@ -5,6 +5,7 @@ module-level defaults are built lazily from Settings.
 """
 import json
 import logging
+import re
 import traceback
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -18,7 +19,7 @@ from desk import alerts
 from desk.broker.alpaca import AlpacaClient, parse_occ
 from desk.config import get_settings
 from desk.journal import Journal
-from desk.risk import check
+from desk.risk import ROUTINE, check
 from desk.rules import RULES_V0
 from desk.strategy.credit_spread import exit_reason, select_spread, trend
 from desk.sync import _TERMINAL_UNFILLED, reconcile, sync_orders
@@ -87,27 +88,57 @@ def _root(symbol: str) -> str | None:
         return None
 
 
-def _broker_has_underlying(orders, underlying: str) -> bool:
-    if orders is None:  # broker unreachable: assume the worst, block the entry
-        return True
-    for o in orders:
-        if not str(o.get("client_order_id") or "").startswith("desk-"):
+_EXIT_CID = re.compile(r"-x\d+$")
+
+
+def _order_symbols(o: dict) -> list[str]:
+    return [s for s in [leg.get("symbol") for leg in (o.get("legs") or [])] + [o.get("symbol")]
+            if s]
+
+
+def _ticker_book(underlying: str, journal, broker_orders, held) -> dict | None:
+    """What the desk already has on one underlying, from the journal and the broker.
+
+    Returns None when the broker is unreachable (block the entry). `positions` is the larger of
+    the journal's count and the broker's (desk entry orders still working + short legs held), so
+    a position the journal lost track of still counts. `strikes` holds every (right, strike) in
+    use on the underlying, so a second trade can be required to use different strikes."""
+    if broker_orders is None or held is None:
+        return None
+    mine = [p for p in journal.pending_positions() + journal.open_positions()
+            if p.get("underlying") == underlying]
+    symbols = {leg["symbol"] for p in mine for leg in json.loads(p.get("legs_json") or "[]")}
+    entries = 0
+    for o in broker_orders:
+        cid = str(o.get("client_order_id") or "")
+        syms = [s for s in _order_symbols(o) if _root(s) == underlying]
+        if not cid.startswith("desk-") or not syms:
             continue
-        symbols = [leg.get("symbol") for leg in (o.get("legs") or [])] + [o.get("symbol")]
-        if any(s and _root(s) == underlying for s in symbols):
-            return True
-    return False
+        symbols.update(syms)
+        if not _EXIT_CID.search(cid):
+            entries += 1
+    shorts = set()
+    for p in held:
+        sym = str(p.get("symbol") or "")
+        if _root(sym) != underlying:
+            continue
+        symbols.add(sym)
+        if float(p.get("qty") or 0) < 0:
+            shorts.add(sym)
+    strikes = set()
+    for sym in symbols:
+        try:
+            _, _, right, strike = parse_occ(sym)
+        except (ValueError, TypeError):
+            continue
+        strikes.add((right, round(strike, 4)))
+    return {"positions": max(len(mine), entries + len(shorts)),
+            "risk": round(sum(float(p.get("max_loss") or 0.0) for p in mine), 2),
+            "strikes": strikes}
 
 
-def _broker_holds_underlying(held, underlying: str) -> bool:
-    if held is None:  # broker unreachable: same safety rule as open_orders None
-        return True
-    return any(_root(str(p.get("symbol") or "")) == underlying for p in held)
-
-
-def _journal_has_underlying(journal, underlying: str) -> bool:
-    return any(p.get("underlying") == underlying
-               for p in journal.pending_positions() + journal.open_positions())
+def _overlaps(idea, strikes: set) -> bool:
+    return any((q.right, round(q.strike, 4)) in strikes for q in (idea.short, idea.long))
 
 
 def _scan_one(u: str, today: date, broker_orders, held, settings, client, journal,
@@ -133,21 +164,23 @@ def _scan_one(u: str, today: date, broker_orders, held, settings, client, journa
     if idea is None:
         return skipped(reason)
 
+    book = _ticker_book(u, journal, broker_orders, held)
     decision = check(
         idea,
         equity=journal.equity(settings.ACCOUNT_SIZE),
         peak_equity=journal.peak_equity(settings.ACCOUNT_SIZE),
         open_risk=journal.open_risk(),
         day_pnl=journal.day_pnl(today),
-        has_position_on_underlying=(_journal_has_underlying(journal, u)
-                                    or _broker_has_underlying(broker_orders, u)
-                                    or _broker_holds_underlying(held, u)),
+        ticker_positions=book["positions"] if book else 0,
+        ticker_risk=book["risk"] if book else 0.0,
+        strike_overlap=_overlaps(idea, book["strikes"]) if book else False,
         kill_switch_reset=settings.KILL_SWITCH_RESET,
     )
-    if not decision.allowed:
-        iid = journal.log_idea(idea, underlying=u, decision="blocked", reasons=decision.reasons)
-        if decision.reasons != ["duplicate_underlying"]:  # routine while a trade is on: no alert
-            send(alerts.format_block(u, decision.reasons, ver))
+    reasons = decision.reasons + ([] if book else ["broker_unreachable"])
+    if reasons:
+        iid = journal.log_idea(idea, underlying=u, decision="blocked", reasons=reasons)
+        if not set(reasons) <= ROUTINE:  # a full ticker is routine: logged, no alert
+            send(alerts.format_block(u, reasons, ver))
         return iid
 
     iid = journal.log_idea(idea, underlying=u, decision="taken", reasons=[])
