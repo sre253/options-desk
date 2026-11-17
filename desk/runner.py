@@ -15,7 +15,7 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.combining import OrTrigger
 from apscheduler.triggers.cron import CronTrigger
 
-from desk import alerts
+from desk import alerts, earnings
 from desk.broker.alpaca import AlpacaClient, parse_occ
 from desk.config import get_settings
 from desk.journal import Journal
@@ -142,7 +142,7 @@ def _overlaps(idea, strikes: set) -> bool:
 
 
 def _scan_one(u: str, today: date, broker_orders, held, settings, client, journal,
-              send) -> int:
+              send, report_days=()) -> int:
     ver = settings.RULES_VERSION
 
     def skipped(reason, idea=None):
@@ -208,7 +208,11 @@ def _scan_one(u: str, today: date, broker_orders, held, settings, client, journa
         order = found
     journal.update_idea(iid, decision="taken", reasons=[], order_id=order["id"])
     journal.add_pending(iid, order["id"])
-    send(alerts.format_entry(idea, iid))
+    report = earnings.next_inside(list(report_days), today, idea.short.expiry)
+    if report:
+        journal.log_event("earnings_play", {"idea_id": iid, "underlying": u,
+                                            "earnings": report.isoformat()})
+    send(alerts.format_entry(idea, iid, earnings=report))
     return iid
 
 
@@ -219,11 +223,12 @@ def scan_once(now: datetime, *, settings=None, client=None, journal=None, send=N
     today = now.astimezone(ET).date()
     broker_orders = client.open_orders()
     held = client.positions()
+    reports = earnings.load(settings.EARNINGS_CSV)
     ids: list[int] = []
     for u in settings.UNIVERSE:
         try:
             ids.append(_scan_one(u, today, broker_orders, held, settings, client, journal,
-                                 send))
+                                 send, reports.get(u, ())))
         except Exception as e:  # one bad underlying must not stop the others
             _record_error(journal, f"scan:{u}", e)
     return ids

@@ -85,3 +85,10 @@ def test_send_failure_never_logs_token(monkeypatch, caplog):
     with caplog.at_level("DEBUG"):
         assert alerts.send("hello", settings=s) is False
     assert "SECRETTOKEN" not in caplog.text
+
+
+def test_entry_alert_flags_earnings_play():
+    from datetime import date
+    text = alerts.format_entry(idea(), 42, earnings=date(2026, 12, 2))
+    assert "EARNINGS PLAY: reports 2026-12-02, before expiry" in text
+    assert "EARNINGS" not in alerts.format_entry(idea(), 42)

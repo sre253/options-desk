@@ -100,7 +100,8 @@ def j():
 
 @pytest.fixture
 def settings():
-    return Settings(_env_file=None, ALPACA_API_KEY="k", ALPACA_API_SECRET="s", UNIVERSE=["SPY"])
+    return Settings(_env_file=None, ALPACA_API_KEY="k", ALPACA_API_SECRET="s", UNIVERSE=["SPY"],
+                    EARNINGS_CSV="/nonexistent/earnings.csv")
 
 
 class Outbox(list):
@@ -853,3 +854,24 @@ def test_block_alert_sent_when_routine_plus_other_reason(j, settings):
     reasons = json.loads(ideas(j)[-1]["reasons_json"])
     assert "broker_unreachable" in reasons and "daily_loss_limit" in reasons
     assert len(out) == 1 and "daily_loss_limit" in out[0]
+
+
+def test_scan_tags_trade_held_through_earnings(j, settings, tmp_path):
+    csv = tmp_path / "e.csv"
+    csv.write_text("symbol,date\nSPY,2026-12-02\nQQQ,2026-11-20\n")
+    settings.EARNINGS_CSV = str(csv)
+    c, out = FakeClient(chains={"SPY": entry_chain()}), Outbox()
+    [iid] = scan(j, settings, c, out)
+    assert ideas(j)[0]["decision"] == "taken"  # tagged, not blocked
+    assert events(j, "earnings_play") == [{"idea_id": iid, "underlying": "SPY",
+                                           "earnings": "2026-12-02"}]
+    assert "EARNINGS PLAY: reports 2026-12-02" in out[0]
+
+
+def test_scan_without_earnings_inside_trade_is_untagged(j, settings, tmp_path):
+    csv = tmp_path / "e.csv"
+    csv.write_text("symbol,date\nSPY,2026-12-20\n")  # after the 12-11 expiry
+    settings.EARNINGS_CSV = str(csv)
+    c, out = FakeClient(chains={"SPY": entry_chain()}), Outbox()
+    scan(j, settings, c, out)
+    assert events(j, "earnings_play") == [] and "EARNINGS" not in out[0]

@@ -23,9 +23,11 @@ def _leg(action: str, symbol: str) -> str:
     return f"{action} {expiry.isoformat()} {strike:g}{'P' if right == 'put' else 'C'}"
 
 
-def format_entry(idea: SpreadIdea, idea_id: int) -> str:
+def format_entry(idea: SpreadIdea, idea_id: int, earnings=None) -> str:
+    flag = [f"EARNINGS PLAY: reports {earnings.isoformat()}, before expiry"] if earnings else []
     return "\n".join([
         f"ENTRY #{idea_id} {idea.underlying} {idea.strategy}",
+        *flag,
         _leg("SELL", idea.short.symbol),
         _leg("BUY", idea.long.symbol),
         "Qty 1",
