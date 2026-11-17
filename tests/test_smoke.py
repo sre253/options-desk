@@ -37,7 +37,7 @@ class FakeClient:
         exp = date.today() + timedelta(days=38)
         if underlying != "SPY":
             return []
-        return [_q(100, -0.20, 0.58, 0.62, exp), _q(99, -0.15, 0.23, 0.27, exp)]
+        return [_q(100, -0.20, 1.58, 1.62, exp), _q(95, -0.10, 0.63, 0.67, exp)]  # 5 wide
 
     def submit_spread(self, *a, **k):
         raise AssertionError("smoke must never submit")

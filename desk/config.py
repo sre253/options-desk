@@ -32,9 +32,13 @@ class Settings(BaseSettings):
     ALPACA_DATA_URL: str = "https://data.alpaca.markets"
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
-    ACCOUNT_SIZE: float = 500.0
-    RULES_VERSION: str = "v0.1"
-    UNIVERSE: list[str] = ["SPY", "QQQ", "IWM"]
+    ACCOUNT_SIZE: float = 25000.0  # v0.2: notional book the % limits size against
+    RULES_VERSION: str = "v0.2"
+    UNIVERSE: list[str] = ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XLF", "AAPL", "MSFT",
+                           "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "AVGO", "NFLX",
+                           "PLTR", "COIN", "MSTR"]
+    # symbol,date CSV (scripts/fetch_earnings.py). Used only to tag earnings plays; missing = no tags.
+    EARNINGS_CSV: str = "data/earnings.csv"
     DB_PATH: str = "desk.db"
     KILL_SWITCH_RESET: bool = False
 

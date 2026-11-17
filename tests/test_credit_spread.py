@@ -1,8 +1,11 @@
 from datetime import date, timedelta
 
 from desk.models import OptionQuote
-from desk.rules import RULES_V0
+from desk import rules
 from desk.strategy.credit_spread import exit_reason, select_spread, trend
+
+# Selection logic is exercised on the v0.1 1-wide shape; v0.2's values are pinned in test_rules.
+RULES_V0 = {**rules.RULES_V0, "width": 1.0, "min_credit": 0.25, "dont_chase": 0.03}
 
 TODAY = date(2026, 11, 3)
 EXP38 = TODAY + timedelta(days=38)

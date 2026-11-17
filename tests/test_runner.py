@@ -14,6 +14,7 @@ NOW = datetime(2026, 11, 3, 10, 15, tzinfo=ET)
 EXP = date(2026, 12, 11)
 SHORT = "SPY261211P00640000"
 LONG = "SPY261211P00639000"
+LONG5 = "SPY261211P00635000"  # v0.2 entries are 5 wide
 
 
 def oq(symbol, strike, bid, ask, delta, underlying="SPY"):
@@ -23,8 +24,8 @@ def oq(symbol, strike, bid, ask, delta, underlying="SPY"):
 
 def entry_chain(underlying="SPY"):
     s = f"{underlying}261211P00640000"
-    l = f"{underlying}261211P00639000"
-    return [oq(s, 640.0, 0.80, 0.84, -0.20, underlying), oq(l, 639.0, 0.50, 0.54, -0.17, underlying)]
+    l = f"{underlying}261211P00635000"
+    return [oq(s, 640.0, 1.80, 1.84, -0.20, underlying), oq(l, 635.0, 0.90, 0.94, -0.12, underlying)]
 
 
 class FakeClient:
@@ -141,10 +142,10 @@ def test_scan_takes_allowed_idea(j, settings):
     [row] = ideas(j)
     assert row["decision"] == "taken" and row["entry_order_id"] == "ord1"
     [sub] = c.submitted
-    assert sub["cid"] == f"desk-v0.1-{j.salt}-{ids[0]}" and sub["limit"] == 0.29 and sub["is_credit"] is True
+    assert sub["cid"] == f"desk-v0.2-{j.salt}-{ids[0]}" and sub["limit"] == 0.89 and sub["is_credit"] is True
     assert sub["legs"] == [
         {"symbol": SHORT, "side": "sell", "ratio_qty": "1", "position_intent": "sell_to_open"},
-        {"symbol": LONG, "side": "buy", "ratio_qty": "1", "position_intent": "buy_to_open"}]
+        {"symbol": LONG5, "side": "buy", "ratio_qty": "1", "position_intent": "buy_to_open"}]
     [p] = positions(j)
     assert p["status"] == "pending" and p["entry_order_id"] == "ord1" and p["idea_id"] == ids[0]
     assert len(out) == 1 and "SELL 2026-12-11 640P" in out[0]
@@ -177,12 +178,12 @@ def test_scan_skips_when_chain_unavailable(j, settings):
 
 
 def test_scan_logs_blocked_idea_and_sends_no_order(j, settings):
-    # Realised loss today of $80 trips the daily loss limit.
+    # Realised loss today of $1,300 trips the 5%-of-equity daily loss limit ($25k book).
     iid = j.log_idea(None, underlying="IWM", decision="taken", reasons=[])
     p = j.add_pending(iid, "old")
     j.mark_open(p, 0.30, NOW)
     j.mark_closing(p, "oldx", "stop")
-    j.mark_closed(p, 1.10, NOW, -80.0)
+    j.mark_closed(p, 1.10, NOW, -1300.0)
     c, out = FakeClient(chains={"SPY": entry_chain()}), Outbox()
     ids = scan(j, settings, c, out)
     row = ideas(j)[-1]
@@ -193,7 +194,7 @@ def test_scan_logs_blocked_idea_and_sends_no_order(j, settings):
 
 
 def test_scan_skips_underlying_with_open_broker_order(j, settings):
-    order = {"id": "b7", "client_order_id": f"desk-v0.1-{j.salt}-7", "status": "new", "order_class": "mleg",
+    order = {"id": "b7", "client_order_id": f"desk-v0.2-{j.salt}-7", "status": "new", "order_class": "mleg",
              "symbol": "", "legs": [{"symbol": SHORT, "side": "sell"},
                                     {"symbol": LONG, "side": "buy"}]}
     c, out = FakeClient(chains={"SPY": entry_chain()}, open_orders=[order]), Outbox()
@@ -206,7 +207,7 @@ def test_scan_skips_underlying_with_open_broker_order(j, settings):
 
 def test_scan_ignores_non_desk_and_other_underlying_orders(j, settings):
     orders = [{"id": "a", "client_order_id": "manual-1", "legs": [{"symbol": SHORT}]},
-              {"id": "b", "client_order_id": f"desk-v0.1-{j.salt}-3", "legs": [{"symbol": "QQQ261211P00500000"}]}]
+              {"id": "b", "client_order_id": f"desk-v0.2-{j.salt}-3", "legs": [{"symbol": "QQQ261211P00500000"}]}]
     c = FakeClient(chains={"SPY": entry_chain()}, open_orders=orders)
     scan(j, settings, c, Outbox())
     assert ideas(j)[0]["decision"] == "taken"
@@ -259,7 +260,7 @@ def test_manage_places_stop_exit(j, settings):
     manage(j, settings, c, out)
     [sub] = c.submitted
     assert sub["limit"] == 0.63 and sub["is_credit"] is False
-    assert sub["cid"] == f"desk-v0.1-{j.salt}-{iid}-x1"
+    assert sub["cid"] == f"desk-v0.2-{j.salt}-{iid}-x1"
     assert sub["legs"] == [
         {"symbol": SHORT, "side": "buy", "ratio_qty": "1", "position_intent": "buy_to_close"},
         {"symbol": LONG, "side": "sell", "ratio_qty": "1", "position_intent": "sell_to_close"}]
@@ -301,16 +302,16 @@ def test_manage_exit_submit_failure_retries_with_new_id(j, settings):
     assert positions(j)[0]["status"] == "open"
     assert len(out) == 1 and "exit submit failed" in out[0] and f"#{iid} SPY" in out[0]
     manage(j, settings, c, out)
-    assert [s["cid"] for s in c.submitted] == [f"desk-v0.1-{j.salt}-{iid}-x1",
-                                               f"desk-v0.1-{j.salt}-{iid}-x2"]
+    assert [s["cid"] for s in c.submitted] == [f"desk-v0.2-{j.salt}-{iid}-x1",
+                                               f"desk-v0.2-{j.salt}-{iid}-x2"]
     assert len(out) == 1  # same ET day: no repeat
 
 
 def test_manage_adopts_existing_exit_order_instead_of_duplicating(j, settings):
     iid, p = open_position(j)
-    j.log_event("exit_submit", {"pos_id": p, "client_order_id": f"desk-v0.1-{j.salt}-{iid}-x1",
+    j.log_event("exit_submit", {"pos_id": p, "client_order_id": f"desk-v0.2-{j.salt}-{iid}-x1",
                                 "limit": 0.63, "reason": "stop"})
-    existing = {"id": "xo", "client_order_id": f"desk-v0.1-{j.salt}-{iid}-x1", "status": "new",
+    existing = {"id": "xo", "client_order_id": f"desk-v0.2-{j.salt}-{iid}-x1", "status": "new",
                 "legs": [{"symbol": SHORT}, {"symbol": LONG}]}
     c = FakeClient(chains=quotes(0.80, 0.84, 0.18, 0.22), orders={"xo": existing})
     manage(j, settings, c, Outbox())
@@ -337,7 +338,7 @@ def test_manage_stale_exit_cancels_and_resubmits_capped(j, settings):
     assert c.cancelled == ["x1"]
     [sub] = c.submitted
     assert sub["limit"] == 0.64 and sub["is_credit"] is False
-    assert sub["cid"] == f"desk-v0.1-{j.salt}-{iid}-x1"
+    assert sub["cid"] == f"desk-v0.2-{j.salt}-{iid}-x1"
     row = positions(j)[0]
     assert row["status"] == "closing" and row["exit_order_id"] == "ord1"
     assert row["exit_reason"] == "stop"
@@ -456,10 +457,10 @@ def events(j, kind):
 
 def test_scan_entry_reply_lost_but_order_at_broker(j, settings):
     c, out = FakeClient(chains={"SPY": entry_chain()}, submit_result=None), Outbox()
-    cid = f"desk-v0.1-{j.salt}-1"
+    cid = f"desk-v0.2-{j.salt}-1"
     c.by_cid[cid] = {"id": "late", "status": "accepted", "client_order_id": cid}
     [iid] = scan(j, settings, c, out)
-    assert c.lookups == [f"desk-v0.1-{j.salt}-{iid}"]
+    assert c.lookups == [f"desk-v0.2-{j.salt}-{iid}"]
     row = ideas(j)[0]
     assert row["decision"] == "taken" and row["entry_order_id"] == "late"
     assert json.loads(row["reasons_json"]) == []
@@ -470,7 +471,7 @@ def test_scan_entry_reply_lost_but_order_at_broker(j, settings):
 
 def test_scan_entry_reply_lost_order_rejected_is_submit_failed(j, settings):
     c = FakeClient(chains={"SPY": entry_chain()}, submit_result=None)
-    cid = f"desk-v0.1-{j.salt}-1"
+    cid = f"desk-v0.2-{j.salt}-1"
     c.by_cid[cid] = {"id": "r", "status": "rejected", "client_order_id": cid}
     scan(j, settings, c, Outbox())
     assert json.loads(ideas(j)[0]["reasons_json"]) == ["submit_failed"] and positions(j) == []
@@ -513,7 +514,7 @@ def test_manage_recovers_lost_exit_reply_then_sync_closes(j, settings):
     c, out = FakeClient(chains=quotes(0.80, 0.84, 0.18, 0.22), submit_result=None), Outbox()
     manage(j, settings, c, out)  # exit x1 submitted, reply lost
     assert positions(j)[0]["status"] == "open" and len(c.submitted) == 1
-    c.orders["xo"] = {"id": "xo", "status": "filled", "client_order_id": f"desk-v0.1-{j.salt}-{iid}-x1",
+    c.orders["xo"] = {"id": "xo", "status": "filled", "client_order_id": f"desk-v0.2-{j.salt}-{iid}-x1",
                       "filled_avg_price": "0.63", "filled_at": "2026-11-03T15:20:00Z"}
     manage(j, settings, c, out)
     assert len(c.submitted) == 1  # no second exit
@@ -550,10 +551,10 @@ def test_manage_terminal_prior_attempt_allows_new_exit(j, settings):
     iid, p = open_position(j)
     c = FakeClient(chains=quotes(0.80, 0.84, 0.18, 0.22), submit_result=None)
     manage(j, settings, c, Outbox())
-    c.by_cid[f"desk-v0.1-{j.salt}-{iid}-x1"] = {"id": "dead", "status": "canceled"}
+    c.by_cid[f"desk-v0.2-{j.salt}-{iid}-x1"] = {"id": "dead", "status": "canceled"}
     c.submit_result = "auto"
     manage(j, settings, c, Outbox())
-    assert [s["cid"] for s in c.submitted] == [f"desk-v0.1-{j.salt}-{iid}-x1", f"desk-v0.1-{j.salt}-{iid}-x2"]
+    assert [s["cid"] for s in c.submitted] == [f"desk-v0.2-{j.salt}-{iid}-x1", f"desk-v0.2-{j.salt}-{iid}-x2"]
     assert positions(j)[0]["status"] == "closing"
 
 
@@ -650,7 +651,7 @@ def test_exit_ladder_climbs_across_async_cancels_until_natural_cap(j, settings):
     assert [s["cid"][-2:] for s in c.submitted] == ["x1", "x2", "x3", "x4", "x5"]
     # Confirmed-dead attempts are recorded and looked up only once.
     for n in range(1, 5):
-        assert c.lookups.count(f"desk-v0.1-{j.salt}-{iid}-x{n}") == 1
+        assert c.lookups.count(f"desk-v0.2-{j.salt}-{iid}-x{n}") == 1
     assert len(events(j, "exit_attempt_dead")) == 4
     # One full exit alert for the episode, short reprice lines afterwards.
     assert len(out) == 5 and out[0].startswith("EXIT") and "$0.74" in out[0]

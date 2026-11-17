@@ -16,9 +16,12 @@ def test_settings_defaults(monkeypatch):
     monkeypatch.setenv("ALPACA_API_KEY", "k")
     monkeypatch.setenv("ALPACA_API_SECRET", "s")
     s = Settings(_env_file=None)
-    assert s.ACCOUNT_SIZE == 500.0
-    assert s.RULES_VERSION == "v0.1"
-    assert s.UNIVERSE == ["SPY", "QQQ", "IWM"]
+    assert s.ACCOUNT_SIZE == 25000.0
+    assert s.RULES_VERSION == "v0.2"
+    assert s.UNIVERSE == ["SPY", "QQQ", "IWM", "DIA", "GLD", "TLT", "XLF", "AAPL", "MSFT",
+                          "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "AVGO", "NFLX",
+                          "PLTR", "COIN", "MSTR"]
+    assert s.EARNINGS_CSV == "data/earnings.csv"
     assert "paper-api" in s.ALPACA_TRADING_URL
 
 
