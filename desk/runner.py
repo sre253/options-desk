@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 
 ET = ZoneInfo("America/New_York")
 STALE_EXIT = timedelta(minutes=10)
+STALE_ENTRY = timedelta(minutes=10)
 EXIT_CONCESSION = 0.01
 REPRICE_STEP = 0.02
 QUOTE_SPREAD_ABS = 0.15   # a leg wider than max(abs, frac x mid) is not trusted for stop/TP
@@ -232,6 +233,78 @@ def scan_once(now: datetime, *, settings=None, client=None, journal=None, send=N
         except Exception as e:  # one bad underlying must not stop the others
             _record_error(journal, f"scan:{u}", e)
     return ids
+
+
+# ---------------- entry ladder (v0.2) ----------------
+
+def _open_legs(pos: dict) -> list[dict]:
+    short_sym, long_sym = _legs(pos)
+    return [
+        {"symbol": short_sym, "side": "sell", "ratio_qty": "1", "position_intent": "sell_to_open"},
+        {"symbol": long_sym, "side": "buy", "ratio_qty": "1", "position_intent": "buy_to_open"},
+    ]
+
+
+def _drop_entry(pos, why: str, journal, send) -> None:
+    journal.mark_cancelled(pos["id"])
+    send(f"#{pos['idea_id']} {pos.get('underlying')} entry {why} — the bot is not managing "
+         f"this; check the broker")
+
+
+def _resubmit_entry(pos, limit: float, settings, client, journal, send) -> None:
+    n = len(journal.events_of("entry_resubmit", pos_id=pos["id"])) + 1
+    cid = f"desk-{settings.RULES_VERSION}-{journal.salt}-{pos['idea_id']}-e{n}"
+    # Logged BEFORE submitting so a lost reply can be looked up by client id.
+    journal.log_event("entry_resubmit", {"pos_id": pos["id"], "client_order_id": cid,
+                                         "limit": limit})
+    order = client.submit_spread(_open_legs(pos), limit, True, cid)
+    if not isinstance(order, dict) or not order.get("id"):
+        found = client.get_order_by_client_id(cid)
+        if not found or not found.get("id") or found.get("status") in _TERMINAL_UNFILLED:
+            # Unknown (None) is treated like not-found: a paper entry is dropped rather than
+            # risk a duplicate; nightly reconcile reports it if it did reach the broker.
+            _drop_entry(pos, f"reprice failed (client id {cid})", journal, send)
+            return
+        order = found
+    journal.update_entry_order(pos["id"], order["id"])
+
+
+def _ladder_entry(pos, now: datetime, settings, client, journal, send) -> None:
+    oid = pos["entry_order_id"]
+    order = client.get_order(oid)
+    if not order:
+        return
+    st = order.get("status")
+    if st == "filled":
+        return  # sync_orders opens it
+    today = now.astimezone(ET).date().isoformat()
+    ours = journal.events_of("entry_reprice_cancel", order_id=oid)
+    if st in _TERMINAL_UNFILLED:
+        if not ours:
+            return  # expired/rejected at the broker: sync_orders cancels it
+        if ours[-1].get("day") != today:  # never carry a ladder into a new session
+            _drop_entry(pos, "EXPIRED/CANCELLED unfilled (reprice left over from a prior day)",
+                        journal, send)
+            return
+        _resubmit_entry(pos, float(ours[-1]["next_limit"]), settings, client, journal, send)
+        return
+    if ours:
+        return  # our cancel is in flight; resubmitted once the broker confirms
+    ts = order.get("submitted_at") or order.get("created_at")
+    if not ts or now - datetime.fromisoformat(ts.replace("Z", "+00:00")) <= STALE_ENTRY:
+        return
+    current = abs(float(order["limit_price"]))
+    floor = float(pos.get("dont_chase_price") or current)
+    if round(current, 2) <= round(floor, 2):
+        return  # at the don't-chase price: leave it working until it fills or expires
+    nxt = round(max(current - RULES_V0["entry_step"], floor), 2)
+    journal.log_event("entry_reprice_cancel", {"pos_id": pos["id"], "order_id": oid,
+                                               "next_limit": nxt, "day": today})
+    if not client.cancel_order(oid):
+        journal.log_event("cancel_failed", {"pos_id": pos["id"], "order_id": oid})
+    after = client.get_order(oid)
+    if after and after.get("status") in _TERMINAL_UNFILLED:
+        _resubmit_entry(pos, nxt, settings, client, journal, send)
 
 
 # ---------------- manage ----------------
@@ -510,6 +583,11 @@ def manage_once(now: datetime, *, settings=None, client=None, journal=None, send
         return
     today = now.astimezone(ET).date()
     _sync_and_alert(journal, client, send, "manage:sync")  # exits must still be managed
+    for pos in journal.pending_positions():
+        try:
+            _ladder_entry(pos, now, settings, client, journal, send)
+        except Exception as e:
+            _record_error(journal, f"entry_ladder:{pos['id']}", e)
     opens = [p for p in journal.open_positions() if p["status"] == "open"]
     for pos in opens:
         try:

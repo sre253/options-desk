@@ -30,6 +30,8 @@ def sync_orders(journal, client) -> list[str]:
                 journal.mark_open(pos["id"], price, ts)
                 events.append(f"filled:{pos['id']}")
             elif st in _TERMINAL_UNFILLED:
+                if journal.events_of("entry_reprice_cancel", order_id=pos["entry_order_id"]):
+                    continue  # the desk cancelled it to reprice: the entry ladder resubmits
                 journal.mark_cancelled(pos["id"])
                 events.append(f"cancelled:{pos['id']}")
         except (KeyError, ValueError, TypeError) as e:

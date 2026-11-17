@@ -168,6 +168,14 @@ class Journal:
             raise ValueError(f"revert_to_open requires closing, got {row['status'] if row else None}")
         self._transition(pos_id, "open", exit_order_id=None, exit_reason=None)
 
+    def update_entry_order(self, pos_id: int, order_id: str) -> None:
+        """Entry repriced: the pending position now waits on the replacement order."""
+        row = self.conn.execute("select status from positions where id=?", (pos_id,)).fetchone()
+        if row is None or row["status"] != "pending":
+            raise ValueError(f"update_entry_order requires pending, got {row['status'] if row else None}")
+        self.conn.execute("update positions set entry_order_id=? where id=?", (order_id, pos_id))
+        self.conn.commit()
+
     def mark_cancelled(self, pos_id: int) -> None:
         self._transition(pos_id, "cancelled")
 
@@ -179,7 +187,8 @@ class Journal:
         marks = ",".join("?" * len(statuses))
         rows = self.conn.execute(
             f"select p.*, i.underlying as underlying, i.legs_json as legs_json,"
-            f" i.max_loss as max_loss, i.credit_mid as credit_mid"
+            f" i.max_loss as max_loss, i.credit_mid as credit_mid,"
+            f" i.dont_chase_price as dont_chase_price"
             f" from positions p left join ideas i on i.id = p.idea_id"
             f" where p.status in ({marks}) order by p.id",
             statuses,

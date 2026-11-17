@@ -875,3 +875,96 @@ def test_scan_without_earnings_inside_trade_is_untagged(j, settings, tmp_path):
     c, out = FakeClient(chains={"SPY": entry_chain()}), Outbox()
     scan(j, settings, c, out)
     assert events(j, "earnings_play") == [] and "EARNINGS" not in out[0]
+
+
+# ---------------- entry ladder (v0.2) ----------------
+
+def pending_entry(j, settings):
+    """Scan places SPY 640/635 at 0.89 credit (mid 0.90, don't chase below 0.85)."""
+    c, out = FakeClient(chains={"SPY": entry_chain()}), Outbox()
+    [iid] = scan(j, settings, c, out)
+    out.clear()
+    return iid, c, out
+
+
+def later(minutes):
+    return NOW + timedelta(minutes=minutes)
+
+
+def test_stale_entry_is_repriced_two_cents_lower(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    c.cancel_sets["ord1"] = "canceled"
+    manage(j, settings, c, out, now=later(11))
+    assert c.cancelled == ["ord1"]
+    sub = c.submitted[-1]
+    assert sub["limit"] == 0.87 and sub["is_credit"] is True
+    assert sub["cid"] == f"desk-v0.2-{j.salt}-{iid}-e1"
+    assert [leg["position_intent"] for leg in sub["legs"]] == ["sell_to_open", "buy_to_open"]
+    [p] = positions(j)
+    assert p["status"] == "pending" and p["entry_order_id"] == "ord2"
+    assert out == []  # rungs are not alerted; the fill is
+
+
+def test_fresh_entry_is_left_working(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    manage(j, settings, c, out, now=later(9))
+    assert c.cancelled == [] and len(c.submitted) == 1
+
+
+def test_entry_ladder_stops_at_dont_chase(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    c.orders["ord1"]["limit_price"] = "-0.86"
+    c.cancel_sets["ord1"] = "canceled"
+    manage(j, settings, c, out, now=later(11))
+    assert c.submitted[-1]["limit"] == 0.85  # clipped to the floor, not 0.84
+    c.orders["ord2"]["submitted_at"] = NOW.isoformat()
+    manage(j, settings, c, out, now=later(22))
+    assert c.cancelled == ["ord1"] and len(c.submitted) == 2  # at the floor: left working
+
+
+def test_entry_cancel_unconfirmed_resubmits_next_cycle_without_cancelling_position(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    manage(j, settings, c, out, now=later(11))  # cancel sent, broker still shows "new"
+    assert len(c.submitted) == 1 and positions(j)[0]["status"] == "pending"
+    c.orders["ord1"]["status"] = "canceled"
+    manage(j, settings, c, out, now=later(16))
+    assert positions(j)[0]["status"] == "pending"  # sync left it to the ladder
+    assert c.submitted[-1]["limit"] == 0.87 and positions(j)[0]["entry_order_id"] == "ord2"
+
+
+def test_entry_expired_by_broker_is_still_cancelled(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    c.orders["ord1"]["status"] = "expired"
+    manage(j, settings, c, out, now=later(11))
+    assert positions(j)[0]["status"] == "cancelled" and len(c.submitted) == 1
+    assert any("EXPIRED/CANCELLED" in m for m in out)
+
+
+def test_entry_reprice_left_over_from_yesterday_is_dropped(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    manage(j, settings, c, out, now=later(11))  # cancel unconfirmed
+    c.orders["ord1"]["status"] = "canceled"
+    manage(j, settings, c, out, now=NOW + timedelta(days=1))
+    assert positions(j)[0]["status"] == "cancelled" and len(c.submitted) == 1
+    assert any("EXPIRED/CANCELLED" in m for m in out)
+
+
+def test_entry_resubmit_lost_and_not_at_broker_cancels_position(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    c.cancel_sets["ord1"] = "canceled"
+    c.submit_result = None
+    manage(j, settings, c, out, now=later(11))
+    assert positions(j)[0]["status"] == "cancelled"
+    assert c.lookups[-1] == f"desk-v0.2-{j.salt}-{iid}-e1"
+    assert len(out) == 1 and "reprice failed" in out[0]
+
+
+def test_entry_resubmit_reply_lost_but_order_at_broker_is_adopted(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    c.cancel_sets["ord1"] = "canceled"
+    c.submit_result = None
+    cid = f"desk-v0.2-{j.salt}-{iid}-e1"
+    c.by_cid[cid] = {"id": "late", "status": "new", "client_order_id": cid}
+    manage(j, settings, c, out, now=later(11))
+    [p] = positions(j)
+    assert p["status"] == "pending" and p["entry_order_id"] == "late" and out == []
