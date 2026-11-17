@@ -260,13 +260,37 @@ def _resubmit_entry(pos, limit: float, settings, client, journal, send) -> None:
     order = client.submit_spread(_open_legs(pos), limit, True, cid)
     if not isinstance(order, dict) or not order.get("id"):
         found = client.get_order_by_client_id(cid)
-        if not found or not found.get("id") or found.get("status") in _TERMINAL_UNFILLED:
-            # Unknown (None) is treated like not-found: a paper entry is dropped rather than
-            # risk a duplicate; nightly reconcile reports it if it did reach the broker.
+        if found is None:
+            # Unknown: the order may be live. Stay pending and look it up again next cycle
+            # before anything new is sent (the old order is already cancelled).
+            journal.log_event("entry_resubmit_unknown", {"pos_id": pos["id"],
+                                                         "client_order_id": cid, "limit": limit})
+            return
+        if not found.get("id") or found.get("status") in _TERMINAL_UNFILLED:
             _drop_entry(pos, f"reprice failed (client id {cid})", journal, send)
             return
         order = found
-    journal.update_entry_order(pos["id"], order["id"])
+    journal.update_entry_order(pos["id"], order["id"], limit, _width(pos))
+
+
+def _resolve_unknown_resubmits(pos, client, journal) -> str:
+    """Settle reprice orders whose submit reply was lost. Returns "wait" (still unknown),
+    "adopted" (one is live: the position now tracks it) or "clear" (none reached the broker)."""
+    done = {e["client_order_id"] for e in journal.events_of("entry_resubmit_resolved",
+                                                             pos_id=pos["id"])}
+    for ev in journal.events_of("entry_resubmit_unknown", pos_id=pos["id"]):
+        cid = ev["client_order_id"]
+        if cid in done:
+            continue
+        o = client.get_order_by_client_id(cid)
+        if o is None:
+            return "wait"
+        journal.log_event("entry_resubmit_resolved", {"pos_id": pos["id"], "client_order_id": cid,
+                                                      "status": o.get("status")})
+        if o.get("id") and o.get("status") not in _TERMINAL_UNFILLED:
+            journal.update_entry_order(pos["id"], o["id"], float(ev["limit"]), _width(pos))
+            return "adopted"
+    return "clear"
 
 
 def _ladder_entry(pos, now: datetime, settings, client, journal, send) -> None:
@@ -286,6 +310,8 @@ def _ladder_entry(pos, now: datetime, settings, client, journal, send) -> None:
             _drop_entry(pos, "EXPIRED/CANCELLED unfilled (reprice left over from a prior day)",
                         journal, send)
             return
+        if _resolve_unknown_resubmits(pos, client, journal) != "clear":
+            return
         _resubmit_entry(pos, float(ours[-1]["next_limit"]), settings, client, journal, send)
         return
     if ours:
@@ -298,10 +324,13 @@ def _ladder_entry(pos, now: datetime, settings, client, journal, send) -> None:
     if round(current, 2) <= round(floor, 2):
         return  # at the don't-chase price: leave it working until it fills or expires
     nxt = round(max(current - RULES_V0["entry_step"], floor), 2)
+    if not client.cancel_order(oid):
+        # Not recorded as ours, so the next cycle tries again. (If the cancel did land anyway,
+        # sync_orders treats it as a broker cancel and drops the entry: safe.)
+        journal.log_event("cancel_failed", {"pos_id": pos["id"], "order_id": oid})
+        return
     journal.log_event("entry_reprice_cancel", {"pos_id": pos["id"], "order_id": oid,
                                                "next_limit": nxt, "day": today})
-    if not client.cancel_order(oid):
-        journal.log_event("cancel_failed", {"pos_id": pos["id"], "order_id": oid})
     after = client.get_order(oid)
     if after and after.get("status") in _TERMINAL_UNFILLED:
         _resubmit_entry(pos, nxt, settings, client, journal, send)

@@ -76,6 +76,8 @@ class FakeClient:
 
     def cancel_order(self, order_id):
         self.cancelled.append(order_id)
+        if not getattr(self, "cancel_ok", True):
+            return False
         if order_id in self.cancel_sets:
             self.orders[order_id]["status"] = self.cancel_sets[order_id]
         return True
@@ -1112,3 +1114,53 @@ def test_take_profit_after_abandon_starts_a_fresh_ladder(j, settings):
     manage(j, settings, c, out, now=later(5))
     manage(j, settings, c, out, now=later(10))
     assert c.submitted[-1]["limit"] == 0.15  # mid + 1c, not straight back to the 0.18 cap
+
+
+# ---------------- review fixes: entry ladder ----------------
+
+def test_entry_resubmit_lookup_unknown_keeps_pending_then_adopts(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    c.cancel_sets["ord1"] = "canceled"
+    c.submit_result = None
+    c.lookup_down = True
+    manage(j, settings, c, out, now=later(11))
+    assert positions(j)[0]["status"] == "pending" and out == []  # unknown: wait, don't drop
+    cid = f"desk-v0.2-{j.salt}-{iid}-e1"
+    c.lookup_down = False
+    c.by_cid[cid] = {"id": "late", "status": "new", "client_order_id": cid}
+    manage(j, settings, c, out, now=later(16))
+    [p] = positions(j)
+    assert p["status"] == "pending" and p["entry_order_id"] == "late"
+    assert len(c.submitted) == 2  # no third order
+
+
+def test_entry_resubmit_lookup_unknown_then_not_found_submits_next_id(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    c.cancel_sets["ord1"] = "canceled"
+    c.submit_result = None
+    c.lookup_down = True
+    manage(j, settings, c, out, now=later(11))
+    c.lookup_down = False
+    c.submit_result = "auto"
+    manage(j, settings, c, out, now=later(16))  # e1 is a 404: safe to send e2
+    assert c.submitted[-1]["cid"] == f"desk-v0.2-{j.salt}-{iid}-e2"
+    assert positions(j)[0]["status"] == "pending"
+
+
+def test_failed_entry_cancel_is_retried_next_cycle(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    c.cancel_ok = False
+    manage(j, settings, c, out, now=later(11))
+    assert len(c.submitted) == 1
+    c.cancel_ok = True
+    c.cancel_sets["ord1"] = "canceled"
+    manage(j, settings, c, out, now=later(16))
+    assert c.cancelled == ["ord1", "ord1"] and c.submitted[-1]["limit"] == 0.87
+
+
+def test_entry_reprice_updates_recorded_risk(j, settings):
+    iid, c, out = pending_entry(j, settings)
+    assert j.open_risk() == 411.0  # (5 - 0.89) x 100
+    c.cancel_sets["ord1"] = "canceled"
+    manage(j, settings, c, out, now=later(11))
+    assert j.open_risk() == 413.0  # (5 - 0.87) x 100

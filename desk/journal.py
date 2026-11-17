@@ -168,12 +168,20 @@ class Journal:
             raise ValueError(f"revert_to_open requires closing, got {row['status'] if row else None}")
         self._transition(pos_id, "open", exit_order_id=None, exit_reason=None)
 
-    def update_entry_order(self, pos_id: int, order_id: str) -> None:
-        """Entry repriced: the pending position now waits on the replacement order."""
-        row = self.conn.execute("select status from positions where id=?", (pos_id,)).fetchone()
+    def update_entry_order(self, pos_id: int, order_id: str, limit: float | None = None,
+                           width: float | None = None) -> None:
+        """Entry repriced: the pending position now waits on the replacement order. With the new
+        credit limit and spread width, the idea's limit / max loss / max gain follow it, so open
+        and per-ticker risk count the lower credit."""
+        row = self.conn.execute("select status, idea_id from positions where id=?",
+                                (pos_id,)).fetchone()
         if row is None or row["status"] != "pending":
             raise ValueError(f"update_entry_order requires pending, got {row['status'] if row else None}")
         self.conn.execute("update positions set entry_order_id=? where id=?", (order_id, pos_id))
+        if limit is not None and width is not None:
+            self.conn.execute(
+                "update ideas set limit_price=?, max_loss=?, max_gain=? where id=?",
+                (limit, round((width - limit) * 100, 2), round(limit * 100, 2), row["idea_id"]))
         self.conn.commit()
 
     def mark_cancelled(self, pos_id: int) -> None:
