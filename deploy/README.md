@@ -122,6 +122,32 @@ sudo systemctl restart options-desk
 
 Setting `KILL_SWITCH_RESET` back to `false` also needs another `sudo systemctl restart options-desk`.
 
+## Upgrading to rules v0.2 (2026-11-17)
+
+v0.2 trades $5-wide spreads on 20 tickers, sized against a $25k book, so the old v0.1 values in
+`/opt/options-desk/.env` MUST be changed or they override the new defaults (a $500 book blocks
+every $5 spread). Edit `.env` and set:
+
+```
+ACCOUNT_SIZE=25000
+RULES_VERSION=v0.2
+UNIVERSE=SPY,QQQ,IWM,DIA,GLD,TLT,XLF,AAPL,MSFT,NVDA,AMZN,META,GOOGL,TSLA,AMD,AVGO,NFLX,PLTR,COIN,MSTR
+EARNINGS_CSV=/opt/options-desk/data/earnings.csv
+```
+
+Earnings dates (used only to tag "EARNINGS PLAY" entries, never to block) come from yfinance.
+Install it once into the service venv and refresh the file weekly:
+
+```
+sudo -u optionsdesk /opt/options-desk/venv/bin/pip install "yfinance>=0.2.40"
+cd /opt/options-desk && sudo -u optionsdesk /opt/options-desk/venv/bin/python scripts/fetch_earnings.py \
+  --symbols AAPL,MSFT,NVDA,AMZN,META,GOOGL,TSLA,AMD,AVGO,NFLX,PLTR,COIN,MSTR \
+  --out /opt/options-desk/data/earnings.csv
+```
+
+(e.g. a Sunday cron entry for the `optionsdesk` user running the second command). Then follow
+"Updating" below and run the smoke test before relying on it.
+
 ## Updating
 
 ```
