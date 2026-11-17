@@ -565,10 +565,9 @@ def build_scheduler(scan_job, manage_job, nightly_job) -> BlockingScheduler:
     sched = BlockingScheduler(timezone=ET, executors={"default": ThreadPoolExecutor(1)})
     opts = {"coalesce": True, "max_instances": 1, "misfire_grace_time": 300}
     days = "mon-fri"
-    sched.add_job(scan_job, OrTrigger([
-        CronTrigger(day_of_week=days, hour=10, minute=15, timezone=ET),
-        CronTrigger(day_of_week=days, hour=14, minute=30, timezone=ET),
-    ]), id="scan", **opts)
+    # v0.2: scan every 30 min, 10:00-15:30 ET (skips the noisy open; last entry has 30 min to fill)
+    sched.add_job(scan_job, CronTrigger(day_of_week=days, hour="10-15", minute="0,30",
+                                        timezone=ET), id="scan", **opts)
     sched.add_job(manage_job, OrTrigger([
         CronTrigger(day_of_week=days, hour=9, minute="35-55/5", timezone=ET),
         CronTrigger(day_of_week=days, hour="10-15", minute="*/5", timezone=ET),

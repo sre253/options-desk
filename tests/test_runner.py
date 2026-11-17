@@ -469,7 +469,9 @@ def test_build_scheduler_jobs():
             t = t + timedelta(seconds=1)
         return out
 
-    assert fires(jobs["scan"], 3) == ["Tue 10:15", "Tue 14:30", "Wed 10:15"]
+    scans = fires(jobs["scan"], 13)  # v0.2: every 30 min, 10:00 through 15:30 ET
+    assert scans[:3] == ["Tue 10:00", "Tue 10:30", "Tue 11:00"]
+    assert scans[11:] == ["Tue 15:30", "Wed 10:00"]
     assert fires(jobs["nightly"], 4) == ["Tue 16:30", "Wed 16:30", "Thu 16:30", "Fri 16:30"]
     m = fires(jobs["manage"], 77)
     assert m[0] == "Tue 09:35" and m[4] == "Tue 09:55" and m[5] == "Tue 10:00"
