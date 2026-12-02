@@ -1,0 +1,17 @@
+[Unit]
+Description=options-desk Telegram channel reader (read only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=optionsdesk
+WorkingDirectory=/opt/options-desk
+EnvironmentFile=/opt/options-desk/.env
+ExecStart=/opt/options-desk/venv/bin/python -m desk.channels --listen
+Restart=always
+RestartSec=30
+# 2 = bad settings, 3 = not logged in: restarting can't fix either.
+RestartPreventExitStatus=2 3
+
+[Install]
+WantedBy=multi-user.target

@@ -10,3 +10,5 @@ dist/
 data/
 backtests/
 .venv/
+*.session
+*.session-journal

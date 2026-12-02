@@ -155,3 +155,32 @@ sudo -u optionsdesk git -C /opt/options-desk pull
 sudo -u optionsdesk /opt/options-desk/venv/bin/pip install --upgrade --force-reinstall --no-deps /opt/options-desk
 sudo systemctl restart options-desk
 ```
+
+## Telegram channel reader (read only, 2026-12-02)
+
+`python -m desk.channels` reads alerts from Telegram channels with a Telethon *user* login (the
+same approach as TradeWise's gap analyzer) and stores them in `data/channels.db`. It never trades
+or sends anything, and runs as its own service so it can't affect the trading bot.
+
+1. In `/opt/options-desk/.env` set `TELEGRAM_API_ID`, `TELEGRAM_API_HASH` (my.telegram.org),
+   `TELEGRAM_CHANNELS` (comma-separated usernames or ids),
+   `TELEGRAM_SESSION=/opt/options-desk/data/telegram` and
+   `CHANNELS_DB_PATH=/opt/options-desk/data/channels.db`.
+2. Install Telethon: `sudo /opt/options-desk/venv/bin/pip install 'telethon>=1.36,<2'`
+3. Log in once, interactively (phone, the code Telegram sends to the app, 2FA password):
+   ```
+   cd /opt/options-desk
+   sudo -u optionsdesk /opt/options-desk/venv/bin/python -m desk.channels --auth
+   ```
+   This is options-desk's own session. Never copy TradeWise's `telegram.session`: one session
+   used by two programs at once can get the login revoked.
+4. Read once: `sudo -u optionsdesk /opt/options-desk/venv/bin/python -m desk.channels --hours 24`
+5. Run continuously:
+   ```
+   sudo cp /opt/options-desk/deploy/options-desk-channels.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now options-desk-channels
+   journalctl -u options-desk-channels -f
+   ```
+   If the login is ever lost the service exits with status 3 and stays stopped (no crash loop):
+   repeat step 3, then `sudo systemctl start options-desk-channels`.

@@ -13,12 +13,13 @@ def _plain_list_ok(cls):
             try:
                 return super().decode_complex_value(field_name, field, value)
             except ValueError:  # JSONDecodeError / SettingsError are ValueErrors
-                if field_name == "UNIVERSE" and isinstance(value, str):
+                if field_name in _PLAIN_LISTS and isinstance(value, str):
                     return value
                 raise
     return Source
 
 
+_PLAIN_LISTS = {"UNIVERSE", "TELEGRAM_CHANNELS"}
 _EnvSource = _plain_list_ok(EnvSettingsSource)
 _DotEnvSource = _plain_list_ok(DotEnvSettingsSource)
 
@@ -59,6 +60,34 @@ class Settings(BaseSettings):
                 _DotEnvSource(settings_cls, env_file=dotenv_settings.env_file,
                               env_file_encoding=dotenv_settings.env_file_encoding),
                 file_secret_settings)
+
+
+class ChannelSettings(BaseSettings):
+    """Telegram channel reader (python -m desk.channels). Separate from Settings so reading
+    channels needs no Alpaca keys. Same Telethon user-account login as TradeWise's gap analyzer:
+    API id/hash from my.telegram.org, channels as usernames or numeric ids."""
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    TELEGRAM_API_ID: int = 0
+    TELEGRAM_API_HASH: str = ""
+    TELEGRAM_CHANNELS: list[str] = []
+    # Telethon adds ".session". Its own login: never copy TradeWise's session file, since
+    # one auth key used from two places at once gets revoked by Telegram.
+    TELEGRAM_SESSION: str = "data/telegram"
+    CHANNELS_DB_PATH: str = "data/channels.db"
+
+    @field_validator("TELEGRAM_CHANNELS", mode="before")
+    @classmethod
+    def _split_channels(cls, v):
+        if isinstance(v, str):
+            v = v.split(",")
+        return [str(x).strip() for x in v if str(x).strip()]
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, env_settings,
+                                   dotenv_settings, file_secret_settings):
+        return Settings.settings_customise_sources.__func__(
+            cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings)
 
 
 @lru_cache
