@@ -3,6 +3,7 @@ from zoneinfo import ZoneInfo
 
 from desk.alerts_rc import EntryAlert, ExitAlert, OpenRef, link_exit, parse, resolve_expiry
 from desk.books.calendar import is_session
+from desk.books.screenshots import ScreenSpread
 
 ET = ZoneInfo("America/New_York")
 
@@ -144,19 +145,41 @@ A = ref("A", "SPX", "C", 7410.0, 7425.0, date(2026, 12, 2), at(2026, 12, 2, 10, 
 B = ref("B", "QQQ", "C", 668.0, 670.0, date(2026, 12, 3), at(2026, 12, 2, 15, 17))
 
 
-def test_generic_exit_links_to_latest_entry_underlying_and_expiry():
+def test_generic_exit_without_screenshot_is_unlinked():
+    # R51: no latest-trade inference
     g = ExitAlert("generic", None, None, None, None, None)
-    assert link_exit(g, [A, B]) == (["B"], True)
+    assert link_exit(g, [A, B]) == ([], False)
+    assert link_exit(g, [A, B], named=[]) == ([], False)
+    assert link_exit(g, []) == ([], False)
 
 
-def test_generic_exit_no_open_trades():
-    assert link_exit(ExitAlert("generic", None, None, None, None, None), []) == ([], True)
-
-
-def test_generic_exit_closes_all_sharing_underlying_and_expiry_and_tie_by_key():
-    c = ref("C", "QQQ", "C", 669.0, 671.0, date(2026, 12, 3), at(2026, 12, 2, 15, 17))
+def test_generic_exit_links_to_screenshot_spreads():
+    c = ref("C", "SPX", "C", 7380.0, 7400.0, date(2026, 12, 3), at(2026, 12, 3, 9, 40))
+    d = ref("D", "SPX", "C", 7380.0, 7400.0, date(2026, 12, 4), at(2026, 12, 3, 9, 41))
+    p = ref("P", "SPX", "P", 7400.0, 7380.0, date(2026, 12, 3), at(2026, 12, 3, 9, 42))
     g = ExitAlert("generic", None, None, None, None, None)
-    assert link_exit(g, [c, A, B]) == (["B", "C"], True)
+    named = [ScreenSpread("SPX", "C", 7380, 7400, None)]
+    assert link_exit(g, [A, B, c, d, p], named=named) == (["C", "D"], True)
+    # a visible expiry narrows it; a spread not open links nothing
+    assert link_exit(g, [c, d], named=[ScreenSpread("SPX", "C", 7380, 7400, date(2026, 12, 4))]) == (
+        ["D"], True)
+    assert link_exit(g, [A, B], named=named) == ([], False)
+    # SPXW in a screenshot is SPX
+    assert link_exit(g, [c], named=[ScreenSpread("SPXW", "C", 7380, 7400, None)]) == (["C"], True)
+
+
+def test_underlying_side_without_underlying_matches_any_underlying_of_that_right():
+    p = ref("P", "SPX", "P", 6860.0, 6850.0, date(2026, 12, 2), at(2026, 12, 2, 10, 0))
+    x = ExitAlert("underlying_side", None, "C", None, None, None)
+    assert link_exit(x, [A, B, p]) == (["A", "B"], False)
+
+
+def test_underlying_side_tomorrow_read_on_dec_3_matches_only_dec_4():
+    c3 = ref("C3", "SPX", "C", 7380.0, 7400.0, date(2026, 12, 3), at(2026, 12, 3, 9, 40))
+    c4 = ref("C4", "QQQ", "C", 669.0, 671.0, date(2026, 12, 4), at(2026, 12, 3, 9, 41))
+    c4b = ref("C4b", "SPX", "C", 7390.0, 7410.0, date(2026, 12, 4), at(2026, 12, 3, 9, 42))
+    x = ExitAlert("underlying_side", None, "C", None, None, "tomorrow")
+    assert link_exit(x, [c3, c4, c4b], at(2026, 12, 3, 11, 0)) == (["C4", "C4b"], False)
 
 
 def test_strikes_exit_link():
@@ -302,9 +325,11 @@ def test_exit_not_now():
 
 
 def test_exit_stops_at_new_entry_or_hold_talk():
+    # R51: a side with no ticker is any underlying's side, not a generic exit
     assert parse("All Bear calls are 50% green, book gains, later we wait for a dip to enter SPX Bear calls") == [
-        X("generic")]
-    assert parse("Taking gains on bear calls of today, holding the Friday ones") == [X("generic")]
+        X("underlying_side", None, "C")]
+    assert parse("Taking gains on bear calls of today, holding the Friday ones") == [
+        X("underlying_side", None, "C", rule="today")]
 
 
 def test_exit_roll_and_break_even_and_taking_gains():
@@ -332,12 +357,13 @@ def test_exit_bare_side_takes_the_one_ticker_named():
     assert parse("IWM: Friday's Bear calls, take gains; today's Bear calls, trim 80%") == [
         X("underlying_side", "IWM", "C", rule="friday"),
         X("underlying_side", "IWM", "C", rule="today")]
-    # no ticker in the sentence: generic
-    assert parse("Book gains on the Bear calls of today") == [X("generic")]
+    # no ticker in the sentence: the side of any underlying (R51)
+    assert parse("Book gains on the Bear calls of today") == [
+        X("underlying_side", None, "C", rule="today")]
 
 
 def test_exit_credit_side_beside_debit_still_exits():
-    assert parse("Debit Puts and all Bear calls are green, take gains") == [X("generic")]
+    assert parse("Debit Puts and all Bear calls are green, take gains") == [X("underlying_side", None, "C")]
 
 
 def test_strikes_exit_without_side_links_either_order():
@@ -475,8 +501,8 @@ def test_parse_time_bounded_on_adversarial_input():
 # --- fix round 2 ----------------------------------------------------------------------------
 
 def test_be_and_an_are_words_outside_the_sell_prefix():
-    assert parse("Everyone BE alert now; book gains on all Bear calls") == [X("generic")]
-    assert parse("Tape is fast, so BE quick and take gains on the Bear calls") == [X("generic")]
+    assert parse("Everyone BE alert now; book gains on all Bear calls") == [X("underlying_side", None, "C")]
+    assert parse("Tape is fast, so BE quick and take gains on the Bear calls") == [X("underlying_side", None, "C")]
     # directly before "Sell" they are still tickers
     assert _e(parse("Energy name: BE Sell 31P / Buy 29P, small credit near $55 (collect $55), for 6/19")) == (
         "BE", 31.0, 29.0, "P", "6/19", 0.55)
@@ -502,8 +528,8 @@ def test_close_roll_chatter_still_not_exits():
 
 
 def test_common_caps_words_are_not_tickers():
-    assert parse("NICE drop there, book gains on all Bear calls") == [X("generic")]
-    assert parse("GREAT run. Take gains on the Bull Puts") == [X("generic")]
+    assert parse("NICE drop there, book gains on all Bear calls") == [X("underlying_side", None, "C")]
+    assert parse("GREAT run. Take gains on the Bull Puts") == [X("underlying_side", None, "P")]
     for head in ("HEY", "OPEN", "PLAY", "IDEA", "QUICK"):
         assert parse(f"{head} Sell 53P / Buy 48P - collect $95, expiring today") == [], head
     assert parse("WATCH CALLS here, take gains on the PUTS") == [X("generic")]
@@ -771,7 +797,7 @@ def test_x2_f_stop_listed_real_ticker_after_sell():
         assert parse(t) == [], t
     # never in exits
     assert parse("Close 30% of ON") == []
-    assert parse("Take gains on ALL bear calls") == [X("generic")]
+    assert parse("Take gains on ALL bear calls") == [X("underlying_side", None, "C")]
 
 
 def test_x2_h_futures_root_is_unsupported_never_spx():
@@ -968,3 +994,36 @@ def test_x2r2_time_bounded():
     parse(cases[0])
     for text in cases:
         assert _slowest(text) < 0.05, text[:30]
+
+
+# --- milestone 2 task 4: R52 conditional exits, "tomorrow's" exits ----------------------
+def test_conditional_exits_are_not_exits():
+    for t in ("When you see 7380/7400 bear calls in gains, book gains",
+              "if you see gains on bull puts, take them",
+              "once it's in gains book it",
+              "Once you see the bull puts green, take gains",
+              "If u see SPX bear calls in profit, take gains now",
+              "Take gains on 7380/7400 when you see them in gains",
+              "when it's in gains, take gains",
+              "50% on 7380/7400 bear calls once you see it green"):
+        assert parse(t) == [], t
+
+
+def test_order_and_reader_conditions_still_exit():
+    assert parse("if you can, take gains") == [X("generic")]
+    assert parse("take gains when you can") == [X("generic")]
+    assert parse("If anyone is still in, take gains on 7380/7400 bear calls") == [
+        X("strikes", None, "C", 7380.0, 7400.0)]
+
+
+def test_tomorrows_bear_calls_without_ticker():
+    want = [X("underlying_side", None, "C", rule="tomorrow")]
+    assert parse("Nice gains on tomorrows Bear calls, Pl book gains") == want
+    assert parse("Nice gains on tomorrow's Bear calls, Pl book gains") == want
+    assert parse("Nice gains on tomorrow\u2019s Bear calls, Pl book gains") == want
+    assert parse("Book gains on the Bull puts of today") == [
+        X("underlying_side", None, "P", rule="today")]
+
+
+def test_take_gains_alone_is_generic():
+    assert parse("Take gains") == [X("generic")]

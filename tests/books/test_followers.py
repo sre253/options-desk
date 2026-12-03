@@ -143,7 +143,11 @@ def test_generic_exit_links_identically_for_both_books():
     quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
               + spread(7410, 7430, at(11, 0), at(11, 1), 5.00, 5.10))
     events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Pl book gains", at(11, 0))]
-    res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    # R51: a generic exit links only through a screenshot naming the spread
+    from desk.books.screenshots import ScreenSpread
+    screens = {2: (at(11, 0).astimezone(timezone.utc), [ScreenSpread("SPX", "C", 7410, 7430, None)])}
+    inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {}, {}, screens=screens)
+    res = run_replay(inp, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
     [f] = res["t1_follow/unlimited"].trades
     [d] = res["t1_disciplined/10k"].trades
     assert (f.key, f.reason, f.inferred_link) == ("T1:1:1:0", "channel_exit", True)

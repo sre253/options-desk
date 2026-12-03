@@ -118,3 +118,19 @@ What this shows:
 The gate is not passed after three blind rounds. Every fresh sample turns up phrasings that earlier samples did not contain. The fixes stop false entries, but the long tail of exit and entry wording keeps the missed and linked rates under the bar.
 
 Milestone 1 uses the parser only in paper replay books, and the attribution report shows any mis-parsed alert. Live trading on parsed alerts needs the gate to pass. Whether to keep widening the grammar (rounds with new blind samples) or change the approach is the owner's decision.
+
+## After milestone-2 T4 (R51, R52, "tomorrow's" exits), regex arm
+
+These seeds are no longer blind: they were used to develop earlier rounds, so this is a regression check, not a gate.
+
+| Seed | False | Missed | Exits linked | Before T4 |
+|---|---|---|---|---|
+| 8 | 1 | 8 | 87/108 | 1 / 8 / 91 |
+| 9 | 0 | 6 | 89/108 | 0 / 6 / 92 |
+| 10 | 1 | 5 | 134/187 | 1 / 5 / 136 |
+
+Entries are unchanged. The 9 exits that no longer score as linked split into two groups:
+- **5 are a labelling convention.** A credit side with no ticker ("book gains on the Bear calls") is now `underlying_side` with no underlying (R51: a side is not a generic exit, and it links to that side of every open underlying). The labels predate R51 and mark these `generic`.
+- **4 are R52.** Each is a "when you see ..." exit, which the owner ruled is not an exit. The labels predate R52.
+
+No exit was lost for any other reason.

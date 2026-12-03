@@ -193,3 +193,65 @@ def test_early_close_alert_is_owned_by_the_next_session(tmp_path):
     res = run_replay(inp, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
     for r in res.values():
         assert codes(r) == [("OptionT1:1:1:0", ("entry_next_session",))]
+
+
+# --- R51: a generic exit links only to spreads named in a nearby screenshot ---------------
+def _screen_run(shot_at):
+    from desk.books.screenshots import ScreenSpread
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+              + spread(7410, 7430, at(13, 45), at(13, 46), 5.00, 5.10))
+    events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Take gains", at(13, 45))]
+    screens = {77: (shot_at.astimezone(timezone.utc), [ScreenSpread("SPX", "C", 7410, 7430, None)])}
+    inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {"SPX": 7401.0}, {}, screens=screens)
+    return run_replay(inp, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+
+
+def test_generic_exit_closes_the_spread_in_a_screenshot_within_120s():
+    res = _screen_run(at(13, 46))
+    for name in ("t1_follow/unlimited", "t1_disciplined/10k"):
+        [t] = res[name].trades
+        assert (t.key, t.reason, t.inferred_link) == ("T1:1:1:0", "channel_exit", True)
+
+
+def test_generic_exit_with_screenshot_over_120s_away_is_unlinked():
+    res = _screen_run(at(13, 48))
+    for name in ("t1_follow/unlimited", "t1_disciplined/10k"):
+        assert ("T1:2:2:0", ("exit_unlinked",)) in codes(res[name])
+        [t] = res[name].trades
+        assert t.reason != "channel_exit"
+
+
+def test_generic_exit_without_screenshot_is_unlinked():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Pl book gains", at(11, 0))]
+    res = run(events, quotes, [FollowBook("unlimited")])
+    assert ("T1:2:2:0", ("exit_unlinked",)) in codes(res["t1_follow/unlimited"])
+
+
+def test_replay_input_screens_default_empty():
+    inp = ReplayInput(DAY, [], ListQuoteSource([]), {}, {})
+    assert inp.screens == {}
+
+
+def test_load_replay_input_reads_channel_screens(tmp_path):
+    from desk.books.screenshots import ScreenSpread, spreads_to_json
+    cdb = str(tmp_path / "channels.db")
+    ChannelStore(cdb).conn.close()
+    store = BooksStore(str(tmp_path / "books.db"))
+    shot = at(13, 46).astimezone(timezone.utc)
+    sp = [ScreenSpread("SPX", "C", 7410.0, 7430.0, None)]
+    store.put_screen_read("OptionT1", 5, "h1", shot.isoformat(), "m", "v", "ok",
+                          spreads_to_json(sp), shot)
+    store.put_screen_read("OptionT1", 6, "h2", shot.isoformat(), "m", "v", "failed", "[]", shot)
+    store.put_screen_read("other", 7, "h3", shot.isoformat(), "m", "v", "ok",
+                          spreads_to_json(sp), shot)
+    inp = load_replay_input(store, cdb, DAY)
+    assert inp.screens == {5: (shot, sp)}
+
+
+def test_load_replay_input_without_screen_reads_table(tmp_path):
+    cdb = str(tmp_path / "channels.db")
+    ChannelStore(cdb).conn.close()
+    store = BooksStore(str(tmp_path / "books.db"))
+    store.conn.execute("drop table screen_reads")
+    assert load_replay_input(store, cdb, DAY).screens == {}

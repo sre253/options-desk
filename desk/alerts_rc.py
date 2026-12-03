@@ -9,10 +9,13 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from zoneinfo import ZoneInfo
 
 from desk.books.calendar import early_close, is_session
+
+if TYPE_CHECKING:
+    from desk.books.screenshots import ScreenSpread
 
 ET = ZoneInfo("America/New_York")
 _SYMS = r"spxw?|xsp|ndxp?|rutw?|spy|qqq|iwm"
@@ -250,6 +253,14 @@ _NOT_NOW_BEFORE = re.compile(
 # ("if anyone/if you ..." conditions on the reader's account, not the price: still an instruction)
 _CONDITIONAL_CLAUSE = re.compile(
     r"\b(?:once|when|until|target|if\b(?!\s+(?:any\s*one|you|u)\b))\b", re.I)
+# R52: an exit conditioned on the position's state is not an exit now: "when you see 7380/7400
+# in gains, book gains", "if you see gains on bull puts, take them", "once it's in gains book it"
+# (unlike "if you can" / "when you can", which are still instructions)
+_STATE_COND = re.compile(
+    r"\b(?:when|once|if)\s+(?:(?:you|u|we)\s+(?:see|notice)\b"
+    r"|(?:it|they|this|that|these|those|its|it['’]s|they['’]re|we['’]re|you['’]re|u\s+are"
+    r"|you\s+are)(?![\w'’])[^.!?\n,;]{0,40}?"
+    r"(?:\bin\s+(?:the\s+)?(?:gai+ns?|prof+i+ts?|green)\b|\bgreen\b|\bprofitable\b))", re.I)
 # exit talk after the verb stops at new-entry, keep-holding or future talk
 _CUT = re.compile(
     r"\b(?:enter|entry|re-?enter|open\s+again|wait|hold(?:ing)?|will|in\s+(?:a\s+)?(?:few|some|next))\b",
@@ -600,6 +611,7 @@ def _targets(scope: str, base: int) -> list[tuple[int, ExitAlert]]:
             tlist, sds = (m.group(1), m.group(2)) if tick_first else (m.group(2), m.group(1))
             unds = _tickers(tlist)
             if not unds:
+                taken.pop()         # "ALL bear calls": no ticker, so a bare side (below)
                 continue
             rights = ([sds.upper()] if rx is _US_LEG
                       else [_right(x.group(0)) for x in _SIDE_ONE.finditer(sds)])
@@ -608,7 +620,8 @@ def _targets(scope: str, base: int) -> list[tuple[int, ExitAlert]]:
                 for r in rights:
                     out.append((base + m.start(), ExitAlert("underlying_side", u, r, None, None, rule)))
     # "Huge drop on XYZ, book gains on today's Bear calls": a credit side with no ticker of its
-    # own takes the one ticker the scope names
+    # own takes the one ticker the scope names; with none named, any underlying (R51: a side
+    # is not a generic exit)
     if not ps:
         merged: list[list[int]] = []
         for s, e in sorted(taken):
@@ -621,8 +634,8 @@ def _targets(scope: str, base: int) -> list[tuple[int, ExitAlert]]:
                 if not _covered(ts, te, m.start(), m.start()) and not _debit_before(scope, m.start())]
         if bare:
             unds = {_norm_symbol(t.group(0)) for t in _CAPS.finditer(scope) if _is_ticker(t.group(0))}
-            if len(unds) == 1:
-                [u] = unds
+            if len(unds) <= 1:
+                u = next(iter(unds), None)
                 for m in bare:
                     out.append((base + m.start(), ExitAlert(
                         "underlying_side", u, _right(m.group(0)), None, None,
@@ -633,6 +646,11 @@ def _targets(scope: str, base: int) -> list[tuple[int, ExitAlert]]:
 def _any_in(pos: list[int], a: int, b: int) -> bool:
     i = bisect_left(pos, a)
     return i < len(pos) and pos[i] < b
+
+
+def _any_side(targets) -> bool:
+    """Are all targets a side with no underlying ("book gains on the Bear calls")?"""
+    return all(x.scope == "underlying_side" and x.underlying is None for _, x in targets)
 
 
 def _exits(text: str) -> list[tuple[int, ExitAlert]]:
@@ -669,12 +687,13 @@ def _exits(text: str) -> list[tuple[int, ExitAlert]]:
                if not _HOLDER_BEFORE.search(text[max(0, x.start() - 20):x.start()])]
     past = [x.start() for x in _PAST_TIME.finditer(text)]
     conditional = [x.start() for x in _CONDITIONAL_CLAUSE.finditer(text)]
+    state_cond = [bool(_STATE_COND.search(text[a:b])) for a, b in zip(sent_starts, sent_ends)]
     question = [text[a:b].rstrip().endswith("?") or bool(_QUESTION_START.match(text[a:b]))
                 for a, b in zip(sent_starts, sent_ends)]
     for m in _STRIKES_PCT.finditer(text):
         i = bisect_right(sent_starts, m.start()) - 1
         lo, hi = max(sent_starts[i], m.start() - _WINDOW), min(max(sent_ends[i], m.end()), m.end() + _WINDOW)
-        if (question[i] or _PCT_STATUS_BEFORE.search(text[max(sent_starts[i], m.start() - 25):m.start()])
+        if (question[i] or state_cond[i] or _PCT_STATUS_BEFORE.search(text[max(sent_starts[i], m.start() - 25):m.start()])
                 or _any_in(narrative, lo, hi) or _any_in(holding, lo, hi)
                 or _any_in(conditional, lo, hi) or _LATER_AFTER.search(text[m.end():m.end() + 70])
                 or _NEG4.search(text[max(sent_starts[i], m.start() - _NEG_LOOK):m.start()])):
@@ -702,8 +721,8 @@ def _exits(text: str) -> list[tuple[int, ExitAlert]]:
         # fall back to a generic exit
         needs_target = bool(t.group("count") or (t.group("bare") and not few_words)
                             or _NEEDS_TARGET.match(t.group(0)))
-        if question[i]:
-            continue                # "SL hit?", "should I trim 2 of 3 ...?"
+        if question[i] or state_cond[i]:
+            continue                # "SL hit?", "should I trim 2 of 3 ...?", R52 "when you see ..."
         if ((t.group("stop") or t.group(0)[:4].lower() == "took")
                 and _any_in(past, max(s0, t.start() - _WINDOW), min(s1, t.end() + _WINDOW))):
             continue                # "SL hit yesterday on ...", "took profits ... yesterday": a recap
@@ -716,11 +735,16 @@ def _exits(text: str) -> list[tuple[int, ExitAlert]]:
         end = min(cut, s1) if cut is not None else s1
         end = min(end, t.end() + _WINDOW)
         targets = targets_in(lo, end)
-        if not targets and not _any_in(non_credit, lo, end) and (s0, s1) != (0, len(text)):
-            # target named in a neighbouring sentence of the same message
-            lo = max(0, t.start() - _WINDOW)
-            end = min(cut if cut is not None else len(text), t.end() + _WINDOW)
-            targets = targets_in(lo, end)
+        if ((not targets or _any_side(targets)) and not _any_in(non_credit, lo, end)
+                and (s0, s1) != (0, len(text))):
+            # target (or the ticker of a bare side) named in a neighbouring sentence
+            wlo = max(0, t.start() - _WINDOW)
+            wend = min(cut if cut is not None else len(text), t.end() + _WINDOW)
+            wide = targets_in(wlo, wend)
+            if not targets or (wide and not _any_side(wide)):
+                lo, end, targets = wlo, wend, wide
+        if needs_target and targets and _any_side(targets):
+            continue                # a bare side is not the target a count/took/hyphen verb needs
         if targets:
             add(targets)
         elif needs_target:
@@ -805,8 +829,12 @@ def resolve_alert_expiry(rule: str | None, posted_at: datetime, read_at: datetim
 
 def link_exit(exit: ExitAlert, open_trades: list[OpenRef],
               received_at: datetime | None = None,
-              sessions: Callable[[date], bool] = is_session) -> tuple[list[str], bool]:
-    """Return (trade keys to close, inferred). Keys are sorted for determinism."""
+              sessions: Callable[[date], bool] = is_session,
+              named: list[ScreenSpread] | None = None) -> tuple[list[str], bool]:
+    """Return (trade keys to close, inferred). Keys are sorted for determinism.
+
+    A generic exit links only to the open trades matching a spread in `named` (the spreads read
+    from a screenshot near the exit, R51), then inferred=True; with none it links nothing."""
     if exit.scope == "strikes":
         # side not written ("take gains on 6850/6860"): the order of the strikes is unknown too
         keys = [t.key for t in open_trades
@@ -816,8 +844,10 @@ def link_exit(exit: ExitAlert, open_trades: list[OpenRef],
                 and (exit.underlying is None or t.underlying == exit.underlying)]
         return sorted(keys), False
     if exit.scope == "underlying_side":
+        # no underlying written ("book gains on tomorrow's Bear calls"): any underlying
         sel = [t for t in open_trades
-               if t.underlying == exit.underlying and t.right == exit.right]
+               if (exit.underlying is None or t.underlying == exit.underlying)
+               and t.right == exit.right]
         rule = exit.expiry_rule
         if rule:
             if received_at is not None:
@@ -830,9 +860,8 @@ def link_exit(exit: ExitAlert, open_trades: list[OpenRef],
                 sel = [t for t in sel if t.expiry.weekday() == _WEEKDAYS.index(rule)]
             # today/tomorrow cannot be resolved without received_at: unfiltered
         return sorted(t.key for t in sel), False
-    if not open_trades:
-        return [], True
-    latest = max(sorted(open_trades, key=lambda t: t.key), key=lambda t: t.opened_at)
-    keys = [t.key for t in open_trades
-            if t.underlying == latest.underlying and t.expiry == latest.expiry]
-    return sorted(keys), True
+    keys = sorted({t.key for t in open_trades for s in (named or ())
+                   if t.underlying == _norm_symbol(s.underlying) and t.right == s.right.upper()
+                   and (t.short, t.long) == (float(s.short), float(s.long))
+                   and (s.expiry is None or t.expiry == s.expiry)})
+    return keys, bool(keys)

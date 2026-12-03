@@ -32,6 +32,7 @@ __all__ = ["AlertKey", "BookResult", "ChannelEventRow", "DecisionRow", "ListQuot
            "settlement_time"]
 
 PROBE = 1e18     # limit that passes any price check: used to test only freshness and hours
+SCREEN_WINDOW = timedelta(seconds=120)  # R51: a screenshot this close to a generic exit names it
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,8 @@ class ReplayInput:
     settlements: dict           # underlying -> settlement value
     prev_close: dict[str, float]    # account name -> previous close equity
     calendar: tuple = ()        # economic events (desk.books.calendar.Event)
+    # the channel's screenshot reads: message_id -> (posted_at, [ScreenSpread]) (R51)
+    screens: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -112,6 +115,13 @@ def prev_session(day: date) -> date:
     while not is_session(prev):
         prev -= timedelta(days=1)
     return prev
+
+
+def _named(screens: dict, posted_at: datetime) -> list:
+    """Spreads read from the channel's screenshots posted within SCREEN_WINDOW of posted_at
+    (the exit message's own image included), in message order."""
+    return [s for _, (at, spreads) in sorted(screens.items())
+            if abs(at - posted_at) <= SCREEN_WINDOW for s in spreads]
 
 
 def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Shared:
@@ -143,8 +153,9 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
                 open_refs.append(OpenRef(key, a.underlying, a.right, a.short, a.long, expiry,
                                          ev.read_at))
                 continue
+            named = _named(inp.screens, ev.posted_at) if a.scope == "generic" else None
             try:
-                keys, inferred = link_exit(a, open_refs, ev.posted_at)
+                keys, inferred = link_exit(a, open_refs, ev.posted_at, named=named)
             except ValueError:          # malformed expiry (e.g. "2/30"): books log exit_unlinked
                 keys, inferred = [], False
             open_refs = [r for r in open_refs if r.key not in keys]
@@ -296,6 +307,10 @@ def _iso(s: str) -> datetime:
     return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d.astimezone(timezone.utc)
 
 
+def _aware(d: datetime) -> datetime:
+    return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
+
+
 def load_replay_input(store, channels_db: str, day: date,
                       channel: str | None = None) -> ReplayInput:
     if channel is None:
@@ -331,5 +346,11 @@ def load_replay_input(store, channels_db: str, day: date,
     settlements = {r["underlying"]: float(r["value"]) for r in store.conn.execute(
         "select underlying, value from settlements where day=? order by underlying",
         (day.isoformat(),))}
+    from desk.books.store import BooksStore
+    try:        # unbound: works for any store with a .conn (the report's read-only handle too)
+        reads = BooksStore.screen_reads(store, channel)
+    except sqlite3.OperationalError:    # a books.db from before the screen_reads table
+        reads = {}
+    screens = {mid: (_aware(t), spreads) for mid, (t, spreads) in reads.items()}
     return ReplayInput(day, events, ListQuoteSource(quotes), settlements, {},
-                       tuple(load_events()))
+                       tuple(load_events()), screens)
