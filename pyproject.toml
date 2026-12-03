@@ -28,3 +28,6 @@ testpaths = ["tests"]
 
 [tool.setuptools.packages.find]
 include = ["desk*"]
+
+[tool.setuptools.package-data]
+"desk.books" = ["data/*.csv"]

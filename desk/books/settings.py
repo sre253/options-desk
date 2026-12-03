@@ -1,0 +1,29 @@
+"""Settings for the books package. Own class so it needs no Alpaca trading keys and never reads
+TELEGRAM_BOT_*. Same env-source customisation as desk.config.ChannelSettings."""
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from desk.config import Settings
+
+
+class BooksSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    BOOKS_DB_PATH: str = "data/books.db"
+    CHANNELS_DB_PATH: str = "data/channels.db"
+    FOLLOW_CHANNEL: str = "OptionT1"
+    # Shares TradeWise's Schwab app (one app per individual) but keeps its own token file.
+    SCHWAB_APP_KEY: str = ""
+    SCHWAB_APP_SECRET: str = ""
+    SCHWAB_CALLBACK_URL: str = "https://127.0.0.1"
+    SCHWAB_TOKEN_PATH: str = "data/schwab_token.json"
+    ALPACA_API_KEY: str = ""
+    ALPACA_API_SECRET: str = ""
+    ALPACA_DATA_URL: str = "https://data.alpaca.markets"
+    QUOTE_POLL_SECONDS: float = 5.0
+    SCHWAB_MAX_REQ_PER_MIN: int = 60
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, env_settings,
+                                   dotenv_settings, file_secret_settings):
+        return Settings.settings_customise_sources.__func__(
+            cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings)
