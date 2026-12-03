@@ -199,3 +199,28 @@ def test_main_llm_needs_key(tmp_path, capsys, monkeypatch):
         assert score_parser.main(["--labels-dir", str(d), "--parser", mode], client=_FakeLlm([])) == 2
         cap = capsys.readouterr()
         assert "ANTHROPIC_API_KEY" in cap.err and cap.out == ""
+
+
+class _FailLlm(_FakeLlm):
+    def parse(self, **kw):
+        self.calls += 1
+        raise RuntimeError("down")
+
+
+def test_main_llm_failures_over_2pct_incomplete(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-not-a-key")
+    d, _ = _llm_dir(tmp_path)
+    rc = score_parser.main(["--labels-dir", str(d), "--parser", "llm"], client=_FailLlm([]))
+    out = capsys.readouterr().out
+    assert rc == 2 and "llm_failed: 2" in out and "INCOMPLETE" in out and "PASS" not in out
+
+
+def test_main_max_cost_stops(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-not-a-key")
+    d, _ = _llm_dir(tmp_path)
+    fake = _FakeLlm([])
+    rc = score_parser.main(["--labels-dir", str(d), "--parser", "agree", "--max-cost", "0"], client=fake)
+    cap = capsys.readouterr()
+    assert rc == 2 and fake.calls == 0 and "--max-cost" in cap.err and "SECRET" not in cap.err + cap.out
+    rc = score_parser.main(["--labels-dir", str(d), "--parser", "llm", "--model", "nope"], client=fake)
+    assert rc == 2 and "price" in capsys.readouterr().err

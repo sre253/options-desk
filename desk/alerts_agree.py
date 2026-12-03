@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import replace
 
 from desk import alerts_rc
 from desk.alerts_rc import EntryAlert, ExitAlert
@@ -61,7 +62,8 @@ def exits_agree(a: ExitAlert, b: ExitAlert) -> bool:
 def parse_agreed(text: str, *, llm: LlmFn) -> tuple[list[Alert], list[str]]:
     """(alerts both parsers produced, in the regex parser's order; disagreement reasons).
 
-    The regex parser's alert is the one returned (it carries the extra headline flags).
+    The regex parser's alert is the one returned (it carries the extra headline flags); a strikes
+    exit whose underlying only the LLM wrote gets that underlying, so it never links wider.
     Reasons: llm_failed, llm_skipped, disagree_entry, regex_only_entry, llm_only_entry,
     disagree_exit, regex_only_exit, llm_only_exit."""
     rx = alerts_rc.parse(text)
@@ -77,6 +79,8 @@ def parse_agreed(text: str, *, llm: LlmFn) -> tuple[list[Alert], list[str]]:
         hit = next((b for b in left if type(b) is type(a) and same(a, b)), None)
         if hit is not None:
             left.remove(hit)
+            if isinstance(a, ExitAlert) and a.scope == "strikes" and a.underlying is None:
+                a = replace(a, underlying=hit.underlying)   # never link wider than either read
             agreed.append(a)
             continue
         if isinstance(a, EntryAlert):

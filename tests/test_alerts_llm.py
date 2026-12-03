@@ -226,3 +226,87 @@ def test_agree_exit_mismatch_is_disagree_exit():
     wrong = ExitAlert("underlying_side", "SPX", "C", None, None, None)
     assert parse_agreed(txt, llm=_llm(wrong)) == ([], ["disagree_exit"])
     assert parse_agreed(txt, llm=_llm(*rx)) == (rx, [])
+
+
+# --- review round 1 ------------------------------------------------------------------------
+def test_prompt_pinned_to_version():
+    import hashlib
+    # editing SYSTEM must come with a PROMPT_VERSION bump (it keys the cache): update both here
+    assert (alerts_llm.PROMPT_VERSION, hashlib.sha256(SYSTEM.encode()).hexdigest()) == (
+        "x3-v1", "71f1013b68238247d8ee8921d98fc8e427022bcd20803da35dea7cc5ccc8432c")
+
+
+def test_cache_torn_last_line(tmp_path):
+    cache = tmp_path / "c.jsonl"
+    cache.write_text('{"key": "abc", "output": {"alerts"')        # torn, no newline
+    c = FakeClient(Extraction(alerts=[_e()]))
+    assert extract("Sell 7410C", client=c, cache_path=cache)[1] == "ok"
+    lines = cache.read_text().splitlines()
+    assert len(lines) == 2 and json.loads(lines[1])["key"] == alerts_llm.cache_key(
+        alerts_llm.DEFAULT_MODEL, "Sell 7410C")
+    alerts_llm._CACHES.clear()
+    assert extract("Sell 7410C", client=c, cache_path=cache)[1] == "ok" and len(c.calls) == 1
+
+
+def test_any_exception_is_llm_failed_and_usage_counted():
+    u = Usage()
+    assert extract("x y", client=FakeClient(raises=RuntimeError("boom")), usage=u) == ([], "llm_failed")
+    assert u.calls == 1
+
+    class ErrWithUsage(Exception):
+        body = {"usage": {"input_tokens": 7, "output_tokens": 3}}
+
+    u = Usage()
+    assert extract("x y", client=FakeClient(raises=ErrWithUsage()), usage=u)[1] == "llm_failed"
+    assert (u.calls, u.input_tokens, u.output_tokens) == (1, 7, 3)
+    u = Usage()                         # a refusal still bills its tokens
+    assert extract("x y", client=FakeClient(stop_reason="refusal"), usage=u)[1] == "llm_failed"
+    assert (u.calls, u.input_tokens, u.output_tokens) == (1, 100, 20)
+
+    class BadParsed:
+        stop_reason, usage = "end_turn", SimpleNamespace(input_tokens=5, output_tokens=1)
+
+        @property
+        def parsed_output(self):
+            raise KeyError("odd")
+
+    class C:
+        messages = None
+
+        def parse(self, **kw):
+            return BadParsed()
+    c = C()
+    c.messages = c
+    u = Usage()
+    assert extract("x y", client=c, usage=u)[1] == "llm_failed" and u.input_tokens == 5
+
+
+def test_max_cost_guard_stops_before_overspend(tmp_path):
+    ext = Extractor(client=FakeClient(), max_cost=0.0)
+    with pytest.raises(alerts_llm.BudgetExceeded):
+        ext("Sell 7410C")
+    assert ext.client.calls == []
+    # cache hits cost nothing and are never blocked
+    cache = tmp_path / "c.jsonl"
+    extract("Sell 7410C", client=FakeClient(), cache_path=cache)
+    ext = Extractor(client=FakeClient(), cache_path=cache, max_cost=0.0)
+    assert ext("Sell 7410C")[1] == "ok"
+    # a generous budget lets calls through, a tight one stops once the worst case would pass it
+    ext = Extractor(client=FakeClient(), model="claude-opus-5-5", max_cost=0.2)
+    n = 0
+    with pytest.raises(alerts_llm.BudgetExceeded):
+        for i in range(100):
+            ext(f"msg {i}")
+            n += 1
+    assert 0 < n < 100 and ext.usage.cost(ext.model) <= 0.2
+    with pytest.raises(ValueError):
+        Extractor(client=FakeClient(), model="unknown-model", max_cost=1.0)
+
+
+def test_agree_strikes_exit_fills_underlying_from_llm():
+    from desk.alerts_rc import parse
+    txt = "80% on 7410/7425 bear calls"
+    rx = parse(txt)
+    assert rx == [ExitAlert("strikes", None, "C", 7410.0, 7425.0, None)]
+    ll = ExitAlert("strikes", "SPX", "C", 7410.0, 7425.0, None)
+    assert parse_agreed(txt, llm=_llm(ll)) == ([ll], [])

@@ -134,10 +134,14 @@ class Usage:
     cache_creation_input_tokens: int = 0
 
     def add(self, u: Any) -> None:
-        self.input_tokens += getattr(u, "input_tokens", 0) or 0
-        self.output_tokens += getattr(u, "output_tokens", 0) or 0
-        self.cache_read_input_tokens += getattr(u, "cache_read_input_tokens", 0) or 0
-        self.cache_creation_input_tokens += getattr(u, "cache_creation_input_tokens", 0) or 0
+        """Add a usage object or mapping; missing or malformed counts add nothing."""
+        def n(name: str) -> int:
+            v = u.get(name) if isinstance(u, dict) else getattr(u, name, 0)
+            return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+        self.input_tokens += n("input_tokens")
+        self.output_tokens += n("output_tokens")
+        self.cache_read_input_tokens += n("cache_read_input_tokens")
+        self.cache_creation_input_tokens += n("cache_creation_input_tokens")
 
     def cost(self, model: str) -> float | None:
         if model not in PRICES:
@@ -256,21 +260,38 @@ def _cache(path: Path) -> dict[str, dict]:
     return _CACHES[path]
 
 
+def _ends_in_newline(path: Path) -> bool:
+    with open(path, "rb") as f:
+        f.seek(-1, 2)
+        return f.read(1) == b"\n"
+
+
 def _cache_put(path: Path, key: str, output: dict) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    torn = path.exists() and path.stat().st_size > 0 and not _ends_in_newline(path)
     with open(path, "a") as f:
+        if torn:
+            f.write("\n")              # never glue a record onto a torn last line
         f.write(json.dumps({"key": key, "output": output}, sort_keys=True) + "\n")
     _cache(path)[key] = output
 
 
 # --- the call ----------------------------------------------------------------------------
+def _error_usage(err: BaseException) -> Any:
+    """Usage reported with an error, if any (an attribute, or the error body's "usage")."""
+    u = getattr(err, "usage", None)
+    if u is None:
+        body = getattr(err, "body", None)
+        u = body.get("usage") if isinstance(body, dict) else None
+    return u
+
+
 def _call(text: str, client: Any, model: str, usage: Usage | None) -> Extraction | None:
-    try:
-        import anthropic
-        api_errors: tuple[type[BaseException], ...] = (anthropic.APIError,)
-    except ImportError:                 # fake client in tests without the SDK installed
-        api_errors = ()
+    """One model call. Any exception, refusal, cut-off or unparseable output is None (llm_failed);
+    tokens are counted whenever the response or the error reports them."""
+    if usage is not None:
+        usage.calls += 1
     try:
         resp = client.messages.parse(
             model=model,
@@ -280,27 +301,23 @@ def _call(text: str, client: Any, model: str, usage: Usage | None) -> Extraction
             output_format=Extraction,
             output_config={"effort": "low"},
         )
-    except api_errors:
-        return None
-    except ValidationError:
-        return None
-    if usage is not None:
-        usage.calls += 1
-        usage.add(getattr(resp, "usage", None))
-    if getattr(resp, "stop_reason", None) in ("refusal", "max_tokens"):
+    except Exception as err:            # noqa: BLE001 - every failure is llm_failed, never a guess
+        if usage is not None:
+            usage.add(_error_usage(err))
         return None
     try:
-        parsed = resp.parsed_output
-    except (ValidationError, ValueError):
-        return None
-    if parsed is None:
-        return None
-    if not isinstance(parsed, Extraction):
-        try:
-            parsed = Extraction.model_validate(parsed)
-        except ValidationError:
+        if usage is not None:
+            usage.add(getattr(resp, "usage", None))
+        if getattr(resp, "stop_reason", None) in ("refusal", "max_tokens"):
             return None
-    return parsed
+        parsed = resp.parsed_output
+        if parsed is None:
+            return None
+        if not isinstance(parsed, Extraction):
+            parsed = Extraction.model_validate(parsed)
+        return parsed
+    except Exception:                   # noqa: BLE001
+        return None
 
 
 def extract(text: str, *, client: Any, model: str = DEFAULT_MODEL,
@@ -330,16 +347,50 @@ def extract(text: str, *, client: Any, model: str = DEFAULT_MODEL,
     return convert(ex), "ok"
 
 
+class BudgetExceeded(RuntimeError):
+    """The next model call could take the estimated spend over max_cost."""
+
+
+def worst_case_cost(text: str, model: str) -> float:
+    """An upper bound on one uncached call: every prompt byte a token, written to the prompt
+    cache (1.25x), plus schema/framing overhead and a full MAX_TOKENS of output."""
+    pin, pout = PRICES[model]
+    tokens_in = len(SYSTEM.encode()) + len(text.encode()) + _OVERHEAD_TOKENS
+    return (tokens_in * pin * 1.25 + MAX_TOKENS * pout) / 1e6
+
+
+_OVERHEAD_TOKENS = 2000
+
+
 @dataclass
 class Extractor:
-    """extract() bound to a client, model and cache, with running usage and status counts."""
+    """extract() bound to a client, model and cache, with running usage and status counts.
+    With max_cost set, a call is refused (BudgetExceeded) before it is made if its worst case
+    could take the estimated spend over max_cost; cache hits are free and always allowed."""
     client: Any
     model: str = DEFAULT_MODEL
     cache_path: str | Path | None = None
+    max_cost: float | None = None
     usage: Usage = field(default_factory=Usage)
     statuses: dict[str, int] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.max_cost is not None and self.model not in PRICES:
+            raise ValueError(f"no price for model {self.model!r}; cannot enforce max_cost")
+
+    def _needs_call(self, text: str) -> bool:
+        if not text or not text.strip() or len(text) > MAX_CHARS:
+            return False
+        if self.cache_path is None:
+            return True
+        return cache_key(self.model, text) not in _cache(Path(self.cache_path))
+
     def __call__(self, text: str) -> tuple[list[EntryAlert | ExitAlert], Status]:
+        if self.max_cost is not None and self._needs_call(text):
+            spent = self.usage.cost(self.model) or 0.0
+            if spent + worst_case_cost(text, self.model) > self.max_cost + 1e-12:
+                raise BudgetExceeded(
+                    f"estimated spend ${spent:.4f}; the next call could pass max_cost ${self.max_cost:.2f}")
         alerts, status = extract(text, client=self.client, model=self.model,
                                  cache_path=self.cache_path, usage=self.usage)
         self.statuses[status] = self.statuses.get(status, 0) + 1

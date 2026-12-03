@@ -129,12 +129,7 @@ def _llm_parse_fn(mode: str, ext, reasons: Counter):
     from desk.alerts_agree import parse_agreed
 
     if mode == "llm":
-        def fn(text):
-            alerts, status = ext(text)
-            if status == "llm_failed":
-                reasons["llm_failed"] += 1
-            return alerts
-        return fn
+        return lambda text: ext(text)[0]
 
     def fn(text):
         alerts, why = parse_agreed(text, llm=ext)
@@ -149,6 +144,8 @@ def main(argv=None, client=None) -> int:
     ap.add_argument("--parser", choices=("regex", "llm", "agree"), default="regex")
     ap.add_argument("--model", default=None)
     ap.add_argument("--cache", type=Path, default=None)
+    ap.add_argument("--max-cost", type=float, default=5.0,
+                    help="USD; stop before the estimated model spend could pass this (default 5)")
     args = ap.parse_args(argv)
     ext = None
     reasons: Counter = Counter()
@@ -158,11 +155,15 @@ def main(argv=None, client=None) -> int:
             print(f"ERROR: --parser {args.parser} needs ANTHROPIC_API_KEY set in the environment",
                   file=sys.stderr)
             return 2
-        from desk.alerts_llm import DEFAULT_MODEL, Extractor
+        from desk.alerts_llm import DEFAULT_MODEL, PRICES, Extractor
+        model = args.model or DEFAULT_MODEL
+        if model not in PRICES:
+            print(f"ERROR: no price for model {model}; --max-cost cannot be enforced", file=sys.stderr)
+            return 2
         if client is None:
             import anthropic
             client = anthropic.Anthropic()
-        ext = Extractor(client=client, model=args.model or DEFAULT_MODEL, cache_path=args.cache)
+        ext = Extractor(client=client, model=model, cache_path=args.cache, max_cost=args.max_cost)
         parse_fn = _llm_parse_fn(args.parser, ext, reasons)
     rows = []
     for p in sorted(args.labels_dir.glob("*.csv")):
@@ -174,6 +175,13 @@ def main(argv=None, client=None) -> int:
         r = score(rows, parse_fn=parse_fn)
     except LabelError as e:
         print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:
+        from desk.alerts_llm import BudgetExceeded
+        if not isinstance(e, BudgetExceeded):
+            raise
+        print(f"STOPPED by --max-cost: {e}", file=sys.stderr)
+        _print_llm(args.parser, ext, reasons)
         return 2
     false_p = _pct(r["false"], r["parsed_entries"])
     miss_p = _pct(r["missed"], r["labelled_entries"])
@@ -191,7 +199,8 @@ def main(argv=None, client=None) -> int:
         print("exits linked: N/A (no exits labelled)")
     if ext is not None:
         _print_llm(args.parser, ext, reasons)
-    if not rows or r["unlabelled"] > 0 or r["labelled_entries"] == 0:
+    llm_bad = ext is not None and _llm_fail_pct(ext) > MAX_LLM_FAILED_PCT
+    if not rows or r["unlabelled"] > 0 or r["labelled_entries"] == 0 or llm_bad:
         print("INCOMPLETE")
         return 2
     ok = false_p <= 2 and miss_p <= 5 and (exit_p >= 95 or not has_exits)
@@ -199,11 +208,20 @@ def main(argv=None, client=None) -> int:
     return 0 if ok else 1
 
 
+MAX_LLM_FAILED_PCT = 2.0    # more failed rows than this and the score is INCOMPLETE
+
+
+def _llm_fail_pct(ext) -> float:
+    """llm_failed as a % of rows sent to the model (answered from the cache or a call)."""
+    failed = ext.statuses.get("llm_failed", 0)
+    return _pct(failed, failed + ext.statuses.get("ok", 0))
+
+
 def _print_llm(mode: str, ext, reasons: Counter) -> None:
     u = ext.usage
     print(f"parser: {mode}  model: {ext.model}")
     print(f"llm calls: {u.calls}  cache hits: {u.cache_hits}  llm_failed: {ext.statuses.get('llm_failed', 0)}"
-          f"  skipped: {ext.statuses.get('skipped', 0)}")
+          f" ({_llm_fail_pct(ext):.1f}% of rows sent)  skipped: {ext.statuses.get('skipped', 0)}")
     if mode == "agree":
         why = "  ".join(f"{k}={v}" for k, v in sorted(reasons.items())) or "none"
         print(f"disagreements: {why}")
