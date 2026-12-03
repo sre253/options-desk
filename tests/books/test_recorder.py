@@ -3,7 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from desk.books.model import Quote
-from desk.books.recorder import Recorder, in_quote_window
+from desk.books.recorder import CHAIN, Recorder, chain_symbols, in_quote_window
 from desk.books.schwab import occ_schwab
 from desk.books.settings import BooksSettings
 from desk.books.store import BooksStore
@@ -59,7 +59,7 @@ def test_tick_polls_watch_and_index(tmp_path):
     rec, ch, store, sc = make(tmp_path)
     ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0), TEXT)
     rec.tick(et(2026, 12, 3, 10, 0, 5))
-    assert sorted(sc.calls[0]) == sorted(watched(store) | {"$SPX"})
+    assert sorted(sc.calls[0]) == sorted(watched(store) | {"$SPX", "$XSP", "SPY"})
     srcs = {r[0] for r in store.conn.execute("select source from quotes")}
     assert srcs == {"schwab"}
 
@@ -108,13 +108,16 @@ def test_bad_alert_logged_and_next_processed(tmp_path):
 def test_settlement_at_1615(tmp_path):
     rec, ch, store, _ = make(tmp_path)
     ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0), TEXT)
-    rec.tick(et(2026, 12, 4, 16, 14, 59))
-    assert store.conn.execute("select count(*) from settlements").fetchone()[0] == 0
+    rec.tick(et(2026, 12, 4, 16, 14, 59))       # SPY (ETF) settles at 16:00, indexes at 16:15
+    assert [r[0] for r in store.conn.execute("select underlying from settlements")] == ["SPY"]
     rec.tick(et(2026, 12, 4, 16, 15, 5))
     rec.tick(et(2026, 12, 4, 16, 15, 10))
-    rows = store.conn.execute("select underlying, day, value, kind from settlements").fetchall()
-    assert [tuple(r) for r in rows] == [("SPX", "2026-12-04", 7450.0, "pm_close")]
-    assert len(store.events("settlement")) == 1
+    rows = store.conn.execute(
+        "select underlying, day, value, kind from settlements order by underlying").fetchall()
+    assert [tuple(r) for r in rows] == [("SPX", "2026-12-04", 7450.0, "pm_close"),
+                                        ("SPY", "2026-12-04", 7450.0, "close"),
+                                        ("XSP", "2026-12-04", 7450.0, "pm_close")]
+    assert len(store.events("settlement")) == 3
 
 
 def test_early_close_settlement_time(tmp_path):
@@ -124,9 +127,9 @@ def test_early_close_settlement_time(tmp_path):
                   "Sell SPX 7400C n Buy 7415C n collect $750 for 12/24")
     rec.tick(et(2026, 12, 24, 12, 59))
     rec.tick(et(2026, 12, 24, 13, 5))
-    assert store.conn.execute("select count(*) from settlements").fetchone()[0] == 0
+    assert [r[0] for r in store.conn.execute("select underlying from settlements")] == ["SPY"]
     rec.tick(et(2026, 12, 24, 13, 15, 1))
-    assert store.conn.execute("select count(*) from settlements").fetchone()[0] == 1
+    assert store.conn.execute("select count(*) from settlements").fetchone()[0] == 3
     assert in_quote_window(et(2026, 12, 24, 14, 0))     # R44: early close + 60 min
     assert not in_quote_window(et(2026, 12, 24, 14, 0, 1))
     assert not in_quote_window(et(2026, 12, 24, 21, 0))  # Dec 25 is a holiday
@@ -189,7 +192,7 @@ def test_settlement_kinds(tmp_path):
                   "Sell SPY 600C n Buy 601C n collect $50 for 12/4")
     rec.tick(et(2026, 12, 4, 16, 0, 5))
     assert [tuple(r) for r in store.conn.execute("select underlying, kind from settlements")] \
-        == [("SPY", "close")]
+        == [("SPY", "close")]       # 16:00: indexes settle at 16:15
 
 
 def test_restart_after_window_still_settles(tmp_path):
@@ -198,9 +201,9 @@ def test_restart_after_window_still_settles(tmp_path):
     rec.tick(et(2026, 12, 4, 16, 30))       # R44: 16:30 is inside the window: a full poll
     assert "$SPX" in sc.calls[0]
     assert store.conn.execute("select value from settlements").fetchone()[0] == 7450.0
-    assert len(store.events("settlement")) == 1
+    assert len(store.events("settlement")) == 3
     rec.tick(et(2026, 12, 4, 16, 31))
-    assert len(store.events("settlement")) == 1
+    assert len(store.events("settlement")) == 3
 
 
 def test_stale_quote_not_used_and_missed_once(tmp_path):
@@ -216,7 +219,7 @@ def test_stale_quote_not_used_and_missed_once(tmp_path):
     assert not store.events("settlement_missed")
     rec.tick(et(2026, 12, 4, 17, 0, 1))
     rec.tick(et(2026, 12, 4, 17, 1))
-    assert len(store.events("settlement_missed")) == 1
+    assert len(store.events("settlement_missed")) == 3
 
 
 def test_main_exits_3_when_login_lapses(tmp_path):
@@ -295,4 +298,168 @@ def test_evening_poll_watches_next_session_and_never_settles(tmp_path):
     assert sc.calls and "$SPX" in sc.calls[0]
     assert store.conn.execute("select count(*) from settlements").fetchone()[0] == 0
     rec.tick(et(2026, 12, 4, 21, 0))        # Fri evening: outside the window, nothing polled
-    assert len(sc.calls) == 1
+    assert len(sc.calls) == 2       # the evening poll: watch/underlyings, then the chain
+
+
+# --- C1: near-the-money chains for our own books ---------------------------------------------
+
+class SpotSchwab(FakeSchwab):
+    """Echo fake with realistic per-underlying last prices."""
+    SPOT = {"$SPX": 7403.2, "$XSP": 740.4, "SPY": 740.6}
+
+    def quotes(self, symbols):
+        self.calls.append(list(symbols))
+        return {s: Quote(s, self.ts, 1.0, 1.2, self.SPOT.get(s, 1.1)) for s in symbols}
+
+
+def chain_calls(sc):
+    return [c for c in sc.calls if any(s.startswith("SPXW  ") and "P0" in s for s in c)]
+
+
+def test_chain_symbols_spx():
+    syms = chain_symbols("SPX", 7403.2, date(2026, 12, 3))
+    assert len(syms) == 610 == len(set(syms))
+    strikes = {int(s[-8:]) // 1000 for s in syms}
+    assert min(strikes) == 7255 and max(strikes) == 7555
+    assert {s[12] for s in syms} == {"C", "P"}
+    assert {s[:6].strip() for s in syms} == {"SPXW"}
+    assert syms == chain_symbols("SPX", 7403.2, date(2026, 12, 3))
+
+
+def test_chain_symbols_skip_weekend_and_holiday():
+    exp = lambda syms: sorted({s[6:12] for s in syms})
+    # Wed 12/23: 12/23, 12/24, (12/25 holiday), 12/28, 12/29, 12/30
+    assert exp(chain_symbols("SPX", 7400, date(2026, 12, 23))) == \
+        ["261223", "261224", "261228", "261229", "261230"]
+    # a Saturday starts at the next session
+    assert exp(chain_symbols("XSP", 740, date(2026, 12, 5)))[0] == "261207"
+    assert len(exp(chain_symbols("XSP", 740, date(2026, 12, 5)))) == 3
+
+
+def test_chain_symbols_xsp_and_spy_rounding():
+    x = chain_symbols("XSP", 740.4, date(2026, 12, 3))
+    assert len(x) == 3 * 31 * 2
+    assert {int(s[-8:]) // 1000 for s in x} == set(range(725, 756))
+    assert {s[:6].strip() for s in x} == {"XSP"}
+    y = chain_symbols("SPY", 740.6, date(2026, 12, 3))
+    assert {int(s[-8:]) // 1000 for s in y} == set(range(726, 757))
+    assert {s[:6].strip() for s in y} == {"SPY"}
+
+
+def test_chain_polled_with_empty_watch_table(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
+    rec.tick(et(2026, 12, 3, 10, 0))
+    assert watched(store) == set()
+    assert sorted(sc.calls[0]) == ["$SPX", "$XSP", "SPY"]
+    assert len(sc.calls) == 2 and len(sc.calls[1]) == 610 + 186 + 186
+    n = store.conn.execute("select count(*) from quotes").fetchone()[0]
+    assert n == 3 + 982
+
+
+def test_chain_not_polled_outside_window(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
+    rec.tick(et(2026, 12, 3, 18, 0))
+    rec.tick(et(2026, 12, 5, 12, 0))
+    assert sc.calls == []
+
+
+def test_chain_cadence_fast_in_session(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
+    t0 = et(2026, 12, 3, 10, 0)
+    for i in range(0, 125, 3):
+        rec.tick(t0 + timedelta(seconds=i))
+    big = [c for c in sc.calls if len(c) > 100]
+    assert len(big) == 3            # t=0, ~60, ~120: one batch per minute, not per 3 s tick
+    assert len(sc.calls) == len(big) + 42
+
+
+def test_chain_cadence_slow_in_evening(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
+    t0 = et(2026, 12, 2, 21, 0)
+    for i in range(0, 601, 3):
+        rec.tick(t0 + timedelta(seconds=i))
+    assert len([c for c in sc.calls if len(c) > 100]) == 3    # 21:00, 21:05, 21:10
+    # the evening chain targets the next session
+    first = [c for c in sc.calls if len(c) > 100][0]
+    assert min(s[6:12] for s in first) == "261203"
+
+
+def test_chain_fast_until_settle_time_then_slow(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
+    for i in range(0, 120, 3):
+        rec.tick(et(2026, 12, 3, 16, 14) + timedelta(seconds=i))   # 16:14 -> 16:16
+    assert len([c for c in sc.calls if len(c) > 100]) == 2   # fast before 16:15, then slow
+
+
+def test_chain_symbols_not_watched_nor_requested_twice(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0),
+                  "Sell SPX 7400C n Buy 7415C n collect $750 for 12/3")
+    rec.tick(et(2026, 12, 3, 10, 0, 5))
+    assert len(watched(store)) == 10
+    assert not any(s.startswith("SPXW  261203P") for s in watched(store))
+    sent = [s for c in sc.calls for s in c]
+    assert len(sent) == len(set(sent))
+    assert "SPXW  261203C07400000" in sc.calls[0] and "SPXW  261203C07400000" not in sc.calls[1]
+
+
+def test_chain_failure_keeps_watch_quotes(tmp_path):
+    class ChainDown(SpotSchwab):
+        def quotes(self, symbols):
+            if len(symbols) > 100:
+                self.calls.append(list(symbols))
+                raise RuntimeError("x")
+            return super().quotes(symbols)
+    rec, ch, store, sc = make(tmp_path, schwab=ChainDown())
+    rec.tick(et(2026, 12, 3, 10, 0))
+    assert store.conn.execute("select count(*) from quotes").fetchone()[0] == 3
+    assert len(store.events("chain_error")) == 1 and not store.events("quote_gap")
+
+
+def test_settlements_for_chain_underlyings_without_watch_rows(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
+    sc.ts = et(2026, 12, 3, 16, 16)
+    rec.tick(et(2026, 12, 3, 16, 15, 5))
+    rows = {tuple(r) for r in store.conn.execute("select underlying, kind from settlements")}
+    assert rows == {("SPX", "pm_close"), ("XSP", "pm_close"), ("SPY", "close")}
+    assert watched(store) == set()
+
+
+def test_settlement_missed_covers_chain_underlyings(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=FakeSchwab(None))
+    rec.tick(et(2026, 12, 3, 17, 0, 1))
+    rec.tick(et(2026, 12, 3, 17, 1))
+    assert sorted(e["detail"] for e in store.events("settlement_missed")) == \
+        ["SPX 2026-12-03", "SPY 2026-12-03", "XSP 2026-12-03"]
+
+
+def test_chain_no_spot_once_per_underlying_per_day(tmp_path):
+    class NoSpy(SpotSchwab):
+        def quotes(self, symbols):
+            out = super().quotes(symbols)
+            out.pop("SPY", None)
+            return out
+    rec, ch, store, sc = make(tmp_path, schwab=NoSpy())
+    for i in range(0, 200, 3):
+        rec.tick(et(2026, 12, 3, 10, 0) + timedelta(seconds=i))
+    ev = store.events("chain_no_spot")
+    assert [e["detail"] for e in ev] == ["SPY 2026-12-03"]
+    assert not any(s.startswith("SPY   ") for c in sc.calls for s in c)
+    rec.tick(et(2026, 12, 4, 10, 0))
+    assert len(store.events("chain_no_spot")) == 2
+
+
+def test_request_count_under_schwab_limit(tmp_path):
+    import math
+    from desk.books.schwab import MAX_SYMBOLS
+    rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
+    for i in range(3):      # about 20 watched symbols per poll plus the underlyings
+        rec.store.add_watch(f"SPXW  261203C0{7400 + 5 * i}000", "SPX", date(2026, 12, 3),
+                            et(2026, 12, 3, 9, 0), "t")
+    for i in range(17):
+        rec.store.add_watch(f"SPXW  261204C0{7400 + 5 * i}000", "SPX", date(2026, 12, 4),
+                            et(2026, 12, 3, 9, 0), "t")
+    for i in range(0, 60, 3):
+        rec.tick(et(2026, 12, 3, 10, 0) + timedelta(seconds=i))
+    reqs = sum(math.ceil(len(c) / MAX_SYMBOLS) for c in sc.calls)
+    assert 20 < reqs <= rec.s.SCHWAB_MAX_REQ_PER_MIN

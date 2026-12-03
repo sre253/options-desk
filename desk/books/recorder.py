@@ -27,6 +27,14 @@ AFTER_CLOSE_MIN = 60        # ... and runs to close + 60 min (17:00; early close
 OUTSIDE_SLEEP_S = 60
 AUTH_FAIL_LIMIT = 5         # consecutive polls failing on auth (e.g. token invalidated by another login)
 AUTH_ERRORS = {"AuthFailed", "NoToken"}
+CHAIN = {            # underlying: (strike step, half-width in points, number of expiries)
+    "SPX": (5, 150, 5),
+    "XSP": (1, 15, 3),
+    "SPY": (1, 15, 3),
+}
+CHAIN_FAST_S = 60    # chain poll interval 09:30 to close + 15 min (settlement time)
+CHAIN_SLOW_S = 300   # chain poll interval at other times inside the quote window
+OPEN = time(9, 30)
 
 
 def _close_time(day: date) -> time:
@@ -56,6 +64,24 @@ def underlying_symbol(underlying: str) -> str:
     return index_symbol(underlying) if underlying in INDEXES else underlying
 
 
+def chain_symbols(underlying: str, spot: float, day: date) -> list[str]:
+    """Near-the-money chain for our own books: strikes centre +- half-width, first N sessions."""
+    step, half, n = CHAIN[underlying]
+    centre = round(spot / step) * step
+    strikes = [centre + k * step for k in range(-(half // step), half // step + 1)]
+    strikes = [k for k in strikes if k > 0]
+    expiries, d = [], day if is_session(day) else next_session(day)
+    while len(expiries) < n:
+        expiries.append(d)
+        d = next_session(d)
+    out = []
+    for e in expiries:
+        root, _ = option_root(underlying, e)
+        for right in ("C", "P"):
+            out.extend(occ_schwab(root, e, right, k) for k in strikes)
+    return list(dict.fromkeys(out))
+
+
 def _iso_dt(s: str) -> datetime:
     d = datetime.fromisoformat(s)
     return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
@@ -69,6 +95,7 @@ class Recorder:
         self.channels = list(dict.fromkeys(self.channels))
         self._gap_count, self._gap_logged = 0, None
         self.auth_failures = 0      # consecutive polls that failed on Schwab auth
+        self._chain_next = None     # when the next chain request is due
 
     def tick(self, now: datetime) -> None:
         for step in (self._read_alerts, self._poll):
@@ -144,10 +171,9 @@ class Recorder:
         if in_quote_window(now):
             in_session = is_session(today) and local <= self._cutoff(today)
             day = today if in_session else next_session(today)    # evening: the next session
-            unders = self.store.active_underlyings(day)
-            if not unders:
-                return
-            symbols = self.store.active_watch(day) + [underlying_symbol(u) for u in unders]
+            unders = list(dict.fromkeys(self.store.active_underlyings(day) + list(CHAIN)))
+            watch = self.store.active_watch(day)
+            symbols = watch + [underlying_symbol(u) for u in unders]
             got = self.schwab.quotes(symbols)
             self._track_gap(now, got)
             if got:
@@ -155,8 +181,45 @@ class Recorder:
                 self.store.add_quotes(list(got.values()), "schwab", seen_at=now)
                 if in_session:
                     self._settle(now, today, got)
+                self._poll_chain(now, day, set(watch), got)
         elif is_session(today):
             self._mark_missed(now, today)
+
+    def _poll_chain(self, now: datetime, day: date, watched: set, got: dict) -> None:
+        """Near-the-money chains, on their own cadence. Never loses the watch quotes (already
+        stored) and never touches the watch table."""
+        if self._chain_next is not None and now < self._chain_next:
+            return
+        local = now.astimezone(ET)
+        today = local.date()
+        fast = (is_session(today) and _at(today, OPEN) <= local <= settle_time("SPX", today))
+        self._chain_next = now + timedelta(seconds=CHAIN_FAST_S if fast else CHAIN_SLOW_S)
+        try:
+            symbols = []
+            done = None
+            for u in CHAIN:
+                q = got.get(underlying_symbol(u))
+                if q is None or q.last is None:
+                    if done is None:
+                        done = {e["detail"] for e in self.store.events("chain_no_spot")}
+                    if f"{u} {day}" not in done:
+                        self.store.add_event(now, "chain_no_spot", f"{u} {day}")
+                    continue
+                symbols += [x for x in chain_symbols(u, q.last, day) if x not in watched]
+            symbols = list(dict.fromkeys(symbols))
+            if not symbols:
+                return
+            quotes = self.schwab.quotes(symbols)
+            if quotes:
+                self.store.add_quotes(list(quotes.values()), "schwab", seen_at=now)
+            else:
+                log.warning("chain request returned nothing")
+        except Exception as e:
+            log.error("chain poll failed: %s", type(e).__name__)
+            self.store.add_event(now, "chain_error", type(e).__name__)
+
+    def _settling(self, day: date) -> list[str]:
+        return sorted(set(self.store.expiring_underlyings(day)) | set(CHAIN))
 
     def _cutoff(self, day: date) -> datetime:
         return _at(day, _close_time(day), AFTER_CLOSE_MIN)
@@ -177,7 +240,7 @@ class Recorder:
 
     def _settle(self, now: datetime, today: date, got: dict) -> None:
         local = now.astimezone(ET)
-        for u in self.store.expiring_underlyings(today):
+        for u in self._settling(today):
             q = got.get(underlying_symbol(u))
             if (q is None or q.last is None or self.store.has_settlement(u, today)
                     or local < settle_time(u, today)
@@ -190,7 +253,7 @@ class Recorder:
                 self.store.add_event(now, "settlement", f"{u} {today} {value}")
 
     def _pending(self, today: date) -> list[str]:
-        return [u for u in self.store.expiring_underlyings(today)
+        return [u for u in self._settling(today)
                 if not self.store.has_settlement(u, today)]
 
     def _mark_missed(self, now: datetime, today: date) -> None:
