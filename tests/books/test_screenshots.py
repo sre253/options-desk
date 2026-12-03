@@ -137,11 +137,11 @@ def test_transient_errors_do_not_burn_attempts(tmp_path):
 def test_sdk_transient_classes(tmp_path):
     import pytest
     anthropic = pytest.importorskip("anthropic")
-    httpx = pytest.importorskip("httpx")
+    httpx2 = pytest.importorskip("httpx2")
     store, db = _setup(tmp_path)
     for _ in range(4):
         _run(store, db, FakeClient(raises=anthropic.APIConnectionError(
-            request=httpx.Request("POST", "http://x"))))
+            request=httpx2.Request("POST", "http://x"))))
     assert store.screen_read_row("T1", 100)["attempts"] == 0
 
 

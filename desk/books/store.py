@@ -73,9 +73,9 @@ class BooksStore:
             self.conn.execute("drop table screen_reads_old")
 
     def _migrate(self) -> None:
-        self._migrate_screen_reads()
         """Pre-R33 quotes table (primary key symbol, ts; no observation columns): rebuild it
         with seen_first = seen_last = ts for the existing rows."""
+        self._migrate_screen_reads()
         cols = [r[1] for r in self.conn.execute("pragma table_info(quotes)")]
         if not cols or "seen_first" in cols:
             return
