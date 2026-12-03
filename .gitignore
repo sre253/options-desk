@@ -8,6 +8,7 @@ build/
 dist/
 *.egg-info/
 data/
+!desk/books/data/
 backtests/
 .venv/
 *.session

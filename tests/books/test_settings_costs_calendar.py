@@ -1,4 +1,8 @@
+import shutil
+import subprocess
 from datetime import date, time
+
+import pytest
 
 from desk.books.calendar import (early_close, events_on, is_session, load_events,
                                  next_session)
@@ -29,8 +33,21 @@ def test_events_on_fomc_day(tmp_path):
     assert [(e.kind, e.time_et) for e in evs] == [("FOMC", time(14, 0))]
 
 
+def test_commission_ndxp_and_rutw():
+    assert commission("NDXP", 1, 2) == round(2 * (0.65 + 0.75), 2)
+    assert commission("RUTW", 1, 2) == round(2 * (0.65 + 0.18), 2)
+
+
 def test_default_events_file_ships():
     assert load_events()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git unavailable")
+def test_events_csv_is_tracked():
+    from desk.books.calendar import EVENTS_CSV
+    r = subprocess.run(["git", "ls-files", "--error-unmatch", EVENTS_CSV.name],
+                       cwd=EVENTS_CSV.parent, capture_output=True)
+    assert r.returncode == 0, "events.csv is untracked/ignored; git archive deploys would miss it"
 
 
 def test_is_session_christmas_and_weekend():

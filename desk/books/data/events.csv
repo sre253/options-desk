@@ -1,0 +1,16 @@
+# Sources: BLS https://www.bls.gov/schedule/news_release/cpi.htm and /empsit.htm; Fed https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm; BEA https://www.bea.gov/news/schedule
+# BEA 2027 schedule not yet published (GDP/PCE after 2026-12-23 omitted). FOMC time is the 2:00 p.m. ET statement.
+date,time_et,kind
+2026-12-04,08:30,NFP
+2026-12-09,14:00,FOMC
+2026-12-10,08:30,CPI
+2026-12-23,08:30,GDP
+2026-12-23,08:30,PCE
+2027-01-08,08:30,NFP
+2027-01-13,08:30,CPI
+2027-01-27,14:00,FOMC
+2027-02-05,08:30,NFP
+2027-02-11,08:30,CPI
+2027-03-05,08:30,NFP
+2027-03-10,08:30,CPI
+2027-03-17,14:00,FOMC
