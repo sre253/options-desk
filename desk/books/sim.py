@@ -1,0 +1,122 @@
+"""Simulated fill model and marks shared by every paper book. Pure functions, no I/O."""
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta
+from typing import Callable, Literal
+from zoneinfo import ZoneInfo
+
+from desk.books.calendar import early_close, is_session, next_session
+from desk.books.model import Quote
+
+ET = ZoneInfo("America/New_York")
+OPEN = time(9, 30)
+CLOSE = time(16, 0)
+EPS = 1e-9
+
+
+@dataclass(frozen=True)
+class Leg:
+    symbol: str
+    side: Literal["sell", "buy"]
+    qty: int = 1
+
+
+@dataclass(frozen=True)
+class Order:
+    id: str
+    account: str
+    legs: list[Leg]
+    limit: float
+    is_credit: bool
+    created_at: datetime
+    deadline: datetime
+    purpose: Literal["open", "close"]
+    ref: str
+
+
+def combo_quote(legs: list[Leg], quotes: dict[str, Quote],
+                *, credit: bool | None = None) -> tuple[float, float] | None:
+    """(bid, ask) of the combo; credit orientation unless the buys outweigh the sells."""
+    qs = []
+    for leg in legs:
+        quote = quotes.get(leg.symbol)
+        if quote is None:
+            return None
+        qs.append((leg, quote))
+    if credit is None:
+        sell_mid = sum(l.qty * (x.bid + x.ask) / 2 for l, x in qs if l.side == "sell")
+        buy_mid = sum(l.qty * (x.bid + x.ask) / 2 for l, x in qs if l.side == "buy")
+        credit = sell_mid >= buy_mid
+    near, far = ("sell", "buy") if credit else ("buy", "sell")
+    bid = (sum(l.qty * x.bid for l, x in qs if l.side == near)
+           - sum(l.qty * x.ask for l, x in qs if l.side == far))
+    ask = (sum(l.qty * x.ask for l, x in qs if l.side == near)
+           - sum(l.qty * x.bid for l, x in qs if l.side == far))
+    return bid, ask
+
+
+def executable_credit(bid: float, ask: float, f: float = 0.5) -> float:
+    return bid + f * (ask - bid)
+
+
+def executable_debit(bid: float, ask: float, f: float = 0.5) -> float:
+    return ask - f * (ask - bid)
+
+
+def try_fill(order: Order, now: datetime, quotes: dict[str, Quote],
+             delay_s: float = 2.0, max_age_s: float = 5.0, f: float = 0.5) -> float | None:
+    """Fill price (the limit) or None. `quotes` holds the latest quote per symbol at or before now."""
+    if now > order.deadline:
+        return None
+    earliest = order.created_at + timedelta(seconds=delay_s)
+    if now < earliest:
+        return None
+    for leg in order.legs:
+        quote = quotes.get(leg.symbol)
+        if quote is None or quote.ts < earliest or quote.ts > now:
+            return None
+        if (now - quote.ts).total_seconds() > max_age_s:
+            return None
+    cq = combo_quote(order.legs, quotes, credit=order.is_credit)
+    if cq is None:
+        return None
+    bid, ask = cq
+    if order.is_credit:
+        ok = executable_credit(bid, ask, f) >= order.limit - EPS
+    else:
+        ok = executable_debit(bid, ask, f) <= order.limit + EPS
+    return order.limit if ok else None
+
+
+def mark_to_close(legs: list[Leg], quotes: dict[str, Quote], now: datetime,
+                  max_age_s: float = 5.0) -> tuple[float | None, bool]:
+    """Natural cost to close an open position (sell legs at ask, buy legs at bid) and a stale flag."""
+    cost = 0.0
+    stale = False
+    for leg in legs:
+        quote = quotes.get(leg.symbol)
+        if quote is None:
+            return None, True
+        if (now - quote.ts).total_seconds() > max_age_s:
+            stale = True
+        cost += leg.qty * (quote.ask if leg.side == "sell" else -quote.bid)
+    return cost, stale
+
+
+def entry_deadline(received_at: datetime, sessions: Callable = is_session,
+                   minutes: int = 10) -> datetime:
+    """received_at + minutes during regular hours, else next regular open + minutes."""
+    local = received_at.astimezone(ET)
+    day = local.date()
+    if sessions(day):
+        close = early_close(day) or CLOSE
+        t = local.timetz().replace(tzinfo=None)
+        if OPEN <= t < close:
+            return local + timedelta(minutes=minutes)
+        if t < OPEN:
+            return datetime.combine(day, OPEN, tzinfo=ET) + timedelta(minutes=minutes)
+    nxt = day
+    while True:
+        nxt = next_session(nxt)
+        if sessions(nxt):
+            break
+    return datetime.combine(nxt, OPEN, tzinfo=ET) + timedelta(minutes=minutes)
