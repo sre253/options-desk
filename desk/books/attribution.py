@@ -93,7 +93,7 @@ def reconcile(follow: BookResult, disc: BookResult, attr: Attribution) -> tuple[
 
 def funnel(result: BookResult, events, channel: str | None = None) -> Funnel:
     """Coverage for one account. received: distinct non-duplicate `new` events; supported:
-    entry alerts with a resolvable expiry; affordable: entries the book accepted (follow: not
+    entry alerts with a resolvable expiry and a plausible credit; affordable: entries the book accepted (follow: not
     unaffordable; disciplined: governor accepted); filled; closed (closed or settled)."""
     seen, received, entries = set(), 0, set()
     for ev in sorted((e for e in events if e.kind == "new"
@@ -109,6 +109,8 @@ def funnel(result: BookResult, events, channel: str | None = None) -> Funnel:
                 continue
             key = alert_key(ev.channel, ev.message_id, ev.id, n)
             n += 1
+            if "credit_implausible" in a.flags:     # skipped by every book (R37)
+                continue
             try:
                 resolve_alert_expiry(a.expiry_rule, ev.posted_at, ev.read_at)
             except ValueError:

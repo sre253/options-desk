@@ -235,15 +235,17 @@ def test_flag_only_edit_is_cosmetic():
 
 # --- I4: implausible credit is logged; the book falls back to mid --------------------------
 
-def test_implausible_credit_logged_and_mid_used():
+def test_implausible_credit_entry_is_skipped_by_both_books():
+    from desk.books.attribution import funnel
     from tests.books.test_followers import at, ev, run, spread
     quotes = spread(7410, 7430, at(10, 0, 3), at(10, 1), 2.00, 2.20)
-    res = run([ev(1, "Sell SPX 7410C n Buy 7430C n collect $5 for today", at(10, 0))], quotes,
-              [FollowBook("unlimited")])
-    f = res["t1_follow/unlimited"]
-    assert ("T1:1:1:0", ("credit_implausible",)) in codes(f)
-    [t] = f.trades
-    assert t.entry == pytest.approx(2.10)
+    events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $5 for today", at(10, 0))]
+    res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    for r in res.values():
+        assert ("T1:1:1:0", ("credit_implausible",)) in codes(r)
+        assert r.trades == [] and not any(d.accepted for d in r.decisions)
+        f = funnel(r, events)
+        assert (f.received, f.supported) == (1, 0)
 
 
 # --- I5: SPX third Friday trades SPXW (PM) unless the alert says AM / monthly -----------------

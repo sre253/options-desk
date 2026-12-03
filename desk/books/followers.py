@@ -272,8 +272,9 @@ class _Book:
         except (ValueError, KeyError):
             ctx.log(now, key, "unresolvable")
             return []
-        if "credit_implausible" in a.flags:     # the limit falls back to mid, like no credit
+        if "credit_implausible" in a.flags:     # R37: the alert's numbers are suspect: skip
             ctx.log(now, key, "credit_implausible")
+            return []
         legs = [Leg(occ_schwab(root, expiry, a.right, a.short), "sell"),
                 Leg(occ_schwab(root, expiry, a.right, a.long), "buy")]
         width = abs(a.long - a.short)
