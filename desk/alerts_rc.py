@@ -96,9 +96,20 @@ _FUTURES = frozenset({"ES", "MES", "NQ", "MNQ", "RTY", "YM", "MYM"})
 _FUT_RX = re.compile(r"(?<![A-Za-z0-9])(?:/?(?-i:(M?ES|M?NQ|RTY|M?YM))|/(es|nq|rty|ym))(?![A-Za-z0-9])", re.I)
 # entry guards: a negated, hypothetical, conditional, past or questioned "Sell" is not an entry
 _SELL_AT = re.compile(r"\bsell\b", re.I)
-_ENTRY_NEG = re.compile(r"\b(?:don['’]?t|dont|never|not|no)\s+(?:ever\s+)?$", re.I)
+# a negation within the 4 words before a verb ("no need to stop out", "I wouldn't trim");
+# "don't miss" is a headline flag, not a negation; a comma or other punctuation ends the reach
+_NEG4 = re.compile(
+    r"\b(?:not|no|never|don['’]?t|dont|won['’]?t|wouldn['’]?t|shouldn['’]?t|can['’]?t|cannot)\b"
+    r"(?!\s+miss\b)(?:\s+[\w'’]+){0,3}\s+$", re.I)
+_NEG_LOOK = 50
+# a sentence that opens like a question is one, with or without "?"
+_QUESTION_START = re.compile(
+    r"^\W*(?:should|shall|do|does|did|could|would|is\s+it|are\s+we|can\s+(?:we|i)"
+    r"|will\s+(?:we|i|you|u|they|it|this|that))\b", re.I)
+# order and reader conditions ("if filled", "when you can"): still an instruction now
+_ORDER_COND = r"(?!\s+(?:filled|fills?|it\s+fills|any\s*one|you|u)\b)"
 _ENTRY_WOULD = re.compile(r"\b(?:would|\w+['’]d)\s+(?:\w+\s+)?$", re.I)
-_ENTRY_COND = re.compile(r"\b(?:when|once|if\b(?!\s+(?:filled|fills?|any\s*one|you|u)\b))", re.I)
+_ENTRY_COND = re.compile(rf"\b(?:when|once|if)\b{_ORDER_COND}", re.I)
 _ENTRY_PAST = re.compile(
     r"\b(?:yesterday|earlier|ago|said|was|were|recap|last\s+(?:week|night|time|session|trade"
     r"|mon\w*|tue\w*|wed\w*|thu\w*|fri\w*))\b", re.I)
@@ -211,7 +222,13 @@ _TRIGGER = re.compile(
 )
 # after a stop-loss verb: a level or a condition, not an exit now
 _STOP_LEVEL_AFTER = re.compile(r"^\s*(?:(?:is|at|if|when|once|above|below|near|of|=|@)\b|[=@:]|\$?\d)", re.I)
-_NEGATED_BEFORE = re.compile(r"\b(?:no|not|don['’]?t|dont|never|won['’]?t|didn['’]?t)\s+$", re.I)
+# after a verb, in the same sentence: a price condition ("if it hits 7400", "once it drops")
+_COND_AFTER = re.compile(rf"\b(?:if|when|once|after|until)\b{_ORDER_COND}", re.I)
+# after a verb or a "N% on strikes", in the same clause: later talk ("soon", "maybe tomorrow"),
+# unless "now"/"here" anchors the action first ("trim 80% here and hold the rest for later")
+_LATER_AFTER = re.compile(
+    r"^(?:(?!\b(?:and|n|but|hold\w*|keep\w*|now|here)\b)[^,;.!?\n]){0,60}?"
+    r"\b(?:soon|later|tomorrow|tmrw|maybe|next\s+week|coming|eventually|tonight)\b", re.I)
 _BARE_MAX_WORDS = 3
 # a bare "Trim" is a generic exit only as the whole message, with at most now/here/it/them/please
 _BARE_ALONE = re.compile(
@@ -457,10 +474,11 @@ def _entries(text: str) -> list[tuple[int, int, EntryAlert]]:
         sent_end = seps[bisect_left(seps, m_end)]
         lo, hi = max(sent_start, m_start - _WINDOW), min(sent_end, m_end + _WINDOW)
         sentence = text[lo:hi]
-        before_sell = text[max(sent_start, sell_start - 30):sell_start]
-        if (_ENTRY_NEG.search(before_sell) or _ENTRY_WOULD.search(before_sell)
+        before_sell = text[max(sent_start, sell_start - _NEG_LOOK):sell_start]
+        whole = text[sent_start:sent_end]
+        if (_NEG4.search(before_sell) or _ENTRY_WOULD.search(before_sell)
                 or _ENTRY_COND.search(sentence) or _ENTRY_PAST.search(sentence)
-                or text[sent_start:sent_end].rstrip().endswith("?")):
+                or whole.rstrip().endswith("?") or _QUESTION_START.match(whole)):
             continue                # "Don't sell ...", "we'd sell ... if ...", "Yesterday: Sell ...?"
         if kind == "pair":
             # one verb and a pair: only with a plausible credit written in the same sentence
@@ -651,22 +669,31 @@ def _exits(text: str) -> list[tuple[int, ExitAlert]]:
                if not _HOLDER_BEFORE.search(text[max(0, x.start() - 20):x.start()])]
     past = [x.start() for x in _PAST_TIME.finditer(text)]
     conditional = [x.start() for x in _CONDITIONAL_CLAUSE.finditer(text)]
-    question = [text[a:b].rstrip().endswith("?") for a, b in zip(sent_starts, sent_ends)]
+    question = [text[a:b].rstrip().endswith("?") or bool(_QUESTION_START.match(text[a:b]))
+                for a, b in zip(sent_starts, sent_ends)]
     for m in _STRIKES_PCT.finditer(text):
         i = bisect_right(sent_starts, m.start()) - 1
         lo, hi = max(sent_starts[i], m.start() - _WINDOW), min(max(sent_ends[i], m.end()), m.end() + _WINDOW)
         if (question[i] or _PCT_STATUS_BEFORE.search(text[max(sent_starts[i], m.start() - 25):m.start()])
                 or _any_in(narrative, lo, hi) or _any_in(holding, lo, hi)
-                or _any_in(conditional, lo, hi)):
-            continue                # a status, recap, target or question, not an instruction
+                or _any_in(conditional, lo, hi) or _LATER_AFTER.search(text[m.end():m.end() + 70])
+                or _NEG4.search(text[max(sent_starts[i], m.start() - _NEG_LOOK):m.start()])):
+            continue                # a status, recap, target, later talk or question: not an instruction
         add(_targets(text[m.start():m.end()], m.start()))
     few_words = (len(text.split()) <= _BARE_MAX_WORDS and "?" not in text
                  and bool(_BARE_ALONE.match(text)))
     for t in _TRIGGER.finditer(text):
         if _NOT_NOW_BEFORE.search(text[max(0, t.start() - 25):t.start()]):
             continue
-        if _NEGATED_BEFORE.search(text[max(0, t.start() - 12):t.start()]):
-            continue                # "don't stop out ...", "never take loss ..."
+        roll = t.group(0)[:4].lower() == "roll"
+        i = bisect_right(sent_starts, t.start()) - 1
+        s0, s1 = sent_starts[i], sent_ends[i]
+        if _NEG4.search(text[max(s0, t.start() - _NEG_LOOK):t.start()]):
+            continue                # "don't stop out ...", "no need to take loss ..."
+        if not roll and _LATER_AFTER.search(text[t.end():t.end() + 70]):
+            continue                # "trim 50% on 7410/7425 soon" (rolling "into next week" is the point)
+        if _COND_AFTER.search(text[t.end():min(s1, t.end() + _WINDOW)]):
+            continue                # "take gains ... if it hits 7400"
         if t.group("stop") and _STOP_LEVEL_AFTER.search(text[t.end():t.end() + 12]):
             continue
         if t.group(0)[:4].lower() == "trim" and _TRIM_LATER.search(text[t.end():t.end() + 60]):
@@ -675,8 +702,6 @@ def _exits(text: str) -> list[tuple[int, ExitAlert]]:
         # fall back to a generic exit
         needs_target = bool(t.group("count") or (t.group("bare") and not few_words)
                             or _NEEDS_TARGET.match(t.group(0)))
-        i = bisect_right(sent_starts, t.start()) - 1
-        s0, s1 = sent_starts[i], sent_ends[i]
         if question[i]:
             continue                # "SL hit?", "should I trim 2 of 3 ...?"
         if ((t.group("stop") or t.group(0)[:4].lower() == "took")

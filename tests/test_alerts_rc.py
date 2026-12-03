@@ -899,3 +899,72 @@ def test_x2f_hyphen_times_are_not_pairs():
 def test_x2f_took_with_past_time_is_a_recap():
     assert parse("took profits on SPX 7410/7425 bear calls yesterday") == []
     assert parse("took gains on SPX 7410/7425 bear calls") == [X("strikes", "SPX", "C", 7410.0, 7425.0)]
+
+
+# --- X2 fix round 2 (synthetic strings) ------------------------------------------------------
+
+def test_x2r2_negation_within_four_words():
+    for t in ("no need to stop out SPX bull puts", "not going to stop out SPX bull puts",
+              "don't wanna take loss on SPX bear calls", "I wouldn't trim SPX bear calls",
+              "Don't ever stop out SPX bull puts", "we really shouldn't book gains on SPX bear calls yet",
+              "can't close 7410/7425 bear calls", "no need to sell SPX 7410C / Buy 7425C collect $300",
+              "not going to Sell 7410/7425C collect $300"):
+        assert parse(t) == [], t
+
+
+def test_x2r2_later_words_on_every_exit_path():
+    for t in ("trim 50% on 7410/7425 maybe tomorrow", "trim 50% on 7410/7425 soon", "50% on 7410/7425 later",
+              "80% on 7410/7425 tomorrow", "take gains on SPX bear calls next week",
+              "Close 7410/7425 bear calls soon", "stop out SPX bull puts maybe", "80% on 7410/7425 coming"):
+        assert parse(t) == [], t
+    assert parse("Trim 80% here and hold the rest for later") == [X("generic")]
+    assert parse("Take gains now on SPX bear calls, more tomorrow") == [X("underlying_side", "SPX", "C")]
+
+
+def test_x2r2_conditions_after_the_verb():
+    for t in ("take gains on SPX bear calls if it hits 7400", "Close 7410/7425 bear calls once it drops",
+              "stop out SPX bull puts when it breaks 7300", "book gains on SPX bear calls after the open",
+              "trim 50% on 7410/7425 until it pins"):
+        assert parse(t) == [], t
+    for t in ("take gains on SPX bear calls if filled", "Close 7410/7425 bear calls when you can",
+              "take gains on SPX bear calls if you want", "take gains on SPX bear calls, u can"):
+        assert parse(t) != [], t
+
+
+def test_x2r2_questions_without_question_mark():
+    for t in ("should we take gains on SPX bear calls", "do we stop out SPX bull puts",
+              "is it time to trim 50% on 7410/7425", "should I sell SPX 7410C / Buy 7425C collect $300",
+              "can we close 7410/7425 bear calls", "would 80% on 7410/7425 be enough",
+              "will we book gains on SPX bear calls"):
+        assert parse(t) == [], t
+    # a question in an earlier sentence does not void the instruction
+    assert parse("Should we wait. No. Take gains on SPX bear calls") == [X("underlying_side", "SPX", "C")]
+
+
+def test_x2r2_entry_order_exemptions():
+    assert _e(parse("Sell SPX 7410C / Buy 7425C collect $300 when you can")) == (
+        "SPX", 7410.0, 7425.0, "C", "today", 3.00)
+    assert _e(parse("Sell 7410P / Buy 7400P collect $55 once filled")) == (
+        "SPX", 7410.0, 7400.0, "P", "today", 0.55)
+    assert _e(parse("Sell 7410P / Buy 7400P collect $55 when it fills"))[0] == "SPX"
+
+
+def test_x2r2_positives_kept():
+    assert _e(parse("Sell SPX 7410C / Buy 7425C collect $300"))[0] == "SPX"
+    assert _e(parse("Sell 7410P / Buy 7400P collect $55 for tomorrow")) == (
+        "SPX", 7410.0, 7400.0, "P", "tomorrow", 0.55)
+    assert parse("Book gains on SPX bear calls") == [X("underlying_side", "SPX", "C")]
+    assert parse("Close 7410/7425 bear calls") == [X("strikes", None, "C", 7410.0, 7425.0)]
+    assert parse("take stop loss on SPX bear calls") == [X("underlying_side", "SPX", "C")]
+    assert parse("80% on 7410/7425 bear calls") == [X("strikes", None, "C", 7410.0, 7425.0)]
+    assert parse("Trim") == [X("generic")] and parse("Trim now") == [X("generic")]
+
+
+def test_x2r2_time_bounded():
+    cases = ["no need to " * 360 + "stop out SPX bull puts", "not going to ever really " * 160,
+             "take gains on SPX bear calls if " * 125, "should we take gains " * 190,
+             "80% on 7410/7425 later " * 170, "trim 50% here soon " * 210,
+             "Sell SPX 7410C / Buy 7425C collect $300 when you can " * 75, "do we " * 660]
+    parse(cases[0])
+    for text in cases:
+        assert _slowest(text) < 0.05, text[:30]
