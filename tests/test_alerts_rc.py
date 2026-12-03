@@ -170,3 +170,339 @@ def test_underlying_side_link_with_expiry_filter():
     assert link_exit(x, [A, B, c]) == (["B", "C"], False)
     x2 = ExitAlert("underlying_side", "QQQ", "C", None, None, "12/3")
     assert link_exit(x2, [A, B, c]) == (["B"], False)
+
+
+# --- blind-check round 1 (synthetic strings in the channels' style) -----------------------
+# Every string here is invented; none reproduces a channel message (checked by a number-masked
+# similarity scan against the labelled days).
+
+def _e(r):
+    [e] = [a for a in r if isinstance(a, EntryAlert)]
+    return (e.underlying, e.short, e.long, e.right, e.expiry_rule, e.credit)
+
+
+def X(scope, und=None, right=None, short=None, long=None, rule=None):
+    return ExitAlert(scope, und, right, short, long, rule)
+
+
+def test_entry_symbol_before_sell():
+    assert _e(parse("Pl note, IWM Sell 251C, Buy 253C, credit: collect $96 for 3/6 only")) == (
+        "IWM", 251.0, 253.0, "C", "3/6", 0.96)
+    # an index symbol written first beats the "strike > 2000 means SPX" default
+    assert _e(parse("RUT Sell 2410P / Buy 2400P - collect $280 for today, size 1 only")) == (
+        "RUT", 2410.0, 2400.0, "P", "today", 2.80)
+
+
+def test_entry_single_stock_ticker_and_small_strikes():
+    assert _e(parse("Earnings play: Sell NVDA 182.5P / Buy 177.5P, collect $140 for 5/15 (bullish view)")) == (
+        "NVDA", 182.5, 177.5, "P", "5/15", 1.40)
+    assert _e(parse("MSFT Sell 45C, Buy 47.5C, we collect $85 on each spread for 2/20")) == (
+        "MSFT", 45.0, 47.5, "C", "2/20", 0.85)
+
+
+def test_entry_lowercase_word_before_sell_is_not_a_ticker():
+    assert _e(parse("size it small please - Sell 6890C then Buy 6900C, collect $410")) == (
+        "SPX", 6890.0, 6900.0, "C", "today", 4.10)
+
+
+def test_entry_collect_around():
+    assert _e(parse("Bear call idea: Sell SPX 6880C / Buy 6890C, collect around $430 for 2/12 if filled")) == (
+        "SPX", 6880.0, 6890.0, "C", "2/12", 4.30)
+
+
+def test_entry_long_leg_without_right_and_decimal_credit():
+    assert _e(parse("NDX Sell 25850p, then Buy 25825 (puts, for 3/3) to collect around $9.6")) == (
+        "NDX", 25850.0, 25825.0, "P", "3/3", 9.60)
+
+
+def test_entry_right_from_word_after_strikes():
+    assert _e(parse("For a quick one Sell SPX 6950/ Buy 6960 calls, collect $455 premium, this is for 2/27")) == (
+        "SPX", 6950.0, 6960.0, "C", "2/27", 4.55)
+
+
+def test_entry_dated_expiry_with_year():
+    assert _e(parse("QQQ Sell 541C n Buy 543C, expiry is for 2/6/26, we collect $97")) == (
+        "QQQ", 541.0, 543.0, "C", "2/6", 0.97)
+
+
+def test_exit_take_gains_on_strikes():
+    assert parse("Pl take gains now on SPX 6950/6960 Bear calls left over") == [
+        X("strikes", "SPX", "C", 6950.0, 6960.0)]
+    # side not written: right stays unknown, strikes as written
+    assert parse("SPX slipped under 6930 so take gains on 6925/6935 here") == [
+        X("strikes", None, None, 6925.0, 6935.0)]
+    assert parse("We are taking gains with 6640/6655 Ber calls right now") == [
+        X("strikes", None, "C", 6640.0, 6655.0)]
+
+
+def test_exit_strikes_target_before_verb_and_put_order_normalised():
+    # bull puts: short is the higher strike whichever order they are written in
+    assert parse("Up 20% so far on 6880/6895 Bull Puts so Pl trim 80% of them") == [
+        X("strikes", None, "P", 6895.0, 6880.0)]
+    assert parse("Bear calls 6995/7005 are 20% green; take gains") == [
+        X("strikes", None, "C", 6995.0, 7005.0)]
+
+
+def test_exit_side_written_before_strikes_and_two_pairs():
+    assert parse("Both of today's SPX Bear calls 6810/6820 and 6815/6825 are near 70% - book gains on both") == [
+        X("strikes", "SPX", "C", 6810.0, 6820.0), X("strikes", "SPX", "C", 6815.0, 6825.0)]
+
+
+def test_exit_trim():
+    assert parse("NDX Bull Puts up about 35%, trim 80% with them") == [
+        X("underlying_side", "NDX", "P")]
+    assert parse("Trim 70%") == [X("generic")]
+    assert parse("Pl trim 80% here and hold the rest for later") == [X("generic")]
+
+
+def test_exit_several_underlyings():
+    assert parse("From Monday: SPX Bull Puts, plus RUT and IWM Bull Puts - take all gains on these") == [
+        X("underlying_side", "SPX", "P"), X("underlying_side", "RUT", "P"),
+        X("underlying_side", "IWM", "P")]
+    assert parse("Anyone low on risk appetite can book gains on all SPX n QQQ Bear calls now") == [
+        X("underlying_side", "SPX", "C"), X("underlying_side", "QQQ", "C")]
+    assert parse("Bear calls of NDX and SPY left from the morning: take gains on them") == [
+        X("underlying_side", "NDX", "C"), X("underlying_side", "SPY", "C")]
+
+
+def test_exit_single_leg_and_plain_calls():
+    assert parse("SPX 6750C is up 45% so trim 40% now") == [X("underlying_side", "SPX", "C")]
+    assert parse("IWM calls have 15% now, take gains") == [X("underlying_side", "IWM", "C")]
+
+
+def test_exit_stock_tickers():
+    assert parse("AAPL ran up to 245 - take gains with the AAPL Bull Puts") == [
+        X("underlying_side", "AAPL", "P")]
+    assert parse("MSFT Puts and Bear calls both green, trim 60% on them") == [
+        X("underlying_side", "MSFT", "P"), X("underlying_side", "MSFT", "C")]
+
+
+def test_exit_underlying_side_expiry():
+    assert parse("Over 40% on tomorrow's SPX Bull Puts so Pl trim 50%") == [
+        X("underlying_side", "SPX", "P", rule="tomorrow")]
+    assert parse("DIA dropping: take gains on today's Bear calls of DIA but hold Friday ones") == [
+        X("underlying_side", "DIA", "C", rule="today")]
+    # more than one expiry named: no filter
+    assert parse("QQQ Bear calls of today and Friday are green, take gains") == [
+        X("underlying_side", "QQQ", "C")]
+
+
+def test_exit_of_non_credit_positions_is_ignored():
+    assert parse("SPX Debit calls made $300 a contract, trim 80%") == []
+    assert parse("The 6950 Iron Fly is worth $450 more now; trim 80%") == []
+    assert parse("Anyone with NVDA shares can book gains here") == []
+    assert parse("NQ and MNQ Long from last night: book gains") == []
+
+
+def test_exit_not_now():
+    assert parse("Stay alert and be ready to book gains on the SPX Bear calls") == []
+    assert parse("Our target to book gains is 6900") == []
+    assert parse("Nice move. Once these reach 90% we close it") == []
+    assert parse("Note: the second lot will close at break even as price ran past the pin") == []
+
+
+def test_exit_stops_at_new_entry_or_hold_talk():
+    assert parse("All Bear calls are 50% green, book gains, later we wait for a dip to enter SPX Bear calls") == [
+        X("generic")]
+    assert parse("Taking gains on bear calls of today, holding the Friday ones") == [X("generic")]
+
+
+def test_exit_roll_and_break_even_and_taking_gains():
+    assert parse("Pl roll over the 6905/6915 Bear calls into next week") == [
+        X("strikes", None, "C", 6905.0, 6915.0)]
+    assert parse("If you want out, you can close at break even") == [X("generic")]
+    assert parse("taking gains here at about 45%") == [X("generic")]
+    assert parse("No assignment wanted? XLE calls are flat, close them") == [
+        X("underlying_side", "XLE", "C")]
+
+
+def test_exit_target_in_earlier_sentence():
+    assert parse("35% up on 6990/7000. If you have only 1, hold to expiry. if more, trim 80%") == [
+        X("strikes", None, None, 6990.0, 7000.0)]
+
+
+def test_exit_recap_of_past_booking_is_not_exit():
+    assert parse("QQQ Bear calls green now, we missed booking gains at the open") == []
+    assert parse("We held Friday's for a reason after taking gains on today's Bear calls.") == []
+
+
+def test_exit_bare_side_takes_the_one_ticker_named():
+    assert parse("AMZN fell hard. Book gains on all the Bear calls") == [
+        X("underlying_side", "AMZN", "C")]
+    assert parse("IWM: Friday's Bear calls, take gains; today's Bear calls, trim 80%") == [
+        X("underlying_side", "IWM", "C", rule="friday"),
+        X("underlying_side", "IWM", "C", rule="today")]
+    # no ticker in the sentence: generic
+    assert parse("Book gains on the Bear calls of today") == [X("generic")]
+
+
+def test_exit_credit_side_beside_debit_still_exits():
+    assert parse("Debit Puts and all Bear calls are green, take gains") == [X("generic")]
+
+
+def test_strikes_exit_without_side_links_either_order():
+    p = ref("P", "SPX", "P", 6860.0, 6850.0, date(2026, 12, 2), at(2026, 12, 2, 10, 0))
+    x = ExitAlert("strikes", None, None, 6850.0, 6860.0, None)
+    assert link_exit(x, [p, A]) == (["P"], False)
+    # with a side the order is exact
+    assert link_exit(ExitAlert("strikes", None, "P", 6850.0, 6860.0, None), [p]) == ([], False)
+
+
+def test_exit_close_percent_and_target_in_later_sentence():
+    assert parse("Close 60% of the NDX Bear calls here") == [X("underlying_side", "NDX", "C")]
+    assert parse("T1 and T2 hit on IWM, Close remaining 30%. Nearly 85% on IWM Bull Puts 231/229") == [
+        X("strikes", "IWM", "P", 231.0, 229.0)]
+
+
+def test_exit_target_level_is_not_now():
+    assert parse("Still holding, 6980 is target where we can trim 80% n hold 20%") == []
+
+
+def test_exit_side_guess_ignores_put_as_verb_and_lottos():
+    assert parse("SPX at 6900, when 6900/6910 shows gains, pl book the gains or put a limit at $500") == [
+        X("strikes", None, None, 6900.0, 6910.0)]
+    assert parse("Trim 50% on NVDA Lotto") == []
+
+
+def test_exit_bare_side_not_added_when_strikes_named():
+    assert parse("Booking gains on SPX 6900/6910 Bear calls, taking 20% on the Bear calls") == [
+        X("strikes", "SPX", "C", 6900.0, 6910.0)]
+
+
+def test_exit_scope_stops_at_future_talk():
+    assert parse("Take all gains on IWM Bear calls, in a few minutes SPX Bear calls will pay too") == [
+        X("underlying_side", "IWM", "C")]
+
+
+def test_exit_reader_condition_and_sentence_initial_will_still_exit():
+    assert parse("$90 on 6905/6895 Bull Puts, if anyone wants less risk can take gains on the SPX Bull Puts") == [
+        X("strikes", None, "P", 6905.0, 6895.0), X("underlying_side", "SPX", "P")]
+    assert parse("Will take loss on the NDX Bear calls, it keeps going up") == [
+        X("underlying_side", "NDX", "C")]
+    assert parse("If SPX breaks 6950 take gains") == []
+
+
+def test_exit_side_expiry_written_bare_after_side():
+    assert parse("Profit is there on SPX bear calls 12/11 - pl take gains") == [
+        X("underlying_side", "SPX", "C", rule="12/11")]
+
+
+# --- fix round 1 ----------------------------------------------------------------------------
+
+def test_entry_unknown_caps_prefix_never_overrides_spx_default():
+    for head in ("ALERT", "NEW", "NOTE", "HIGH RISK", "LOW RISK", "DONT MISS"):
+        [e] = parse(f"{head} Sell 6905P / Buy 6895P - collect $310, expiring today")
+        assert e.underlying == "SPX", head
+
+
+def test_entry_unknown_caps_prefix_with_small_strikes_is_no_entry():
+    for head in ("NEVER", "FAQ", "WOW", "USA", "HIGH RISK", "DONT MISS"):
+        assert parse(f"{head} Sell 52C / Buy 57C - collect $115, expiring today") == [], head
+
+
+def test_entry_real_stock_prefix_still_read():
+    assert _e(parse("CRM Sell 230P / Buy 225P (puts, earnings next week) - collect $140 for 3/20")) == (
+        "CRM", 230.0, 225.0, "P", "3/20", 1.40)
+
+
+def test_entry_flags_written_before_sell():
+    [e] = parse("HIGH RISK Sell 6905P / Buy 6895P - collect $310, expiring today")
+    assert "high_risk" in e.flags
+    [e] = parse("DONT MISS - Sell 6920C n Buy 6930C for today, collect $260")
+    assert "dont_miss" in e.flags
+    [e] = parse("Low-risk one: Sell QQQ 590P n Buy 588P, collect $60")
+    assert "low_risk" in e.flags
+
+
+def test_entry_symbol_glued_to_strike_and_ndxp_alias():
+    assert _e(parse("Sell QQQ590C / Buy 592C, we want to collect $66 on it")) == (
+        "QQQ", 590.0, 592.0, "C", "today", 0.66)
+    assert _e(parse("NDXP Sell 25400P / Buy 25375P, small credit, collect $7.5 by today")) == (
+        "NDX", 25400.0, 25375.0, "P", "today", 7.50)
+
+
+def test_exit_generic_false_positives():
+    assert parse("Trim 50% is a good rule of thumb for beginners") == []
+    assert parse("Roll over to Q1 2027 planning call") == []
+    assert parse("Close 100% of the gap today, SPX 6900/6910 zone") == []
+    assert parse("We'll take gains on SPX Bear calls tomorrow") == []
+    assert parse("We’ll book gains on the QQQ Bull Puts later") == []
+
+
+def test_exit_close_percent_and_roll_with_objects():
+    assert parse("AAPL calls doubled: close another 10% and hold the rest") == [
+        X("underlying_side", "AAPL", "C")]
+    assert parse("Pl roll over SPY and QQQ Bear calls to next week") == [
+        X("underlying_side", "SPY", "C"), X("underlying_side", "QQQ", "C")]
+
+
+def _slowest(text, runs=3):
+    import time
+    worst = 0.0
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        parse(text)
+        worst = max(worst, time.perf_counter() - t0)
+    return worst
+
+
+def test_parse_reads_at_most_4000_chars():
+    tail = " Sell SPX 6905P / Buy 6895P - collect $310, expiring today"
+    assert parse("x" * 4000 + tail) == []
+    assert len(parse("x" * (3999 - len(tail)) + tail)) == 1
+
+
+def test_parse_time_bounded_on_adversarial_input():
+    # the bar is 50 ms on any 4,000-char input; the assertion is generous for slow CI machines
+    cases = [
+        "probe: take gains " + "/".join(["SPX"] * 1000),                       # ticker lists, no side
+        "probe: trim 80% on " + " and ".join(["SPX", "NDX"] * 450),
+        "perf probe, ticker soup then book gains: " + ", ".join(["QQQ", "spy", "AAPL"] * 300),
+        "Take gains on SPX 6900/6910 Bear calls and QQQ Bull Puts of today, trim 80% " * 60,
+        "Take gains. " * 400,
+        "take gains, " * 400,
+        "pl trim 80% of SPX 6600C and QQQ 590P; " * 110,
+        "ABC so take gains on bear calls left, " * 110,
+        "6900/6910 x " * 400 + "the bear calls, take gains",
+        "pair idea: Sell SPX 6900C then Buy 6910C, take in $300 | " * 90,
+        "x" * 100000,                                                   # beyond the cap
+    ]
+    for text in cases:
+        assert _slowest(text) < 0.25, text[:30]
+
+
+# --- fix round 2 ----------------------------------------------------------------------------
+
+def test_be_and_an_are_words_outside_the_sell_prefix():
+    assert parse("Everyone BE alert now; book gains on all Bear calls") == [X("generic")]
+    assert parse("Tape is fast, so BE quick and take gains on the Bear calls") == [X("generic")]
+    # directly before "Sell" they are still tickers
+    assert _e(parse("Energy name: BE Sell 31P / Buy 29P, small credit near $55 (collect $55), for 6/19")) == (
+        "BE", 31.0, 29.0, "P", "6/19", 0.55)
+
+
+def test_close_percent_objects_widened():
+    for t in ("Close 40% here please", "Close 40% at market right away", "Close 40% of contracts now",
+              "Close 40% of your contracts today", "Close 40% of each one", "Close 40% of NDX",
+              "Close 40% of NDX. Rest stays", "Close 40% of the NDX positions"):
+        assert parse(t) == [X("generic")], t
+    assert parse("Close 40% of the NDX put spread now") == [X("underlying_side", "NDX", "P")]
+
+
+def test_roll_over_objects_widened():
+    assert parse("Roll over the NDX positions into Thursday") == [X("generic")]
+    assert parse("Roll over to the Monday expiry the QQQ Bear calls") == [X("underlying_side", "QQQ", "C")]
+    assert parse("Pl roll over all of them") == [X("generic")]
+
+
+def test_close_roll_chatter_still_not_exits():
+    assert parse("Close 100% of the gap is likely, NDX 25000/25100 area") == []
+    assert parse("Roll over to H2 2027 budget review call") == []
+
+
+def test_common_caps_words_are_not_tickers():
+    assert parse("NICE drop there, book gains on all Bear calls") == [X("generic")]
+    assert parse("GREAT run. Take gains on the Bull Puts") == [X("generic")]
+    for head in ("HEY", "OPEN", "PLAY", "IDEA", "QUICK"):
+        assert parse(f"{head} Sell 53P / Buy 48P - collect $95, expiring today") == [], head
+    assert parse("WATCH CALLS here, take gains on the PUTS") == [X("generic")]

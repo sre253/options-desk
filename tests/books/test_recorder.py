@@ -255,3 +255,15 @@ def test_main_sleep_is_drift_free(tmp_path):
     finally:
         R.in_quote_window = orig
     assert sleeps == [pytest.approx(2.2), 0.0]
+
+
+def test_unsupported_underlying_entry_skipped_rest_of_message_watched(tmp_path):
+    rec, ch, store, _ = make(tmp_path)
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 2, 16, 25),
+                  "Two ideas. First a stock one, MSFT Sell 410P then Buy 405P (Friday). Second: " + TEXT)
+    rec.tick(et(2026, 12, 2, 16, 25))
+    assert "SPXW  261204C07400000" in watched(store)
+    assert not any("MSFT" in s for s in watched(store))
+    [ev] = store.events("unsupported_underlying")
+    assert ev["detail"] == "event 1"
+    assert store.events("alert_error") == []

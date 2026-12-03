@@ -5,6 +5,7 @@ Pure functions and frozen dataclasses; no I/O.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -14,7 +15,7 @@ from zoneinfo import ZoneInfo
 from desk.books.calendar import is_session
 
 ET = ZoneInfo("America/New_York")
-_SYMS = r"spxw?|xsp|ndx|rut|spy|qqq|iwm"
+_SYMS = r"spxw?|xsp|ndxp?|rutw?|spy|qqq|iwm"
 _WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 _WD = r"mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?"
 
@@ -51,52 +52,161 @@ class OpenRef:
     opened_at: datetime
 
 
+MAX_CHARS = 4000            # parse() reads at most this much of a message (bounded run time)
+
+# A ticker: a 1-5 letter ALL-CAPS word, or a known index/ETF symbol in any case. Atomic, so a
+# known symbol in capitals cannot match both ways (no backtracking blow-up on ticker lists).
+_TICK = rf"(?>(?-i:[A-Z]{{1,5}})(?![A-Za-z])|(?:{_SYMS})(?![A-Za-z]))"
+# All-caps words that are not tickers (futures roots, jargon, connectives, headline words).
+_NOT_TICKER = frozenset({
+    "A", "I", "N", "AND", "OR", "THE", "ON", "OF", "TO", "ALL", "PL", "EOD", "ATM", "OTM", "ITM",
+    "DTE", "FOMC", "CPI", "PPI", "ET", "EST", "PM", "AM", "ES", "MES", "NQ", "MNQ", "YM", "MYM",
+    "RTY", "M2K", "IBKR", "OK", "NOW", "BUY", "SELL", "R", "S", "C", "P", "KC",
+    "ALERT", "NEW", "NOTE", "NEWS", "NEVER", "FAQ", "WOW", "USA", "US", "RISK", "MISS", "HIGH",
+    "LOW", "DONT", "DO", "NOT", "NO", "YES", "TRADE", "UPDATE", "LIVE", "ENTRY", "EXIT", "BONUS",
+    "LOTTO", "SWING", "SCALP", "HOT", "TOP", "BEST", "FREE", "ONLY", "JUST", "WIN", "BIG",
+    "URGENT", "NEXT", "INFO", "TIP", "VIP", "HEDGE", "IF", "IT", "IS", "WE", "MY", "AT", "IN",
+    "FOR", "BY", "AS", "SO", "UP", "GO", "TODAY", "WOW", "OMG", "LOL", "PS", "FYI", "BE", "AN",
+    "CALL", "PUT", "PUTS", "CALLS", "BULL", "BEAR", "HEY", "OUT", "GET", "PLAY", "WATCH", "EASY",
+    "SAFE", "QUICK", "SMALL", "SIZE", "IDEA", "MORE", "ADD", "HALF", "ONE", "BACK", "OPEN", "OKAY",
+    "PLS", "ME", "YOU", "THIS", "THAT", "WHAT", "BUT", "THEN", "ALSO", "WAIT", "LET", "GOOD", "NICE",
+    "GREAT", "HUGE", "MAX",
+})
+# real tickers that read as words elsewhere; accepted only directly before "Sell"
+_PREFIX_OK = frozenset({"BE", "AN"})
+_K = r"\d{1,5}(?:\.\d+)?"
 _ENTRY = re.compile(
-    rf"sell\s+(?:({_SYMS})\s*)?\$?(\d{{3,5}}(?:\.\d)?)\s*([cp])\b.{{0,15}}?"
-    rf"buy\s*(?:(?:{_SYMS})\s*)?\$?(\d{{3,5}}(?:\.\d)?)\s*([cp])\b",
+    rf"(?:\b({_TICK})\s+)?\bsell\s+(?:({_TICK})\s*)?\$?({_K})\s*([cp])?\b.{{0,15}}?"
+    rf"buy\s*(?:{_TICK}\s*)?\$?({_K})\s*([cp])?\b(?:\s*(calls?|puts?)\b)?",
     re.I | re.S,
 )
+_AFTER_WORD = re.compile(r"[A-Za-z'’] $")       # "HIGH RISK Sell": the prefix follows a word
 _CREDIT = re.compile(
-    r"collect\s*\$?\s*(\d+(?:\.\d+)?)(?:\s*(?:to|-)\s*\$?(\d+(?:\.\d+)?))?", re.I)
+    r"collect\s*(?:(?:around|about|approx(?:imately|\.)?|~)\s*)?\$?\s*(\d+(?:\.\d+)?)"
+    r"(?:\s*(?:to|-)\s*\$?(\d+(?:\.\d+)?))?", re.I)
+_DATE = r"\d{1,2}/\d{1,2}(?:/\d{2,4})?"
 _EXPIRY = re.compile(
-    rf"\bfor\s+(today|tomorrow|tmrw|\d{{1,2}}/\d{{1,2}}|{_WD})\b", re.I)
+    rf"\bfor\s+(today|tomorrow|tmrw|{_DATE}|{_WD})\b(?!/)", re.I)
 _FLAGS = {
     "double_size": re.compile(r"double\s+size", re.I),
     "dont_miss": re.compile(r"don['’]?t\s+miss", re.I),
     "high_risk": re.compile(r"high[\s-]+risk", re.I),
     "low_risk": re.compile(r"low[\s-]+risk", re.I),
 }
+
+# --- exits ---------------------------------------------------------------------------------
+_SIDEW = r"(?:be?ar\s+calls?|bull\s+puts?|calls?|puts?)"
 _SIDE = r"(bear\s+call|bull\s+put)s?"
-_STRIKES_EXIT = re.compile(
-    rf"(?:\d{{1,3}}%\s+on|close)\s+(?:({_SYMS})\s+)?(\d{{3,5}}(?:\.\d)?)\s*/\s*(\d{{3,5}}(?:\.\d)?)\s+{_SIDE}\b",
+# "N% on 7410/7425 Bear calls" (a strikes exit even without a verb)
+_STRIKES_PCT = re.compile(
+    rf"\d{{1,3}}%\s+on\s+(?:({_SYMS})\s+)?(\d{{3,5}}(?:\.\d)?)\s*/\s*(\d{{3,5}}(?:\.\d)?)\s+{_SIDE}\b",
     re.I,
 )
-_GENERIC_EXIT = re.compile(
-    r"\b(?:book\s+(?:gains?|profits?)|take\s+(?:gains?|profits?|loss(?:es)?)"
-    r"|close\s+(?:all|remaining|it|them|the\s+trade|positions?)"
-    r"|exit\s+(?:all|now|the\s+trade|positions?))\b",
+_PK = r"(?:\d{3,5}(?:\.\d+)?|\d{1,4}\.\d+)"
+_PAIR = re.compile(
+    rf"(?<![\d/.])({_PK})(?:\s*([cp])\b)?\s*/\s*({_PK})(?:\s*([cp])\b)?(?![\d/])", re.I)
+_SEP = r"\s*(?:/|,|&|\band\b|\bn\b)\s*"
+# what a close/roll verb must act on: a position, not "the gap" or "to Q1 planning"
+_SPREAD = r"(?:be?ar\s+calls?|bull\s+puts?|calls\b|puts\b|(?:call|put)\s+spreads?\b|positions?\b)"
+_POSITION = (rf"(?:(?:the|all|both|our|your|my|of|(?:today|tomorrow|yesterday)['’]?s?)\s+)*"
+             rf"(?:{_TICK}(?:{_SEP}{_TICK})*+(?:\s+(?:\d|{_SPREAD})|\s*(?:$|[,.;!]))"
+             rf"|\d{{3,5}}(?:\.\d+)?\s*(?:/|[cp]\b|be?ar\b|bull\b|calls\b|puts\b)"
+             rf"|{_SPREAD}|trades?\b|contracts?\b|each\b|it\b|them\b"
+             rf"|remaining\b|rest\b|others?\b|here\b|at\s+(?:the\s+)?market\b)")
+_TRIGGER = re.compile(
+    r"\b(?:(?:take|taking)\s+(?:all\s+|full\s+|small\s+|partial\s+|some\s+|the\s+)?(?:\d{1,3}%\s+)?"
+    r"(?:gains?|profits?|loss(?:es)?)"
+    r"|book(?:ing)?\s+(?:all\s+|small\s+|partial\s+|some\s+|the\s+)?(?:gains?|profits?)"
+    r"|trim(?:ming)?\s+(?:another\s+)?(?:\d{1,3}%|all)"
+    r"(?!\s+(?:is|are|was|were|would|will|works?|makes?|means?)\b)"
+    rf"|clos(?:e|ing)\s+(?:another\s+)?\d{{1,3}}%(?=\s*(?:$|[,.;!]|now\b|and\b|n\b|here\b|at\s+(?:the\s+)?market\b|(?:of|on|with)\s+{_POSITION}))"
+    rf"|clos(?:e|ing)\s+(?:all|remaining|it|them|the\s+trade|positions?|at\s+break[\s-]*even"
+    rf"|(?:{_TICK}\s+)?\d{{3,5}}(?:\.\d)?\s*[cp]?\s*/)"
+    r"|exit\s+(?:all|now|the\s+trade|positions?)"
+    rf"|roll(?:ing)?\s+over(?=\s+(?:to\s+\w+(?:\s+\w+){{0,2}}\s+)?{_POSITION}))",
     re.I,
 )
-_SIDE_EXIT = re.compile(rf"\b({_SYMS})\s+{_SIDE}\b", re.I)
-_SIDE_EXPIRY = re.compile(
-    rf"^\W{{0,3}}(?:for\s+|exp(?:iry|iring)?\s+)?(today|tomorrow|tmrw|\d{{1,2}}/\d{{1,2}}|{_WD})\b", re.I)
+# "be ready to book gains", "we'll take gains tomorrow": not an instruction to act now
+_NOT_NOW_BEFORE = re.compile(
+    r"\b(?:(?:ready|plan(?:ning)?|wait(?:ing)?)\s+to|missed|after|before|without|(?<=\w )will"
+    r"|\w+['’]ll)\s+$", re.I)
+# a clause that is conditional or names a target level: "once it makes 90% we can close it",
+# "7725 is target where we can trim 80%"
+# ("if anyone/if you ..." conditions on the reader's account, not the price: still an instruction)
+_CONDITIONAL_CLAUSE = re.compile(
+    r"\b(?:once|when|until|target|if\b(?!\s+(?:any\s*one|you|u)\b))\b", re.I)
+# exit talk after the verb stops at new-entry, keep-holding or future talk
+_CUT = re.compile(
+    r"\b(?:enter|entry|re-?enter|open\s+again|wait|hold(?:ing)?|will|in\s+(?:a\s+)?(?:few|some|next))\b",
+    re.I)
+# positions a credit-spread book never holds: debit spreads, flies, futures, long options, stock
+_NON_CREDIT = re.compile(
+    r"\b(?:debit|iron\s+fl\w*|short\s+fl\w*|butterfl\w*|fl(?:y|ys|ies)|condors?|futures"
+    r"|lottos?|long\b(?!\s+(?:as|time|term))|stock\s*holders?|shares)\b"
+    r"|(?-i:\b/?M?(?:ES|NQ|YM)\b)",
+    re.I,
+)
+_TLIST = rf"{_TICK}(?:{_SEP}{_TICK})*+"
+_SLIST = rf"{_SIDEW}(?:\s+(?:and|n|&)\s+{_SIDEW})*+"
+_US_TICK_SIDE = re.compile(rf"\b({_TLIST})\s+(?:remaining\s+|all\s+)?({_SLIST})\b", re.I)
+_US_SIDE_OF = re.compile(rf"\b({_SLIST})\s+of\s+({_TLIST})", re.I)
+_US_LEG = re.compile(rf"\b({_TICK})\s+\d{{1,5}}(?:\.\d+)?\s*([cp])\b", re.I)
+_SIDE_ONE = re.compile(_SIDEW, re.I)
+_CREDIT_SIDE = re.compile(r"\b(?:be?ar\s+calls?|bull\s+puts?)\b", re.I)
+_CAPS = re.compile(rf"\b(?:(?-i:[A-Z]{{2,5}})|{_SYMS})\b", re.I)
+_SIDE_NEAR = re.compile(r"\b(?:be?ar\s+calls?|bull\s+puts?|calls|puts)\b", re.I)  # not "put a limit"
+_DEBIT_BEFORE = re.compile(r"\b(?:debit|long)\s+$", re.I)
+_TICK_BEFORE_PAIR = re.compile(rf"\b({_TICK})\s+(?:{_SIDEW}\s+)?$", re.I)
+_SIDE_AFTER_PAIR = re.compile(rf"^\s*({_SIDEW})\b", re.I)
+_SIDE_BEFORE_PAIR = re.compile(rf"\b({_SIDEW})\s+$", re.I)
+# month 1-12 so strike shorthand like "80/85" is not read as a date
+_EXP_TOKEN = rf"(?:today|tomorrow|tmrw|(?:1[0-2]|0?[1-9])/\d{{1,2}}(?:/\d{{2,4}})?(?![\d/])|{_WD})"
+_EXP_BEFORE = re.compile(
+    rf"\b({_EXP_TOKEN})(?:['’]s|s['’]?|['’])?\s+(?:remaining\s+|all\s+)?$", re.I)
+_EXP_AFTER = re.compile(
+    rf"^\W{{0,3}}(?:(?:of|for|exp(?:iry|iring)?)\s+)?({_EXP_TOKEN})\b(?:['’]s)?"
+    rf"(?!\s*(?:,|and|n|&)\s*(?:(?:of|for)\s+)?{_EXP_TOKEN}\b)", re.I)
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
+_WINDOW = 300               # max chars of a sentence looked at on each side of an exit verb
+_LOOK = 40                  # max chars looked back from a target for its ticker/side/"debit"
+
+
+_KNOWN = re.compile(rf"(?:{_SYMS})", re.I)
+_SEP_RX = re.compile(_SEP, re.I)
+
+
+def _known(tok: str) -> bool:
+    return bool(_KNOWN.fullmatch(tok))
+
+
+def _is_ticker(tok: str) -> bool:
+    return _known(tok) or tok.upper() not in _NOT_TICKER
 
 
 def _norm_symbol(sym: str) -> str:
     sym = sym.upper()
-    return "SPX" if sym.startswith("SPX") else sym
+    if sym.startswith("SPX"):
+        return "SPX"
+    return {"NDXP": "NDX", "RUTW": "RUT"}.get(sym, sym)
 
 
 def _norm_expiry(raw: str) -> str:
     raw = raw.lower()
     if raw == "tmrw":
         return "tomorrow"
-    if raw in ("today", "tomorrow") or "/" in raw:
+    if raw in ("today", "tomorrow"):
         return raw
+    if "/" in raw:
+        return "/".join(raw.split("/")[:2])
     for name in _WEEKDAYS:
         if name.startswith(raw[:3]):
             return name
     return raw
+
+
+def _right(side: str) -> str:
+    s = side.lower()
+    return "P" if s.startswith(("bull", "put")) else "C"
 
 
 def _credit(text: str) -> float | None:
@@ -112,57 +222,214 @@ def _credit(text: str) -> float | None:
     return round(min(vals), 4)
 
 
-def parse(text: str) -> list[EntryAlert | ExitAlert]:
-    found: list[tuple[int, EntryAlert | ExitAlert]] = []
-
-    # entries
+def _entries(text: str) -> list[tuple[int, int, EntryAlert]]:
+    out = []
     matches = list(_ENTRY.finditer(text))
+    prev_end = 0
     for i, m in enumerate(matches):
-        sym, k1, r1, k2, r2 = m.groups()
-        short, long_ = float(k1), float(k2)
-        right = r1.upper()
-        if r1.upper() != r2.upper():
-            continue
-        if (right == "C" and long_ <= short) or (right == "P" and long_ >= short):
-            continue
-        if sym:
-            und = _norm_symbol(sym)
-        elif short > 2000:
-            und = "SPX"
-        else:
-            continue
+        pre, sym, k1, r1, k2, r2, word = m.groups()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         seg = text[m.end():end]
+        flag_text = text[prev_end:m.start(2) if sym else m.start(3)] + seg
+        prev_end = m.end()
+        if r1 and r2 and r1.upper() != r2.upper():
+            continue
+        r = r1 or r2 or (word[0] if word else None)
+        if r is None:
+            continue
+        right = r.upper()
+        short, long_ = float(k1), float(k2)
+        if (right == "C" and long_ <= short) or (right == "P" and long_ >= short):
+            continue
+        # a ticker written before "Sell": a known symbol always; an unknown ALL-CAPS word only
+        # when it is not a headline/flag word and does not follow another word ("HIGH RISK Sell")
+        pre_ok = pre is not None and (_known(pre) or (
+            (_is_ticker(pre) or pre in _PREFIX_OK) and not _AFTER_WORD.search(text[max(0, m.start() - 2):m.start()])))
+        if sym and _is_ticker(sym):
+            und = _norm_symbol(sym)
+        elif pre is not None and _known(pre):
+            und = _norm_symbol(pre)
+        elif short > 2000:
+            und = "SPX"
+        elif pre_ok:
+            und = _norm_symbol(pre)
+        else:
+            continue
         ex = _EXPIRY.search(seg)
-        flags = frozenset(f for f, rx in _FLAGS.items() if rx.search(seg))
-        found.append((m.start(), EntryAlert(
+        flags = frozenset(f for f, rx in _FLAGS.items() if rx.search(flag_text))
+        out.append((m.start(), m.end(), EntryAlert(
             und, right, short, long_, _norm_expiry(ex.group(1)) if ex else "today",
             _credit(seg), flags)))
+    return out
 
-    # exits with explicit strikes
-    masked = text
-    for m in _STRIKES_EXIT.finditer(text):
-        sym, k1, k2, side = m.groups()
-        right = "C" if side.lower().startswith("bear") else "P"
-        found.append((m.start(), ExitAlert(
-            "strikes", _norm_symbol(sym) if sym else None, right,
-            float(k1), float(k2), None)))
-        masked = masked[:m.start()] + " " * (m.end() - m.start()) + masked[m.end():]
 
-    # generic / underlying-side exit (first phrase only)
-    g = _GENERIC_EXIT.search(masked)
-    if g:
-        s = _SIDE_EXIT.search(masked, g.start())
-        if s:
-            rest = masked[s.end():s.end() + 30]
-            ex = _SIDE_EXPIRY.search(rest)
-            found.append((g.start(), ExitAlert(
-                "underlying_side", _norm_symbol(s.group(1)),
-                "C" if s.group(2).lower().startswith("bear") else "P",
-                None, None, _norm_expiry(ex.group(1)) if ex else None)))
+def _tickers(tlist: str) -> list[str]:
+    toks = _SEP_RX.split(tlist)
+    return [_norm_symbol(t) for t in toks if t and _is_ticker(t)]
+
+
+def _side_expiry(scope: str, s: int, e: int) -> str | None:
+    b = _EXP_BEFORE.search(scope[max(0, s - 30):s])
+    a = _EXP_AFTER.search(scope[e:e + 40])
+    m = b or a
+    return _norm_expiry(m.group(1)) if m else None
+
+
+def _debit_before(scope: str, s: int) -> bool:
+    return bool(_DEBIT_BEFORE.search(scope[max(0, s - 12):s]))
+
+
+def _covered(starts: list[int], ends: list[int], s: int, e: int, slack: int = 0) -> bool:
+    """Does [s, e] touch (within slack) any span? Spans sorted, non-overlapping."""
+    i = bisect_right(starts, e + slack) - 1
+    return i >= 0 and ends[i] + slack >= s
+
+
+def _targets(scope: str, base: int) -> list[tuple[int, ExitAlert]]:
+    """Strike pairs and underlying+side mentions in scope (offset base into the text)."""
+    out: list[tuple[int, ExitAlert]] = []
+    ps, pe = [], []                                 # pair spans (sorted)
+    sides = [x for x in _SIDE_NEAR.finditer(scope) if not _debit_before(scope, x.start())]
+    side_pos = [x.start() for x in sides]
+    for m in _PAIR.finditer(scope):
+        k1, c1, k2, c2 = m.groups()
+        before = scope[max(0, m.start() - _LOOK):m.start()]
+        sa = _SIDE_AFTER_PAIR.search(scope[m.end():m.end() + _LOOK])
+        sb = _SIDE_BEFORE_PAIR.search(before)
+        if sa or sb:
+            right = _right((sa or sb).group(1))
+        elif c1 or c2:
+            right = (c1 or c2).upper()
+        elif sides:
+            i = bisect_right(side_pos, m.start())
+            near = [x for x in sides[max(0, i - 1):i + 1]]
+            right = _right(min(near, key=lambda x: abs(x.start() - m.start())).group(0))
         else:
-            found.append((g.start(), ExitAlert("generic", None, None, None, None, None)))
+            right = None
+        tb = _TICK_BEFORE_PAIR.search(before)
+        und = _norm_symbol(tb.group(1)) if tb and _is_ticker(tb.group(1)) else None
+        if und is None and out and ps and re.fullmatch(
+                r"\s*(?:,|and|n|&)\s*", scope[pe[-1]:m.start()], re.I):
+            und = out[-1][1].underlying     # "SPX Bear calls 6740/6750 and 6745/6755"
+        a, b = float(k1), float(k2)
+        if right == "C":
+            a, b = min(a, b), max(a, b)
+        elif right == "P":
+            a, b = max(a, b), min(a, b)
+        out.append((base + m.start(), ExitAlert("strikes", und, right, a, b, None)))
+        ps.append(m.start())
+        pe.append(m.end())
 
+    taken: list[tuple[int, int]] = []
+    for rx, tick_first in ((_US_TICK_SIDE, True), (_US_SIDE_OF, False), (_US_LEG, True)):
+        for m in rx.finditer(scope):
+            if _covered(ps, pe, m.start(), m.end(), 3):
+                continue
+            taken.append((m.start(), m.end()))
+            if _debit_before(scope, m.start()):
+                continue
+            tlist, sds = (m.group(1), m.group(2)) if tick_first else (m.group(2), m.group(1))
+            unds = _tickers(tlist)
+            if not unds:
+                continue
+            rights = ([sds.upper()] if rx is _US_LEG
+                      else [_right(x.group(0)) for x in _SIDE_ONE.finditer(sds)])
+            rule = _side_expiry(scope, m.start(), m.end())
+            for u in unds:
+                for r in rights:
+                    out.append((base + m.start(), ExitAlert("underlying_side", u, r, None, None, rule)))
+    # "Huge drop on XYZ, book gains on today's Bear calls": a credit side with no ticker of its
+    # own takes the one ticker the scope names
+    if not ps:
+        merged: list[list[int]] = []
+        for s, e in sorted(taken):
+            if merged and s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        ts, te = [s for s, _ in merged], [e - 1 for _, e in merged]
+        bare = [m for m in _CREDIT_SIDE.finditer(scope)
+                if not _covered(ts, te, m.start(), m.start()) and not _debit_before(scope, m.start())]
+        if bare:
+            unds = {_norm_symbol(t.group(0)) for t in _CAPS.finditer(scope) if _is_ticker(t.group(0))}
+            if len(unds) == 1:
+                [u] = unds
+                for m in bare:
+                    out.append((base + m.start(), ExitAlert(
+                        "underlying_side", u, _right(m.group(0)), None, None,
+                        _side_expiry(scope, m.start(), m.end()))))
+    return out
+
+
+def _any_in(pos: list[int], a: int, b: int) -> bool:
+    i = bisect_left(pos, a)
+    return i < len(pos) and pos[i] < b
+
+
+def _exits(text: str) -> list[tuple[int, ExitAlert]]:
+    found: dict[ExitAlert, int] = {}
+
+    def add(targets):
+        for pos, x in targets:
+            if x not in found or pos < found[x]:
+                found[x] = pos
+
+    generic: list[int] = []
+    sent_starts, sent_ends, start = [], [], 0
+    for m in _SENTENCE_END.finditer(text):
+        sent_starts.append(start)
+        sent_ends.append(m.start())
+        start = m.end()
+    sent_starts.append(start)
+    sent_ends.append(len(text))
+    cuts = [m.start() for m in _CUT.finditer(text)]
+    non_credit = [m.start() for m in _NON_CREDIT.finditer(text)]
+    credit_side = [m.start() for m in _CREDIT_SIDE.finditer(text)]
+    memo: dict[tuple[int, int], list] = {}
+
+    for m in _STRIKES_PCT.finditer(text):
+        add(_targets(text[m.start():m.end()], m.start()))
+    for t in _TRIGGER.finditer(text):
+        if _NOT_NOW_BEFORE.search(text[max(0, t.start() - 25):t.start()]):
+            continue
+        i = bisect_right(sent_starts, t.start()) - 1
+        s0, s1 = sent_starts[i], sent_ends[i]
+        lo = max(s0, t.start() - _WINDOW)
+        clause_start = max([lo] + [text.rfind(c, lo, t.start()) + 1 for c in ",;-"])
+        if _CONDITIONAL_CLAUSE.search(text[clause_start:t.start()]):
+            continue
+        j = bisect_left(cuts, t.end())
+        cut = cuts[j] if j < len(cuts) else None
+        end = min(cut, s1) if cut is not None else s1
+        end = min(end, t.end() + _WINDOW)
+        key = (lo, end)
+        if key not in memo:
+            memo[key] = _targets(text[lo:end], lo)
+        targets = memo[key]
+        if not targets and not _any_in(non_credit, lo, end) and (s0, s1) != (0, len(text)):
+            # target named in a neighbouring sentence of the same message
+            lo = max(0, t.start() - _WINDOW)
+            end = min(cut if cut is not None else len(text), t.end() + _WINDOW)
+            if (lo, end) not in memo:
+                memo[(lo, end)] = _targets(text[lo:end], lo)
+            targets = memo[(lo, end)]
+        if targets:
+            add(targets)
+        elif not _any_in(non_credit, lo, end) or _any_in(credit_side, lo, end):
+            generic.append(t.start())
+    if not found and generic:
+        found[ExitAlert("generic", None, None, None, None, None)] = generic[0]
+    return sorted(((pos, x) for x, pos in found.items()), key=lambda p: p[0])
+
+
+def parse(text: str) -> list[EntryAlert | ExitAlert]:
+    text = text[:MAX_CHARS]
+    found: list[tuple[int, EntryAlert | ExitAlert]] = []
+    chars = list(text)
+    for s, e, a in _entries(text):
+        found.append((s, a))
+        chars[s:e] = " " * (e - s)
+    found.extend(_exits("".join(chars)))
     found.sort(key=lambda t: t[0])
     return [a for _, a in found]
 
@@ -212,8 +479,10 @@ def link_exit(exit: ExitAlert, open_trades: list[OpenRef],
               sessions: Callable[[date], bool] = is_session) -> tuple[list[str], bool]:
     """Return (trade keys to close, inferred). Keys are sorted for determinism."""
     if exit.scope == "strikes":
+        # side not written ("take gains on 6850/6860"): the order of the strikes is unknown too
         keys = [t.key for t in open_trades
-                if t.short == exit.short and t.long == exit.long
+                if ((t.short, t.long) == (exit.short, exit.long)
+                    or (exit.right is None and (t.long, t.short) == (exit.short, exit.long)))
                 and (exit.right is None or t.right == exit.right)
                 and (exit.underlying is None or t.underlying == exit.underlying)]
         return sorted(keys), False

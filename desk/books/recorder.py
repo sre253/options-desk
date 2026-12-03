@@ -11,7 +11,8 @@ from zoneinfo import ZoneInfo
 
 from desk.alerts_rc import EntryAlert, parse, resolve_expiry
 from desk.books.calendar import early_close, is_session
-from desk.books.schwab import SchwabData, index_symbol, occ_schwab, option_root
+from desk.books.schwab import (SUPPORTED_UNDERLYINGS, SchwabData, index_symbol, occ_schwab,
+                               option_root)
 from desk.books.settings import BooksSettings
 from desk.books.store import BooksStore
 
@@ -109,6 +110,9 @@ class Recorder:
                      now: datetime) -> None:
         for a in parse(text):
             if not isinstance(a, EntryAlert):
+                continue
+            if a.underlying not in SUPPORTED_UNDERLYINGS:     # per entry: the rest still watched
+                self.store.add_event(now, "unsupported_underlying", f"event {eid}")
                 continue
             expiry = resolve_expiry(a.expiry_rule, posted_at)
             root, _ = option_root(a.underlying, expiry)

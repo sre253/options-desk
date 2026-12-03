@@ -176,3 +176,12 @@ def test_disciplined_event_exit_on_fomc_day_at_1400():
     assert t.reason == "event_exit"
     assert t.exit == pytest.approx(5.10)
     assert t.closed_at == at(14, 0, 2)
+
+
+def test_unsupported_underlying_entry_logged_and_rest_of_message_entered():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    text = "Stock first, NVDA Sell 180P then Buy 175P (small). Then index: " + ENTRY_A
+    res = run([ev(1, text, at(10, 0))], quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    for name in ("t1_follow/unlimited", "t1_disciplined/10k"):
+        assert ("T1:1:1:0", ("unsupported_underlying",)) in codes(res[name])
+        assert [t.key for t in res[name].trades] == ["T1:1:1:1"]

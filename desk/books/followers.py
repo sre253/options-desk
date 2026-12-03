@@ -15,7 +15,7 @@ from desk.books.account import VARIANTS, Limits, SimAccount, parse_occ_schwab
 from desk.books.calendar import early_close
 from desk.books.costs import commission
 from desk.books.governor import Proposal, check_entry, event_exit_due, underlying
-from desk.books.schwab import index_symbol, occ_schwab, option_root
+from desk.books.schwab import SUPPORTED_UNDERLYINGS, index_symbol, occ_schwab, option_root
 from desk.books.sim import (CLOSE, ET, Leg, Order, combo_quote, entry_deadline,
                             executable_debit)
 
@@ -248,6 +248,9 @@ class _Book:
         return out
 
     def _enter(self, key, a: EntryAlert, event, now, ctx: BookCtx) -> list[Order]:
+        if a.underlying not in SUPPORTED_UNDERLYINGS:
+            ctx.log(now, key, "unsupported_underlying")
+            return []
         try:
             expiry = resolve_expiry(a.expiry_rule, event.read_at)
             root, _ = option_root(a.underlying, expiry)

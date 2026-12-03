@@ -33,6 +33,8 @@ ET = ZoneInfo("America/New_York")
 
 _INDEX = {"SPX": "$SPX", "XSP": "$XSP", "NDX": "$NDX", "RUT": "$RUT"}
 _ETFS = {"SPY", "QQQ", "IWM"}
+# underlyings the books trade; alert entries on anything else (single stocks) are skipped
+SUPPORTED_UNDERLYINGS = frozenset(_INDEX) | frozenset(_ETFS)
 
 
 class SchwabAuthError(Exception):
