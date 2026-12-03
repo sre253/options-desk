@@ -1,4 +1,4 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -119,14 +119,18 @@ def test_load_replay_input_reads_day_window(tmp_path):
     cs.save_event("other", 4, "new", in_day, "d", read_at=in_day.isoformat())
     cs.conn.close()
     store = BooksStore(str(tmp_path / "books.db"))
-    store.add_quotes([Quote(sym("C", 7410), at(9, 20), 1, 2),
+    # quotes load from the earlier of 09:25 and the first alert's receipt (16:30 ET Dec 3, R43)
+    before = datetime(2026, 12, 3, 21, 25, tzinfo=timezone.utc)         # 16:25 ET Dec 3
+    store.add_quotes([Quote(sym("C", 7410), before, 1, 2),
+                      Quote(sym("C", 7410), at(9, 20), 1, 2),
                       Quote(sym("C", 7410), at(10, 0), 1, 2)], "schwab")
     store.add_settlement("SPX", DAY, 7401.0, "pm")
     inp = load_replay_input(store, cdb, DAY)
     assert [e.message_id for e in inp.events] == [2, 3]
     assert inp.events[1].read_at == in_day
     assert inp.settlements == {"SPX": 7401.0}
-    assert sorted(inp.quotes.times(at(9, 0), at(17, 0))) == [at(10, 0)]
+    assert sorted(inp.quotes.times(before - timedelta(hours=1), at(17, 0))) == [at(9, 20),
+                                                                            at(10, 0)]
     assert inp.quotes.latest([sym("C", 7410)], at(10, 5))[sym("C", 7410)].ts == at(10, 0)
 
 

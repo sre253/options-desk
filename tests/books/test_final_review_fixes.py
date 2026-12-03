@@ -197,18 +197,33 @@ def test_recorder_records_poll_time_as_observation(tmp_path):
 
 # --- I3: cosmetic edits never re-open an alert ---------------------------------------------
 
-def test_identical_edit_of_first_15_min_rejection_is_ignored():
+def test_identical_edit_of_governor_rejection_is_ignored():
+    # (was a first_15_min rejection; since R42 a 09:35 alert is held to 09:45, so the governor
+    # rejection used here is 0dte_after_1500)
+    from tests.books.test_followers import at, ev, run, spread
+    text = "Sell SPX 7410C n Buy 7430C n collect $730 for today"
+    quotes = spread(7410, 7430, at(15, 30), at(15, 32), 7.20, 7.40)
+    events = [ev(1, text, at(15, 5), msg=7), ev(2, text, at(15, 30), kind="edit", msg=7)]
+    res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    d = res["t1_disciplined/10k"]
+    assert ("T1:7:1:0", ("0dte_after_1500",)) in codes(d)
+    assert ("T1:7:2:0", ("edit_ignored",)) in codes(d)
+    assert d.trades == []
+    f = res["t1_follow/unlimited"]             # its 15:05 entry went unfilled: not revived
+    assert f.trades == [] and ("T1:7:2:0", ("edit_ignored",)) in codes(f)
+
+
+def test_identical_edit_of_held_entry_that_went_unfilled_is_ignored():
     from tests.books.test_followers import at, ev, run, spread
     text = "Sell SPX 7410C n Buy 7430C n collect $730 for today"
     quotes = spread(7410, 7430, at(10, 30), at(10, 32), 7.20, 7.40)
     events = [ev(1, text, at(9, 35), msg=7), ev(2, text, at(10, 30), kind="edit", msg=7)]
-    res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    res = run(events, quotes, [DisciplinedBook("10k", limits=BIG)])
     d = res["t1_disciplined/10k"]
-    assert ("T1:7:1:0", ("first_15_min",)) in codes(d)
-    assert ("T1:7:2:0", ("edit_ignored",)) in codes(d)
-    assert d.trades == []
-    f = res["t1_follow/unlimited"]             # its 09:35 entry went unfilled: not revived
-    assert f.trades == [] and ("T1:7:2:0", ("edit_ignored",)) in codes(f)
+    assert ("T1:7:1:0", ("held_until_0945",)) in codes(d)
+    assert any(r.key == "T1:7:1:0" and r.accepted and r.ts == at(9, 45) for r in d.decisions)
+    assert ("T1:7:1:0", ("entry_unfilled",)) in codes(d)
+    assert ("T1:7:2:0", ("edit_ignored",)) in codes(d) and d.trades == []
 
 
 def test_edit_changing_credit_is_re_evaluated():
@@ -374,7 +389,7 @@ def test_report_notes_rulings_placeholder_and_data_quality_counts():
     res = run(events, quotes, [FollowBook("unlimited")])
     inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {}, {})
     text = build_report(DAY, inp, res, True)
-    assert "R24" in text and "first_15_min" in text
+    assert "R42" in text and "R43" in text and "09:45" in text and "R24" not in text
     assert "EM_FRACTION" in text and "1% of spot" in text and "not the ATM straddle" in text
     r = res["t1_follow/unlimited"]
     stale = sum(1 for p in r.equity if p.stale)

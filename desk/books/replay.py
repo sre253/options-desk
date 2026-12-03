@@ -1,10 +1,14 @@
 """Deterministic one-day replay of a channel's alerts through paper books.
 
 Pure logic except load_replay_input (reads books.db and channels.db, the latter read-only).
-Clock: whole seconds from 09:30 ET to the settlement time (close + 15 min). Alerts are applied at
-their read_at (pre-open alerts at 09:30), before that second's tick. Each tick: (1) try_fill every
-working order, (2) each book's on_tick, (3) settlement at the settlement time, (4) a mark on
-whole minutes. Every book gets its own fresh account; books share only read-only inputs.
+Clock: whole seconds from the earlier of 09:30 ET and the first alert's read_at to the settlement
+time (close + 15 min). Alerts are applied at their read_at, before that second's tick (R43:
+t1_follow acts on them at receipt at any hour; R42: t1_disciplined holds those received before
+09:45 ET and decides them at 09:45). Before 09:30, seconds when no book has a working order or a
+position are skipped to the next alert. Each tick: (1) try_fill every working
+order, (2) each book's on_tick, (3) settlement at the settlement time, (4) a mark on whole minutes
+(before 09:30 only for an account holding a position). Every book gets its own fresh account;
+books share only read-only inputs.
 """
 from __future__ import annotations
 
@@ -207,9 +211,10 @@ def _result(ctx: BookCtx, day: date) -> BookResult:
 
 
 def run_replay(inp: ReplayInput, books: list) -> dict[str, BookResult]:
-    start = datetime.combine(inp.day, OPEN, ET)
+    open_ = datetime.combine(inp.day, OPEN, ET)
     end = settlement_time(inp.day)
     events = sorted((e for e in inp.events if e.read_at <= end), key=lambda e: (e.read_at, e.id))
+    start = min([open_] + [e.read_at.astimezone(ET).replace(microsecond=0) for e in events[:1]])
     parsed = {e.id: (parse(e.text) if e.kind != "delete" else []) for e in events}
     shared = _shared(inp, events, parsed)
 
@@ -224,6 +229,14 @@ def run_replay(inp: ReplayInput, books: list) -> dict[str, BookResult]:
 
     i, now = 0, start
     while now <= end:
+        # held R42 alerts are decided at 09:45, so they never need a pre-open tick
+        if now < open_ and not any(ctx.account.working or ctx.account.positions
+                                   for _, ctx in runs):
+            nxt = events[i].read_at.astimezone(ET).replace(microsecond=0) if i < len(events) \
+                else open_
+            if nxt > now:
+                now = min(nxt, open_)
+                continue
         while i < len(events) and max(events[i].read_at, start) <= now:
             ev = events[i]
             at = max(ev.read_at, start).astimezone(ET)
@@ -239,7 +252,8 @@ def run_replay(inp: ReplayInput, books: list) -> dict[str, BookResult]:
                 _settle(ctx, now, inp.settlements, inp.day)
         if now.second == 0:
             for _, ctx in runs:
-                _mark(ctx, now)
+                if now >= open_ or ctx.account.positions:
+                    _mark(ctx, now)
         now += timedelta(seconds=1)
     return {ctx.account.name: _result(ctx, inp.day) for _, ctx in runs}
 
@@ -271,7 +285,7 @@ def load_replay_input(store, channels_db: str, day: date,
     events = [ChannelEventRow(r[0], r[1], r[2], r[3], _iso(r[4]), r[5], _iso(r[6])) for r in rows]
     events = sorted((e for e in events if lo <= e.read_at <= hi), key=lambda e: (e.read_at, e.id))
 
-    q_lo = datetime.combine(day, time(9, 25), ET)
+    q_lo = min([datetime.combine(day, time(9, 25), ET)] + [e.read_at for e in events[:1]])
     pad = timedelta(minutes=1)
     quotes = []
     # selected on OBSERVATION time: a quiet contract's quoteTime may predate the day

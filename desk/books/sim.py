@@ -31,6 +31,7 @@ class Order:
     deadline: datetime
     purpose: Literal["open", "close"]
     ref: str
+    any_hours: bool = False     # R43: t1_follow orders may fill outside regular hours
 
 
 def combo_quote(legs: list[Leg], quotes: dict[str, Quote],
@@ -81,22 +82,34 @@ def executable_debit(bid: float, ask: float, f: float = 0.5) -> float:
     return ask - f * (ask - bid)
 
 
+def legs_live(order: Order, now: datetime, quotes: dict[str, Quote],
+              delay_s: float = 2.0, max_age_s: float = 5.0) -> bool:
+    """R33: now is at least submission + delay and every leg's quote is live at now (observed
+    within max_age_s) and was observed at or after submission + delay."""
+    earliest = order.created_at + timedelta(seconds=delay_s)
+    if now < earliest:
+        return False
+    for leg in order.legs:
+        quote = quotes.get(leg.symbol)
+        if not is_live(quote, now, max_age_s) or quote.last_seen < earliest:
+            return False
+    return True
+
+
 def try_fill(order: Order, now: datetime, quotes: dict[str, Quote],
              delay_s: float = 2.0, max_age_s: float = 5.0, f: float = 0.5,
              sessions: Callable = is_session) -> float | None:
     """Fill price (the limit) or None. `quotes` holds the latest observed quote per symbol at now.
     Every leg's quote must be live at now (observed within max_age_s) and observed at or after
-    submission + delay; the exchange quoteTime may be older (a quiet leg)."""
+    submission + delay; the exchange quoteTime may be older (a quiet leg). Regular hours only
+    (R16) unless the order is `any_hours` (R43, t1_follow)."""
     _check_f(f)
-    if now > order.deadline or not is_regular_hours(now, sessions):
+    if now > order.deadline:
         return None
-    earliest = order.created_at + timedelta(seconds=delay_s)
-    if now < earliest:
+    if not order.any_hours and not is_regular_hours(now, sessions):
         return None
-    for leg in order.legs:
-        quote = quotes.get(leg.symbol)
-        if not is_live(quote, now, max_age_s) or quote.last_seen < earliest:
-            return None
+    if not legs_live(order, now, quotes, delay_s, max_age_s):
+        return None
     cq = combo_quote(order.legs, quotes, credit=order.is_credit)
     if cq is None:
         return None
@@ -136,9 +149,33 @@ def entry_deadline(received_at: datetime, sessions: Callable = is_session,
         return local + timedelta(minutes=minutes)
     if sessions(day) and local.timetz().replace(tzinfo=None) < OPEN:
         return datetime.combine(day, OPEN, tzinfo=ET) + timedelta(minutes=minutes)
+    return (datetime.combine(_next_session_day(day, sessions), OPEN, tzinfo=ET)
+            + timedelta(minutes=minutes))
+
+
+DECISION = time(9, 45)
+
+
+def _next_session_day(day, sessions: Callable):
     nxt = day
     while True:
         nxt = next_session(nxt)
         if sessions(nxt):
-            break
-    return datetime.combine(nxt, OPEN, tzinfo=ET) + timedelta(minutes=minutes)
+            return nxt
+
+
+def held_until(received_at: datetime, sessions: Callable = is_session) -> datetime | None:
+    """R42: t1_disciplined decides an entry received before 09:45 ET of a session day (pre-open
+    and 09:30-09:45 included), or after that session's close, overnight or on a non-session day,
+    at 09:45 ET of the next session. None: received 09:45 to the close, decided at receipt."""
+    if received_at.tzinfo is None:
+        raise ValueError("received_at must be timezone-aware")
+    local = received_at.astimezone(ET)
+    day = local.date()
+    t = local.timetz().replace(tzinfo=None)
+    if sessions(day):
+        if t < DECISION:
+            return datetime.combine(day, DECISION, tzinfo=ET)
+        if t < (early_close(day) or CLOSE):
+            return None
+    return datetime.combine(_next_session_day(day, sessions), DECISION, tzinfo=ET)

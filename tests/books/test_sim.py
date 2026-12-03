@@ -275,3 +275,31 @@ def test_crossed_combo_does_not_fill():
 def test_entry_deadline_naive_raises():
     with pytest.raises(ValueError):
         entry_deadline(datetime(2026, 12, 3, 12, 0))
+
+
+# --- R43 / R42 -----------------------------------------------------------------------------
+
+def test_any_hours_order_fills_outside_regular_hours():
+    from dataclasses import replace
+    created = datetime(2026, 12, 3, 20, 30, tzinfo=ET)
+    o = order(0.80, created=created, deadline=created + timedelta(minutes=10))
+    now = created + timedelta(seconds=2)
+    quotes = {"S": q("S", 0.80, 1.20, now)}
+    assert try_fill(o, now, quotes, f=0) is None                 # R16 default: regular hours
+    assert try_fill(replace(o, any_hours=True), now, quotes, f=0) == 0.80
+
+
+def test_held_until_0945():
+    from desk.books.sim import held_until
+    d945 = datetime(2026, 12, 3, 9, 45, tzinfo=ET)
+    assert held_until(datetime(2026, 12, 3, 8, 50, tzinfo=ET)) == d945
+    assert held_until(datetime(2026, 12, 3, 9, 44, 59, tzinfo=ET)) == d945
+    assert held_until(d945) is None
+    assert held_until(datetime(2026, 12, 3, 15, 59, tzinfo=ET)) is None
+    assert held_until(datetime(2026, 12, 2, 20, 30, tzinfo=ET)) == d945
+    assert held_until(datetime(2026, 12, 3, 16, 5, tzinfo=ET)) == datetime(2026, 12, 4, 9, 45,
+                                                                           tzinfo=ET)
+    assert held_until(datetime(2026, 12, 5, 12, 0, tzinfo=ET)) == datetime(2026, 12, 7, 9, 45,
+                                                                           tzinfo=ET)
+    with pytest.raises(ValueError):
+        held_until(datetime(2026, 12, 3, 9, 0))

@@ -18,7 +18,7 @@ from desk.books.governor import Proposal, check_entry, event_exit_due, underlyin
 from desk.books.model import is_live
 from desk.books.schwab import SUPPORTED_UNDERLYINGS, index_symbol, occ_schwab, option_root
 from desk.books.sim import (CLOSE, ET, Leg, Order, combo_quote, entry_deadline,
-                            executable_debit)
+                            executable_debit, held_until, is_regular_hours, legs_live)
 
 AlertKey = str
 
@@ -32,6 +32,7 @@ URGENT_REPRICE = timedelta(seconds=10)
 FOLLOW_STEP = 0.05
 FOLLOW_REPRICE = timedelta(seconds=60)
 FOLLOW_EXIT_DEADLINE = timedelta(minutes=15)
+ENTRY_WINDOW = timedelta(minutes=10)
 ETFS = {"SPY", "QQQ", "IWM"}
 
 
@@ -79,6 +80,8 @@ class _Meta:
     reason: str             # "entry" or the close reason
     priced_at: datetime
     mid_pending: bool = False
+    window: int = 0             # R43 follower entry received out of hours: 1 receipt, 2 open
+    fallback: datetime | None = None    # window-2 deadline (next regular open + 10 min)
 
 
 @dataclass(frozen=True)
@@ -104,6 +107,8 @@ class BookCtx:
     alias: dict[AlertKey, AlertKey] = field(default_factory=dict)  # replaced key -> edit key
     pending_urgent: dict[AlertKey, str] = field(default_factory=dict)
     channel_exited: set[AlertKey] = field(default_factory=set)    # keys a channel exit linked
+    held: dict[AlertKey, tuple] = field(default_factory=dict)     # R42: key -> (alert, event, decide_at)
+    live_seen: set[str] = field(default_factory=set)              # window-1 orders that saw live quotes
     seq: int = 0
 
     def latest(self, symbols, now: datetime) -> dict:
@@ -124,10 +129,11 @@ class BookCtx:
         return order
 
     def new_order(self, key: AlertKey, legs: list[Leg], limit: float, is_credit: bool,
-                  now: datetime, deadline: datetime, purpose: str) -> Order:
+                  now: datetime, deadline: datetime, purpose: str,
+                  any_hours: bool = False) -> Order:
         self.seq += 1
         return Order(f"{self.account.name}:{key}:{purpose}:{self.seq}", self.account.name,
-                     legs, limit, is_credit, now, deadline, purpose, key)
+                     legs, limit, is_credit, now, deadline, purpose, key, any_hours)
 
     def reprice(self, order: Order, limit: float, now: datetime) -> Order:
         """Cancel-replace at a new limit; the deadline is kept."""
@@ -164,6 +170,9 @@ class BookCtx:
             self.trades[order.ref] = _Trade(order.ref, now, price,
                                             commission(pos.root, pos.qty, 2),
                                             (underlying(pos.root), right))
+            if meta.window:
+                self.log(now, order.ref, "filled_receipt_window" if meta.window == 1
+                         else "filled_open_window")
             return
         pnl = self.account.close(order.ref, price, now, meta.reason)
         t = self.trades[order.ref]
@@ -193,6 +202,7 @@ def _ceil_cent(x: float) -> float:
 
 class _Book:
     NAME = ""
+    ANY_HOURS = False       # R43: orders may fill outside regular hours
 
     def __init__(self, variant: str, *, name: str | None = None, limits: Limits | None = None):
         self.variant = variant
@@ -258,6 +268,7 @@ class _Book:
             ctx.slots[slot] = key
             ctx.slot_alerts[slot] = a
             ctx.alias[prev] = key
+            ctx.held.pop(prev, None)    # a material edit replaces a held entry
             out += self._enter(key, a, event, now, ctx)
         return out
 
@@ -292,14 +303,24 @@ class _Book:
         ctx.decisions.append(DecisionRow(now, key, not reasons, reasons))
         if reasons:
             return []
+        deadline, fallback = self.entry_window(event, now)
         order = ctx.new_order(key, legs, a.credit if a.credit is not None else 0.0, True, now,
-                              entry_deadline(event.read_at), "open")
-        return [ctx.place(order, _Meta(key, "entry", now, a.credit is None), max_loss, collateral)]
+                              deadline, "open", self.ANY_HOURS)
+        meta = _Meta(key, "entry", now, a.credit is None, 1 if fallback else 0, fallback)
+        return [ctx.place(order, meta, max_loss, collateral)]
+
+    def entry_window(self, event, now) -> tuple[datetime, datetime | None]:
+        """(deadline, window-2 deadline or None) of an entry decided at now."""
+        raise NotImplementedError
 
     def gate(self, prop: Proposal, now, ctx: BookCtx) -> tuple[str, ...]:
         raise NotImplementedError
 
     def _linked_exit(self, key, inferred, now, ctx: BookCtx) -> list[Order]:
+        if key in ctx.held:             # R42: exited before its 09:45 decision: never entered
+            del ctx.held[key]
+            ctx.log(now, key, "exited_before_decision")
+            return []
         if key in ctx.account.positions:
             ctx.trades[key].inferred = inferred
             return self.channel_close(key, now, ctx)
@@ -319,8 +340,26 @@ class _Book:
     def on_tick(self, now: datetime, ctx: BookCtx) -> list[Order]:
         for oid in sorted(ctx.account.working):
             o = ctx.account.working[oid].order
-            if o.purpose == "open" and now > o.deadline:
+            if o.purpose != "open":
+                continue
+            meta = ctx.meta[oid]
+            if meta.window == 1 and now <= o.deadline and oid not in ctx.live_seen:
+                if legs_live(o, now, ctx.latest([l.symbol for l in o.legs], now)):
+                    ctx.live_seen.add(oid)
+            if now > o.deadline:
+                w = ctx.account.working[oid]
                 ctx.account.cancel(oid)
+                if (meta.window == 1 and oid not in ctx.live_seen and meta.fallback is not None
+                        and meta.fallback > now):
+                    # R43: no leg-complete live quote at all in receipt..receipt+10 min (that
+                    # contract's market was shut): a second window at the next open + 10 min
+                    start = max(meta.fallback - ENTRY_WINDOW, now)
+                    order = ctx.new_order(o.ref, o.legs, o.limit, o.is_credit, start,
+                                          meta.fallback, "open", o.any_hours)
+                    ctx.place(order, replace(meta, priced_at=start, window=2, fallback=None),
+                              w.max_loss, w.collateral)
+                    ctx.log(now, o.ref, "entry_second_window")
+                    continue
                 ctx.log(now, o.ref, "entry_unfilled")
         return self.manage(now, ctx)
 
@@ -331,6 +370,14 @@ class _Book:
 class FollowBook(_Book):
     """Copies every alert literally: 1 contract, no governor, no cap, exits only on the channel."""
     NAME = "t1_follow"
+    ANY_HOURS = True        # R43: fills as and when the alerts appear, pre and after market too
+
+    def entry_window(self, event, now):
+        """Receipt + 10 min at any hour; received outside regular hours, a second window at the
+        next regular open + 10 min if the first never had a live quote on every leg."""
+        if is_regular_hours(event.read_at):
+            return entry_deadline(event.read_at), None
+        return now + ENTRY_WINDOW, entry_deadline(event.read_at)
 
     def gate(self, prop, now, ctx):
         if self.limits.balance is not None and not ctx.account.can_afford(prop.collateral):
@@ -341,7 +388,8 @@ class FollowBook(_Book):
         legs = close_legs(ctx.account.positions[key].legs)
         cq = ctx.fresh_combo(legs, now, credit=False)
         limit = (cq[0] + cq[1]) / 2 if cq else 0.0
-        order = ctx.new_order(key, legs, limit, False, now, now + FOLLOW_EXIT_DEADLINE, "close")
+        order = ctx.new_order(key, legs, limit, False, now, now + FOLLOW_EXIT_DEADLINE, "close",
+                              self.ANY_HOURS)
         return [ctx.place(order, _Meta(key, "channel_exit", now, cq is None))]
 
     def manage(self, now, ctx):
@@ -372,6 +420,32 @@ class DisciplinedBook(_Book):
     """Same alerts through the governor, plus desk exits: 60% take profit, 2x stop, time and
     event exits, and channel exits at the natural price."""
     NAME = "t1_disciplined"
+
+    # R42: an entry received before 09:45 ET of a session (pre-open, 09:30-09:45, overnight,
+    # weekend) is held and decided at 09:45:00 ET with that as the governor's clock
+    def _enter(self, key, a, event, now, ctx):
+        decide = held_until(now)
+        if decide is not None and decide > now:
+            ctx.held[key] = (a, event, decide)
+            ctx.log(now, key, "held_until_0945")
+            return []
+        return super()._enter(key, a, event, now, ctx)
+
+    def _release(self, now, ctx) -> list[Order]:
+        out = []
+        for key in [k for k, (_, _, d) in ctx.held.items() if d <= now]:
+            a, event, decide = ctx.held.pop(key)
+            out += super()._enter(key, a, event, decide, ctx)
+        return out
+
+    def on_alert(self, event, parsed, now, ctx):
+        return self._release(now, ctx) + super().on_alert(event, parsed, now, ctx)
+
+    def on_tick(self, now, ctx):
+        return self._release(now, ctx) + super().on_tick(now, ctx)
+
+    def entry_window(self, event, now):
+        return now + ENTRY_WINDOW, None     # decided at receipt (in hours) or at 09:45
 
     def gate(self, prop, now, ctx):
         acct = ctx.account
