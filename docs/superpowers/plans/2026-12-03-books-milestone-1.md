@@ -109,7 +109,7 @@ reader (already an optional dependency). No pandas in `desk/books`.
     `SCHWAB_APP_KEY: str = ""`, `SCHWAB_APP_SECRET: str = ""`,
     `SCHWAB_CALLBACK_URL: str = "https://127.0.0.1"`, `SCHWAB_TOKEN_PATH: str = "data/schwab_token.json"`,
     `ALPACA_API_KEY: str = ""`, `ALPACA_API_SECRET: str = ""`,
-    `ALPACA_DATA_URL: str = "https://data.alpaca.markets"`, `QUOTE_POLL_SECONDS: float = 5.0`.
+    `ALPACA_DATA_URL: str = "https://data.alpaca.markets"`, `QUOTE_POLL_SECONDS: float = 5.0`, `SCHWAB_MAX_REQ_PER_MIN: int = 60`.
     It uses the same env-source customisation as `desk.config.ChannelSettings`, and never reads `TELEGRAM_BOT_*`.
   - `commission(root: str, contracts: int, legs: int) -> float`.
   - `Event(day: date, time_et: time, kind: Literal["FOMC","CPI","NFP","PCE","GDP"])`;
@@ -249,6 +249,11 @@ reader (already an optional dependency). No pandas in `desk/books`.
     calls `exchange_code`. It never echoes the URL or the token.
 - The base URL is `https://api.schwabapi.com`. On 401, refresh once and retry once; still failing returns `None`
   and logs `schwab auth failed` (type only).
+- **The app is shared with TradeWise** (one app per individual). `SCHWAB_CALLBACK_URL` must equal the app's
+  registered callback exactly. `SCHWAB_TOKEN_PATH` is the desk's own file and must never point at TradeWise's.
+  A request limiter allows at most `SCHWAB_MAX_REQ_PER_MIN = 60`; on 429 it waits 2, 4, 8 … s, capped at 60 s.
+- `python -m desk.books.schwab --check` makes one `$SPX` quote request and prints `ok` or the error type only.
+  It is used by the login isolation test.
 
 - [ ] **Step 1: Write the failing tests** with a fake `http`:
   - `test_occ_symbol()`: the example above.
@@ -261,6 +266,10 @@ reader (already an optional dependency). No pandas in `desk/books`.
   - `test_token_file_mode_0600(tmp_path)`: after `exchange_code`, `oct(stat.st_mode & 0o777) == "0o600"`.
   - `test_never_logs_token(caplog, tmp_path)`: after a 401-then-401 flow, no log record contains the access token
     string.
+  - `test_401_after_other_login_recovers(tmp_path)`: the first GET returns 401 (TradeWise logged in), the refresh
+    succeeds, the retry returns quotes.
+  - `test_rate_limit_60_per_min()`: with a fake clock, the 61st request inside 60 s waits until the window frees.
+  - `test_429_backs_off(tmp_path)`: two 429s, then 200 → sleeps of 2 s and 4 s, and the quotes are returned.
 - [ ] **Step 2:** Run `pytest tests/books/test_schwab.py -v`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run the same command. Expected: PASS.
@@ -604,8 +613,11 @@ reader (already an optional dependency). No pandas in `desk/books`.
   `channels.db`; `git archive` over ssh; `pip install --no-deps --force-reinstall .`; restart
   `options-desk-channels` (new edit and delete handlers); install and start `options-desk-books`.
   - Owner prerequisites:
-    - `SCHWAB_APP_KEY` / `SCHWAB_APP_SECRET` in `.env`
-    - the one-time `python -m desk.books.schwab --login` over ssh, typed by the owner
+    - TradeWise's `SCHWAB_APP_KEY` / `SCHWAB_APP_SECRET` and its exact callback URL copied into the desk's `.env`
+    - the login isolation test passed (see the early deploy below)
+- **Early deploy, before Task 5:** once Tasks 1 and 4 pass, and with the owner's authorisation, deploy only the
+  code (no new service). Then the owner runs `--login` outside market hours, and `--check` plus a TradeWise check
+  right after, after TradeWise's next refresh, and the next morning.
 - [ ] **Step 3:** The next full session, verify in `books.db`:
   - quotes for watched symbols at ≤ 5 s spacing
   - a settlement row at 16:15

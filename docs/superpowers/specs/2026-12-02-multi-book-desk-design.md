@@ -98,8 +98,18 @@ followed OptionT1 with fixed capital, would the desk's rules have produced a bet
 - **Schwab has no API paper trading** (paperMoney only works inside thinkorswim). So:
   - **the bot's paper trades** are simulated fills on Schwab's live bid/ask (`sim`, section 6.4)
   - **the owner may also enter alerts by hand** in thinkorswim paperMoney, as a second, independent check
-- **Schwab app:** a separate developer app for the desk, not TradeWise's. Refresh tokens expire after 7 days, so
-  the owner re-logs-in weekly in a browser, prompted by Telegram.
+- **Schwab app:** Schwab allows an individual only one developer app, so the desk **shares TradeWise's app** (same
+  key, secret and callback URL) but keeps **its own login and token file**, separate from TradeWise's (option A,
+  chosen by the owner on 2026-12-03). Refresh tokens expire after 7 days, so the owner re-logs-in weekly in a
+  browser, prompted by Telegram.
+  - **Login isolation test, before any recording:** Schwab says a new OAuth login invalidates the app's current
+    access token. Whether TradeWise's refresh token survives the desk's login is unconfirmed. So the first desk
+    login is done outside market hours, and TradeWise is checked straight after it, after its next token refresh,
+    and the next morning. If TradeWise breaks, fall back to option B: the desk reads TradeWise's token file
+    read-only and never refreshes it.
+  - **Either side's weekly login can kill the other's access token.** Both must recover by refreshing on a 401.
+  - **Shared request limit:** the desk uses at most 60 Schwab requests a minute, half the app's limit as reported
+    (about 120, unconfirmed). It batches quotes, up to 200 symbols per request, and backs off on 429.
 - **Alpaca can't trade index options.** ETF/stock options and shares only, with real paper trading.
 - **Live capital is $1,000 to start.** The owner said spreads are allowed in a cash account at collateral =
   width − credit, but Schwab's published terms say spreads need a margin account (or IRA limited margin) with
@@ -520,7 +530,7 @@ Every book gets the same report:
 | Dec 3–7 | Event journal, alert parser (with the blind-labelled check), quote recorder, `sim` fill model, governor, `t1_follow` and `t1_disciplined`. Tests first. Quote recording starts as soon as a quote source is up |
 | First recorded full day (target Dec 8–10) | **Milestone 1:** that day replayed end to end through `t1_follow` and `t1_disciplined`, with two reproducible equity curves and every dollar of difference explained. Acceptance tests: the credit/debit fill fixtures (6.4), and the three-group attribution summing exactly to the equity difference at the cutoff mark |
 | After milestone 1 | `rc_fade`, `premium`, `rc_follow` added; paper runs daily; alerts to the books Telegram group |
-| On Schwab desk-app approval (owner registers it now) | Index books start on `sim` with Schwab quotes; `schwab_live` is built and dry-run |
+| After the login isolation test passes (weekend Dec 5–6) | Index books start on `sim` with Schwab quotes; `schwab_live` is built and dry-run |
 | Dec 17 | Final RC archive export; `rc_follow` ends |
 | Dec 18–22 | Live executor + Telegram confirmation tested with a paper dry run |
 | Dec 23 | `santa` entry (paper always; live if enabled) |
