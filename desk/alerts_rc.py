@@ -8,11 +8,11 @@ import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from desk.books.calendar import is_session
+from desk.books.calendar import early_close, is_session
 
 ET = ZoneInfo("America/New_York")
 _SYMS = r"spxw?|xsp|ndxp?|rutw?|spy|qqq|iwm"
@@ -26,7 +26,7 @@ class EntryAlert:
     right: Literal["C", "P"]
     short: float
     long: float
-    expiry_rule: str
+    expiry_rule: str | None     # None: an expiry was written but not understood (unresolvable)
     credit: float | None
     flags: frozenset[str]
 
@@ -53,6 +53,7 @@ class OpenRef:
 
 
 MAX_CHARS = 4000            # parse() reads at most this much of a message (bounded run time)
+SPX_MIN, SPX_MAX = 3000, 15000  # strikes read as SPX when no symbol is written
 
 # A ticker: a 1-5 letter ALL-CAPS word, or a known index/ETF symbol in any case. Atomic, so a
 # known symbol in capitals cannot match both ways (no backtracking blow-up on ticker lists).
@@ -85,8 +86,30 @@ _CREDIT = re.compile(
     r"collect\s*(?:(?:around|about|approx(?:imately|\.)?|~)\s*)?\$?\s*(\d+(?:\.\d+)?)"
     r"(?:\s*(?:to|-)\s*\$?(\d+(?:\.\d+)?))?", re.I)
 _DATE = r"\d{1,2}/\d{1,2}(?:/\d{2,4})?"
+_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+_MON = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+        r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?")
+# an expiry rule we understand: "for|exp|expiring|expires|expiry (is) (for) <rule>"
 _EXPIRY = re.compile(
-    rf"\bfor\s+(today|tomorrow|tmrw|{_DATE}|{_WD})\b(?!/)", re.I)
+    rf"\b(?:for|exp(?:iry|iring|ires|iration)?|expires?)\b[\s:]*(?:is\s+|on\s+)?(?:for\s+)?"
+    rf"(?:(today|tomorrow|tmrw|{_DATE}|{_WD})\b(?!/)|([01])\s?dte\b"
+    rf"|({_MON})\.?\s*(\d{{1,2}})(?:st|nd|rd|th)?\b(?![/\d]))", re.I)
+_DTE = re.compile(r"\b([01])\s?dte\b", re.I)
+# anything that looks like an expiry: if one is present but no rule was understood, the entry's
+# expiry is unknown (None), never silently "today". Credit phrases ("for $3 credit", "for a
+# credit") and the modal "may" are not hints.
+_EXP_HINT_STRONG = (rf"\bexp\w*|\btomorrow\b|\btmrw\b|\b\d*\s?dte\b|\b(?:{_WD})\b"
+                    rf"|\b(?:{_MON.replace('|may|', '|')})\b|\bmay\s*\d"
+                    r"|(?<![\d.$/])\d{1,2}/\d{1,2}(?![\d.%])(?!\s*(?:size|position|qty|lot))")
+_EXP_HINT = re.compile(
+    rf"{_EXP_HINT_STRONG}|\bnext\b"
+    r"|\bfor\b(?!\s+(?:an?\s+|the\s+)?(?:\$|\d+(?:\.\d+)?\s*(?:credit|premium)|\d*\.\d"
+    r"|(?:net\s+)?credit|premium))", re.I)
+_EXP_HINT_PRE = re.compile(_EXP_HINT_STRONG, re.I)
+_PRE_LOOK = 120             # chars before an entry searched for its expiry (the headline line)
+# "AM" written as a settlement word, not a time of day ("10:15 AM")
+_AM = re.compile(r"(?-i:\bAM\b)|\bmonthly\b|\bam[\s-]+settled?\b", re.I)
+_TIME_BEFORE = re.compile(r"\d(?::\d\d)?\s*$")
 _FLAGS = {
     "double_size": re.compile(r"double\s+size", re.I),
     "dont_miss": re.compile(r"don['’]?t\s+miss", re.I),
@@ -108,8 +131,11 @@ _PAIR = re.compile(
 _SEP = r"\s*(?:/|,|&|\band\b|\bn\b)\s*"
 # what a close/roll verb must act on: a position, not "the gap" or "to Q1 planning"
 _SPREAD = r"(?:be?ar\s+calls?|bull\s+puts?|calls\b|puts\b|(?:call|put)\s+spreads?\b|positions?\b)"
+# a ticker in a close/roll object: stop-list words ("Close 30% of ME") are not positions
+_STOP = "|".join(sorted(_NOT_TICKER - _PREFIX_OK, key=len, reverse=True))
+_POS_TICK = rf"(?!(?-i:(?:{_STOP}))(?![A-Za-z])){_TICK}"
 _POSITION = (rf"(?:(?:the|all|both|our|your|my|of|(?:today|tomorrow|yesterday)['’]?s?)\s+)*"
-             rf"(?:{_TICK}(?:{_SEP}{_TICK})*+(?:\s+(?:\d|{_SPREAD})|\s*(?:$|[,.;!]))"
+             rf"(?:{_POS_TICK}(?:{_SEP}{_POS_TICK})*+(?:\s+(?:\d|{_SPREAD})|\s*(?:$|[,.;!]))"
              rf"|\d{{3,5}}(?:\.\d+)?\s*(?:/|[cp]\b|be?ar\b|bull\b|calls\b|puts\b)"
              rf"|{_SPREAD}|trades?\b|contracts?\b|each\b|it\b|them\b"
              rf"|remaining\b|rest\b|others?\b|here\b|at\s+(?:the\s+)?market\b)")
@@ -190,6 +216,37 @@ def _norm_symbol(sym: str) -> str:
     return {"NDXP": "NDX", "RUTW": "RUT"}.get(sym, sym)
 
 
+def _rule_of(m: re.Match) -> str | None:
+    """Expiry rule from an _EXPIRY match; None if it names an impossible date."""
+    word, dte, mon, day = m.groups()
+    if word:
+        return _norm_expiry(word)
+    if dte:
+        return "today" if dte == "0" else "tomorrow"
+    mo = next(i for i, name in enumerate(_MONTHS, 1) if mon.lower().startswith(name))
+    return f"{mo}/{int(day)}" if 1 <= int(day) <= 31 else None
+
+
+def _expiry_rule(seg: str, pre: str) -> str | None:
+    """The entry's expiry rule: from the text after the entry, else the headline just before it.
+    "today" only when neither has anything that looks like an expiry."""
+    for text in (seg, pre):
+        m = _EXPIRY.search(text)
+        if m:
+            return _rule_of(m)
+        d = _DTE.search(text)
+        if d:
+            return "today" if d.group(1) == "0" else "tomorrow"
+    if _EXP_HINT.search(seg) or _EXP_HINT_PRE.search(pre):
+        return None
+    return "today"
+
+
+def _am_settled(text: str) -> bool:
+    return any(not (m.group(0) == "AM" and _TIME_BEFORE.search(text[max(0, m.start() - 8):m.start()]))
+               for m in _AM.finditer(text))
+
+
 def _norm_expiry(raw: str) -> str:
     raw = raw.lower()
     if raw == "tmrw":
@@ -222,6 +279,14 @@ def _credit(text: str) -> float | None:
     return round(min(vals), 4)
 
 
+MIN_CREDIT = 0.10
+
+
+def _plausible(credit: float | None, width: float) -> bool:
+    """A per-share credit is plausible only if MIN_CREDIT <= credit < width."""
+    return credit is None or MIN_CREDIT - 1e-9 <= credit < width - 1e-9
+
+
 def _entries(text: str) -> list[tuple[int, int, EntryAlert]]:
     out = []
     matches = list(_ENTRY.finditer(text))
@@ -249,18 +314,31 @@ def _entries(text: str) -> list[tuple[int, int, EntryAlert]]:
             und = _norm_symbol(sym)
         elif pre is not None and _known(pre):
             und = _norm_symbol(pre)
-        elif short > 2000:
+        elif short > 2000 or long_ > 2000:
+            # no symbol: SPX-sized strikes are SPX; NDX/RUT-sized ones are not guessed
+            if not (SPX_MIN <= min(short, long_) and max(short, long_) <= SPX_MAX):
+                continue
             und = "SPX"
         elif pre_ok:
             und = _norm_symbol(pre)
         else:
             continue
-        ex = _EXPIRY.search(seg)
-        flags = frozenset(f for f, rx in _FLAGS.items() if rx.search(flag_text))
-        out.append((m.start(), m.end(), EntryAlert(
-            und, right, short, long_, _norm_expiry(ex.group(1)) if ex else "today",
-            _credit(seg), flags)))
+        prev_m_end = matches[i - 1].end() if i else 0
+        pre_text = text[max(prev_m_end, m.start() - _PRE_LOOK):m.start()]
+        out.append((m.start(), m.end(), _entry(und, right, short, long_, seg, pre_text, flag_text)))
     return out
+
+
+def _entry(und, right, short, long_, seg, pre_text, flag_text) -> EntryAlert:
+    flags = {f for f, rx in _FLAGS.items() if rx.search(flag_text)}
+    credit = _credit(seg)
+    if not _plausible(credit, abs(long_ - short)):
+        credit = None
+        flags.add("credit_implausible")
+    if _am_settled(flag_text):
+        flags.add("am_settled")
+    return EntryAlert(und, right, short, long_, _expiry_rule(seg, pre_text), credit,
+                      frozenset(flags))
 
 
 def _tickers(tlist: str) -> list[str]:
@@ -434,8 +512,12 @@ def parse(text: str) -> list[EntryAlert | ExitAlert]:
     return [a for _, a in found]
 
 
-def resolve_expiry(rule: str, received_at: datetime,
+def resolve_expiry(rule: str | None, received_at: datetime,
                    sessions: Callable[[date], bool] = is_session) -> date:
+    """Expiry date of a rule as of received_at (for alerts: the posted time). ValueError if the
+    rule is None (not understood), malformed, or a date already past."""
+    if rule is None:
+        raise ValueError("expiry not understood")
     local = received_at.astimezone(ET)
     day = local.date()
     after_close = local.hour >= 16
@@ -458,6 +540,8 @@ def resolve_expiry(rule: str, received_at: datetime,
         d = date(day.year, mo, dd)
         if d < day - timedelta(days=30):
             d = date(day.year + 1, mo, dd)
+        if d < day or (d == day and after_close):
+            raise ValueError(f"dated expiry already past: {rule!r}")
         return d
     if rule in _WEEKDAYS:
         start = day + timedelta(days=1) if after_close else day
@@ -472,6 +556,19 @@ def resolve_expiry(rule: str, received_at: datetime,
                 return prior
             cand += timedelta(days=7)
     raise ValueError(f"unknown expiry rule: {rule!r}")
+
+
+def resolve_alert_expiry(rule: str | None, posted_at: datetime, read_at: datetime,
+                         sessions: Callable[[date], bool] = is_session) -> date:
+    """The one expiry resolution every consumer uses: the rule is read against the POSTED time
+    (ET date); read_at (receipt) only decides whether the contract had already expired when we
+    received the alert (date before the receipt day, or the receipt day after its close)."""
+    d = resolve_expiry(rule, posted_at, sessions)
+    local = read_at.astimezone(ET)
+    close = early_close(local.date()) or time(16, 0)
+    if d < local.date() or (d == local.date() and local.time() >= close):
+        raise ValueError("expired before receipt")
+    return d
 
 
 def link_exit(exit: ExitAlert, open_trades: list[OpenRef],

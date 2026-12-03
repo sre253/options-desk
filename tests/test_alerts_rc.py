@@ -110,7 +110,7 @@ def test_resolve_expiry_tomorrow_skips_weekend():
 def test_resolve_expiry_dated_rolls_year():
     assert resolve_expiry("12/3", at(2026, 12, 2, 10, 0), is_session) == date(2026, 12, 3)
     assert resolve_expiry("1/5", at(2026, 12, 20, 10, 0), is_session) == date(2027, 1, 5)
-    assert resolve_expiry("12/1", at(2026, 12, 10, 10, 0), is_session) == date(2026, 12, 1)
+    # a past date inside the 30-day roll-back window: unresolvable (test_resolve_expiry_none_and_past_dated_raise)
 
 
 def test_resolve_expiry_friday_from_wednesday():
@@ -506,3 +506,98 @@ def test_common_caps_words_are_not_tickers():
     for head in ("HEY", "OPEN", "PLAY", "IDEA", "QUICK"):
         assert parse(f"{head} Sell 53P / Buy 48P - collect $95, expiring today") == [], head
     assert parse("WATCH CALLS here, take gains on the PUTS") == [X("generic")]
+
+
+# --- final review fixes (synthetic strings) -------------------------------------------------
+
+def test_expiry_exp_and_expiring_synonyms_of_for():
+    assert _e(parse("Sell SPX 6900C / Buy 6910C, collect $300, exp 12/11")) == (
+        "SPX", 6900.0, 6910.0, "C", "12/11", 3.00)
+    assert _e(parse("Sell SPX 6900C / Buy 6910C, collect $300, expiring Friday")) == (
+        "SPX", 6900.0, 6910.0, "C", "friday", 3.00)
+    assert _e(parse("Sell SPX 6900C / Buy 6910C, collect $300, expires tmrw")) == (
+        "SPX", 6900.0, 6910.0, "C", "tomorrow", 3.00)
+
+
+def test_expiry_month_name_and_dte():
+    assert _e(parse("Sell SPX 6900C / Buy 6910C for Dec 11, collect $300"))[4] == "12/11"
+    assert _e(parse("Sell SPX 6900C / Buy 6910C for December 4th, collect $300"))[4] == "12/4"
+    assert _e(parse("Sell SPX 6900C / Buy 6910C for 0DTE, collect $300"))[4] == "today"
+    assert _e(parse("Sell SPX 6900C / Buy 6910C, collect $300, 1DTE"))[4] == "tomorrow"
+    assert _e(parse("SPX 0 DTE: Sell 6900C / Buy 6910C, collect $300"))[4] == "today"
+
+
+def test_expiry_token_not_understood_is_none():
+    assert _e(parse("Sell SPX 6900C / Buy 6910C for next friday, collect $300"))[4] is None
+    assert _e(parse("Sell SPX 6900C / Buy 6910C, collect $300, next week expiry"))[4] is None
+    assert _e(parse("Sell SPX 6900C / Buy 6910C, collect $300, 2DTE"))[4] is None
+    assert _e(parse("Sell SPX 6900C / Buy 6910C, collect $300 Tomorrow"))[4] is None
+    # an expiry hint on the line before the entry is not silently "today"
+    assert _e(parse("Friday expiry one\nSell SPX 6900C / Buy 6910C, collect $300"))[4] is None
+
+
+def test_expiry_no_token_is_today():
+    assert _e(parse("Sell SPX 6900C / Buy 6910C, collect $300"))[4] == "today"
+    # credit phrases and modal "may" are not expiry hints
+    assert _e(parse("Sell SPX 6900C / Buy 6910C for $3 credit, you may size small"))[4] == "today"
+    assert _e(parse("Sell SPX 6900C / Buy 6910C for a credit of $300"))[4] == "today"
+
+
+def test_resolve_expiry_none_and_past_dated_raise():
+    import pytest
+    with pytest.raises(ValueError):
+        resolve_expiry(None, at(2026, 12, 2, 10, 0), is_session)
+    with pytest.raises(ValueError):            # past date inside the roll-back window
+        resolve_expiry("12/1", at(2026, 12, 10, 10, 0), is_session)
+    with pytest.raises(ValueError):            # same day, after the close
+        resolve_expiry("12/2", at(2026, 12, 2, 16, 30), is_session)
+    assert resolve_expiry("12/2", at(2026, 12, 2, 15, 0), is_session) == date(2026, 12, 2)
+
+
+def test_resolve_alert_expiry_uses_posted_and_rejects_expired_at_receipt():
+    import pytest
+    from desk.alerts_rc import resolve_alert_expiry
+    wed_1559, thu_0931 = at(2026, 12, 2, 15, 59), at(2026, 12, 3, 9, 31)
+    with pytest.raises(ValueError):
+        resolve_alert_expiry("today", wed_1559, thu_0931, is_session)
+    with pytest.raises(ValueError):            # read after that day's close
+        resolve_alert_expiry("today", wed_1559, at(2026, 12, 2, 16, 1), is_session)
+    assert resolve_alert_expiry("friday", wed_1559, thu_0931, is_session) == date(2026, 12, 4)
+    # posted after the close: "today" is the next session even when read the next morning
+    assert resolve_alert_expiry("today", at(2026, 12, 2, 16, 30), thu_0931, is_session) == date(2026, 12, 3)
+    with pytest.raises(ValueError):
+        resolve_alert_expiry(None, wed_1559, wed_1559, is_session)
+
+
+def test_credit_plausibility():
+    [e] = parse("Sell SPX 6900C / Buy 6910C, collect $5")
+    assert e.credit is None and "credit_implausible" in e.flags
+    [e] = parse("Sell SPX 6900C / Buy 6915C, collect $6200")
+    assert e.credit is None and "credit_implausible" in e.flags
+    [e] = parse("Sell SPX 6900C / Buy 6905C, collect $55")
+    assert e.credit == 0.55 and "credit_implausible" not in e.flags
+    [e] = parse("Sell SPX 6900C / Buy 6905C, collect $5.10")        # at or above the width
+    assert e.credit is None
+
+
+def test_am_settlement_flag_only_when_written():
+    [e] = parse("Sell SPX 6900C / Buy 6910C for 12/18 monthly, collect $300")
+    assert "am_settled" in e.flags
+    [e] = parse("SPX AM Sell 6900C / Buy 6910C for 12/18, collect $300")
+    assert "am_settled" in e.flags
+    [e] = parse("Posted 10:15 AM: Sell SPX 6900C / Buy 6910C for 12/18, collect $300")
+    assert "am_settled" not in e.flags
+    [e] = parse("Sell SPX 6900C / Buy 6910C for 12/18, collect $300")
+    assert "am_settled" not in e.flags
+
+
+def test_large_strikes_without_symbol_are_spx_only_in_spx_range():
+    assert _e(parse("Sell 6900C / Buy 6910C, collect $300"))[0] == "SPX"
+    assert parse("Sell 25850P / Buy 25825P, collect $900") == []          # NDX-sized
+    assert parse("Sell 2410P / Buy 2400P, collect $280") == []            # RUT-sized
+    assert _e(parse("RUT Sell 2410P / Buy 2400P, collect $280"))[0] == "RUT"
+
+
+def test_close_percent_of_stop_word_is_not_an_exit():
+    assert parse("Close 30% of ME") == []
+    assert parse("Close 30% of NDX") == [X("generic")]
