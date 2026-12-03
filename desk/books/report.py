@@ -29,6 +29,8 @@ NOTES = [
     "(pre-open, the first 15 minutes, overnight) and decides them at 09:45 ET with a 09:55 "
     "deadline, so they are no longer rejected with first_15_min; a channel exit before then "
     "cancels the held entry (exited_before_decision). It fills in regular hours only.",
+    "- Known limitation: positions are not carried across days, so a follower exit read after "
+    "16:15 ET (the settlement time) on the entry day is not applied.",
     f"- Expected move for event exits is a placeholder: EM_FRACTION = {EM_FRACTION:.0%} of spot, "
     "not the ATM straddle (no implied-move source yet).",
     "- Unsettled trades expired with no recorded settlement value (or are AM-settled); they are "

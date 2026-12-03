@@ -155,8 +155,6 @@ class Recorder:
                 self.store.add_quotes(list(got.values()), "schwab", seen_at=now)
                 if in_session:
                     self._settle(now, today, got)
-        elif is_session(today) and local <= self._cutoff(today):
-            self._retry_settlements(now, today)
         elif is_session(today):
             self._mark_missed(now, today)
 
@@ -194,14 +192,6 @@ class Recorder:
     def _pending(self, today: date) -> list[str]:
         return [u for u in self.store.expiring_underlyings(today)
                 if not self.store.has_settlement(u, today)]
-
-    def _retry_settlements(self, now: datetime, today: date) -> None:
-        pending = self._pending(today)
-        if not pending or now.astimezone(ET) < settle_time("SPX", today):
-            return
-        got = self.schwab.quotes([underlying_symbol(u) for u in pending])
-        if got:
-            self._settle(now, today, got)
 
     def _mark_missed(self, now: datetime, today: date) -> None:
         done = {e["detail"] for e in self.store.events("settlement_missed")}
