@@ -119,8 +119,9 @@ class Recorder:
             except ValueError:
                 self.store.add_event(now, "unresolvable", f"event {eid}")
                 continue
-            root, _ = option_root(a.underlying, expiry)
-            roots = [root, "SPXW"] if root == "SPX" else [root]  # 3rd Friday: AM and PM sets
+            root, _ = option_root(a.underlying, expiry, am="am_settled" in a.flags)
+            am_root, _ = option_root(a.underlying, expiry, am=True)
+            roots = list(dict.fromkeys([root, am_root]))  # SPX monthly date: AM and PM sets
             step = STEP[a.underlying]
             reason = f"alert:{channel}:{eid}"
             for r in roots:

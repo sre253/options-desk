@@ -231,3 +231,50 @@ def test_flag_only_edit_is_cosmetic():
                  kind="edit", msg=7)]
     res = run(events, [], [DisciplinedBook("10k", limits=BIG)])
     assert ("T1:7:2:0", ("edit_ignored",)) in codes(res["t1_disciplined/10k"])
+
+
+# --- I4: implausible credit is logged; the book falls back to mid --------------------------
+
+def test_implausible_credit_logged_and_mid_used():
+    from tests.books.test_followers import at, ev, run, spread
+    quotes = spread(7410, 7430, at(10, 0, 3), at(10, 1), 2.00, 2.20)
+    res = run([ev(1, "Sell SPX 7410C n Buy 7430C n collect $5 for today", at(10, 0))], quotes,
+              [FollowBook("unlimited")])
+    f = res["t1_follow/unlimited"]
+    assert ("T1:1:1:0", ("credit_implausible",)) in codes(f)
+    [t] = f.trades
+    assert t.entry == pytest.approx(2.10)
+
+
+# --- I5: SPX third Friday trades SPXW (PM) unless the alert says AM / monthly -----------------
+
+def test_option_root_third_friday_is_spxw_unless_am():
+    from desk.books.schwab import option_root
+    third = date(2026, 12, 18)
+    assert option_root("SPX", third) == ("SPXW", "PM")
+    assert option_root("SPX", third, am=True) == ("SPX", "AM")
+    assert option_root("SPX", date(2026, 12, 11), am=True) == ("SPXW", "PM")   # no AM series
+
+
+def _third_friday_run(text, settlements):
+    third = date(2026, 12, 18)
+    root = "SPX" if "monthly" in text else "SPXW"
+    legs = [occ_schwab(root, third, "C", 7410), occ_schwab(root, third, "C", 7430)]
+    t = lambda s: et(2026, 12, 18, 10, 0, s)
+    quotes = [Quote(legs[0], t(s), 8.20, 8.45) for s in range(3, 30)]
+    quotes += [Quote(legs[1], t(s), 1.00, 1.05) for s in range(3, 30)]
+    return replay(third, [row(1, text, t(0), t(0))], quotes, [FollowBook("unlimited")],
+                  settlements)["t1_follow/unlimited"]
+
+
+def test_third_friday_books_use_spxw_and_pm_settlement():
+    r = _third_friday_run("Sell SPX 7410C n Buy 7430C n collect $730 for today", {"SPX": 7400.0})
+    [t] = r.trades
+    assert t.reason == "settled" and t.exit == pytest.approx(0.0)
+
+
+def test_am_flagged_position_is_not_settled_on_the_pm_value():
+    r = _third_friday_run("Sell SPX 7410C n Buy 7430C n collect $730 for today, monthly",
+                          {"SPX": 7400.0})
+    [t] = r.trades
+    assert t.reason == "unsettled"

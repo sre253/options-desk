@@ -69,7 +69,9 @@ def test_occ_symbol():
 
 
 def test_root_third_friday_is_am_settled():
-    assert option_root("SPX", date(2026, 12, 18)) == ("SPX", "AM")
+    # books trade SPXW (PM) on third Fridays too; the AM monthly only when the alert asks
+    assert option_root("SPX", date(2026, 12, 18)) == ("SPXW", "PM")
+    assert option_root("SPX", date(2026, 12, 18), am=True) == ("SPX", "AM")
     assert option_root("SPX", date(2026, 12, 4)) == ("SPXW", "PM")
     assert option_root("NDX", date(2026, 12, 4)) == ("NDXP", "PM")
     assert option_root("RUT", date(2026, 12, 4)) == ("RUTW", "PM")
@@ -81,14 +83,14 @@ def test_root_third_friday_is_am_settled():
 
 def test_root_holiday_third_friday_uses_prior_session():
     # 2026-06-19 (Juneteenth) is the 3rd Friday and a holiday: AM expiry is Thursday the 18th
-    assert option_root("SPX", date(2026, 6, 18)) == ("SPX", "AM")
-    assert option_root("SPX", date(2027, 6, 17)) == ("SPX", "AM")  # 2027-06-18 holiday
+    assert option_root("SPX", date(2026, 6, 18), am=True) == ("SPX", "AM")
+    assert option_root("SPX", date(2027, 6, 17), am=True) == ("SPX", "AM")  # 2027-06-18 holiday
 
 
 def test_root_sessions_callable_injected():
     sessions = lambda d: d != date(2026, 12, 18) and d.weekday() < 5  # noqa: E731
-    assert option_root("SPX", date(2026, 12, 17), sessions) == ("SPX", "AM")
-    assert option_root("SPX", date(2026, 12, 18), sessions) == ("SPXW", "PM")
+    assert option_root("SPX", date(2026, 12, 17), sessions, am=True) == ("SPX", "AM")
+    assert option_root("SPX", date(2026, 12, 18), sessions, am=True) == ("SPXW", "PM")
 
 
 def test_login_url(tmp_path):

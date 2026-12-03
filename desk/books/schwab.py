@@ -55,15 +55,18 @@ def _third_friday(year: int, month: int) -> date:
     return d + timedelta(days=14)
 
 
-def option_root(underlying: str, expiry: date,
-                sessions=is_session) -> tuple[str, Literal["AM", "PM"]]:
+def option_root(underlying: str, expiry: date, sessions=is_session,
+                am: bool = False) -> tuple[str, Literal["AM", "PM"]]:
+    """OCC root and settlement style. SPX is the PM-settled SPXW for every expiry, third Fridays
+    included; the AM-settled monthly SPX only when the alert asks for it (am=True) and the
+    expiry is the monthly date."""
     if underlying in _ETFS:
         return underlying, "PM"
     if underlying == "SPX":
-        am = _third_friday(expiry.year, expiry.month)
-        while not sessions(am):
-            am -= timedelta(days=1)
-        return ("SPX", "AM") if expiry == am else ("SPXW", "PM")
+        monthly = _third_friday(expiry.year, expiry.month)
+        while not sessions(monthly):
+            monthly -= timedelta(days=1)
+        return ("SPX", "AM") if am and expiry == monthly else ("SPXW", "PM")
     roots = {"NDX": "NDXP", "RUT": "RUTW", "XSP": "XSP"}
     if underlying in roots:
         return roots[underlying], "PM"

@@ -268,10 +268,12 @@ class _Book:
         try:
             # the rule is read on the posted time; receipt only rejects an expired contract
             expiry = resolve_alert_expiry(a.expiry_rule, event.posted_at, event.read_at)
-            root, _ = option_root(a.underlying, expiry)
+            root, _ = option_root(a.underlying, expiry, am="am_settled" in a.flags)
         except (ValueError, KeyError):
             ctx.log(now, key, "unresolvable")
             return []
+        if "credit_implausible" in a.flags:     # the limit falls back to mid, like no credit
+            ctx.log(now, key, "credit_implausible")
         legs = [Leg(occ_schwab(root, expiry, a.right, a.short), "sell"),
                 Leg(occ_schwab(root, expiry, a.right, a.long), "buy")]
         width = abs(a.long - a.short)

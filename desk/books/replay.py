@@ -162,7 +162,8 @@ def _settle(ctx: BookCtx, now: datetime, settlements: dict, day: date) -> None:
         pos = acct.positions[key]
         if pos.expiry != day:
             continue
-        value = settlements.get(underlying(pos.root))
+        # recorded settlements are PM values; an AM-settled SPX monthly stays unsettled
+        value = None if pos.root == "SPX" else settlements.get(underlying(pos.root))
         t = ctx.trades[key]
         if value is None:
             t.reason = "unsettled"
