@@ -150,6 +150,12 @@ async def handle_edit(store: ChannelStore, channels: dict[int, str], event) -> N
         return
     # Same channel value the NewMessage handler passes to save().
     name = channels.get(utils.resolve_id(event.chat_id)[0], str(event.chat_id))
+    # Telegram also sends edit events for unchanged text (reactions, link previews): skip those
+    row = store.conn.execute(
+        "select text from channel_events where channel = ? and message_id = ?"
+        " and kind in ('new', 'edit') order by id desc limit 1", (name, event.id)).fetchone()
+    if row is not None and row["text"] == text:
+        return
     store.save_event(name, event.id, "edit", event.date, text)
 
 
@@ -157,7 +163,9 @@ async def handle_delete(store: ChannelStore, channels: dict[int, str], event) ->
     """Record one 'delete' event per deleted id; skip chats that aren't a subscribed channel."""
     from telethon import utils
     chat_id = getattr(event, "chat_id", None)
-    name = channels.get(utils.resolve_id(chat_id)[0]) if chat_id is not None else None
+    # Same channel value as handle_edit and the NewMessage handler (the handler is registered
+    # for subscribed chats only, so an unmapped id is still one of ours).
+    name = channels.get(utils.resolve_id(chat_id)[0], str(chat_id)) if chat_id is not None else None
     if name is None:
         log.debug("ignoring deletion of %s in unresolved chat %s", event.deleted_ids, chat_id)
         return

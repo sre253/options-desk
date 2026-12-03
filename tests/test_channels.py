@@ -199,6 +199,20 @@ def test_edit_and_delete_handlers(tmp_path):
     asyncio.run(channels.handle_delete(s, chans, NS(chat_id=None, deleted_ids=[1])))
     asyncio.run(channels.handle_delete(s, chans, NS(chat_id=-1009999999999, deleted_ids=[2])))
     ev = _events(s)
+    # an unmapped (but subscribed) chat is recorded under str(chat_id), as handle_edit does
     assert [(e["channel"], e["message_id"], e["kind"], e["text"]) for e in ev] == [
-        ("@alpha", 7, "edit", "v2"), ("@alpha", 7, "delete", ""), ("@alpha", 9, "delete", "")]
+        ("@alpha", 7, "edit", "v2"), ("@alpha", 7, "delete", ""), ("@alpha", 9, "delete", ""),
+        ("-1009999999999", 2, "delete", "")]
     assert ev[0]["posted_at"] == posted.isoformat()
+
+
+def test_same_text_edit_is_dropped(tmp_path):
+    s = ChannelStore(str(tmp_path / "c.db"))
+    chans = {1234567890: "@alpha"}
+    posted = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+    s.save("@alpha", 7, posted, "v1")
+    for text in ("v1", "v2", "v2", "v1"):
+        asyncio.run(channels.handle_edit(s, chans, NS(id=7, chat_id=-1001234567890, date=posted,
+                                                      raw_text=text)))
+    assert [(e["kind"], e["text"]) for e in _events(s)] == [("new", "v1"), ("edit", "v2"),
+                                                            ("edit", "v1")]

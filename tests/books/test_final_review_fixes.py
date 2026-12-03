@@ -193,3 +193,41 @@ def test_recorder_records_poll_time_as_observation(tmp_path):
     assert (r["ts"], r["seen_first"], r["seen_last"]) == (
         utc(sc.ts), utc(et(2026, 12, 3, 10, 0, 5)), utc(et(2026, 12, 3, 10, 0, 8)))
     assert store.conn.execute("select count(*) from quotes where symbol = '$SPX'").fetchone()[0] == 1
+
+
+# --- I3: cosmetic edits never re-open an alert ---------------------------------------------
+
+def test_identical_edit_of_first_15_min_rejection_is_ignored():
+    from tests.books.test_followers import at, ev, run, spread
+    text = "Sell SPX 7410C n Buy 7430C n collect $730 for today"
+    quotes = spread(7410, 7430, at(10, 30), at(10, 32), 7.20, 7.40)
+    events = [ev(1, text, at(9, 35), msg=7), ev(2, text, at(10, 30), kind="edit", msg=7)]
+    res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    d = res["t1_disciplined/10k"]
+    assert ("T1:7:1:0", ("first_15_min",)) in codes(d)
+    assert ("T1:7:2:0", ("edit_ignored",)) in codes(d)
+    assert d.trades == []
+    f = res["t1_follow/unlimited"]             # its 09:35 entry went unfilled: not revived
+    assert f.trades == [] and ("T1:7:2:0", ("edit_ignored",)) in codes(f)
+
+
+def test_edit_changing_credit_is_re_evaluated():
+    from tests.books.test_followers import at, ev, run, spread
+    quotes = spread(7410, 7430, at(10, 30), at(10, 32), 7.20, 7.40)
+    events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $730 for today", at(9, 35), msg=7),
+              ev(2, "Sell SPX 7410C n Buy 7430C n collect $725 for today", at(10, 30),
+                 kind="edit", msg=7)]
+    res = run(events, quotes, [DisciplinedBook("10k", limits=BIG)])
+    d = res["t1_disciplined/10k"]
+    assert any(r.key == "T1:7:2:0" and r.accepted for r in d.decisions)
+    [t] = d.trades
+    assert t.key == "T1:7:2:0"
+
+
+def test_flag_only_edit_is_cosmetic():
+    from tests.books.test_followers import at, ev, run
+    events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $730 for today", at(9, 35), msg=7),
+              ev(2, "Sell SPX 7410C n Buy 7430C n collect $730 for today. Double size", at(10, 30),
+                 kind="edit", msg=7)]
+    res = run(events, [], [DisciplinedBook("10k", limits=BIG)])
+    assert ("T1:7:2:0", ("edit_ignored",)) in codes(res["t1_disciplined/10k"])

@@ -100,6 +100,7 @@ class BookCtx:
     decisions: list[DecisionRow] = field(default_factory=list)
     meta: dict[str, _Meta] = field(default_factory=dict)
     slots: dict[tuple, AlertKey] = field(default_factory=dict)     # (channel, msg, n) -> latest key
+    slot_alerts: dict[tuple, EntryAlert] = field(default_factory=dict)  # slot -> latest parsed entry
     alias: dict[AlertKey, AlertKey] = field(default_factory=dict)  # replaced key -> edit key
     pending_urgent: dict[AlertKey, str] = field(default_factory=dict)
     channel_exited: set[AlertKey] = field(default_factory=set)    # keys a channel exit linked
@@ -177,6 +178,11 @@ class BookCtx:
         return out
 
 
+def _material(a: EntryAlert) -> tuple:
+    """What an edit must change to be a new decision: contract, strikes, credit, expiry."""
+    return (a.underlying, a.right, a.short, a.long, a.credit, a.expiry_rule)
+
+
 def close_legs(legs: list[Leg]) -> list[Leg]:
     return [Leg(l.symbol, "buy" if l.side == "sell" else "sell", l.qty) for l in legs]
 
@@ -215,6 +221,7 @@ class _Book:
             if isinstance(a, EntryAlert):
                 key = alert_key(event.channel, event.message_id, event.id, n)
                 ctx.slots[(event.channel, event.message_id, n)] = key
+                ctx.slot_alerts[(event.channel, event.message_id, n)] = a
                 out += self._enter(key, a, event, now, ctx)
                 n += 1
                 continue
@@ -242,7 +249,14 @@ class _Book:
                     or prev in ctx.channel_exited):
                 ctx.log(now, key, "edit_ignored")
                 continue
+            # a cosmetic edit (same strikes, credit and expiry) never re-opens an alert, so it
+            # cannot undo a governor rejection or revive an unfilled entry
+            old = ctx.slot_alerts.get(slot)
+            if old is not None and _material(old) == _material(a):
+                ctx.log(now, key, "edit_ignored")
+                continue
             ctx.slots[slot] = key
+            ctx.slot_alerts[slot] = a
             ctx.alias[prev] = key
             out += self._enter(key, a, event, now, ctx)
         return out
