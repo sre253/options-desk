@@ -7,7 +7,7 @@ t1_follow acts on them at receipt at any hour; R42: t1_disciplined holds those r
 09:45 ET and decides them at 09:45). Before 09:30, seconds when no book has a working order or a
 position are skipped to the next alert. Each tick: (1) try_fill every working
 order, (2) each book's on_tick, (3) settlement at the settlement time, (4) a mark on whole minutes
-(before 09:30 only for an account holding a position). Every book gets its own fresh account;
+(before 09:30 only refreshing an open position's last mark; no ledger point). Every book gets its own fresh account;
 books share only read-only inputs.
 """
 from __future__ import annotations
@@ -103,10 +103,22 @@ def settlement_time(day: date) -> datetime:
     return datetime.combine(day, early_close(day) or CLOSE, ET) + timedelta(minutes=15)
 
 
+def close_time(day: date) -> datetime:
+    return datetime.combine(day, early_close(day) or CLOSE, ET)
+
+
+def prev_session(day: date) -> date:
+    prev = day - timedelta(days=1)
+    while not is_session(prev):
+        prev -= timedelta(days=1)
+    return prev
+
+
 def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Shared:
     """Duplicates and channel-level exit links, computed once for every book."""
     seen, dups, links = set(), set(), {}
     open_refs: list[OpenRef] = []
+    close_at, prev_settle = close_time(inp.day), settlement_time(prev_session(inp.day))
     for ev in events:
         if ev.kind != "new":
             continue
@@ -119,12 +131,18 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
             if isinstance(a, EntryAlert):
                 key = alert_key(ev.channel, ev.message_id, ev.id, n)
                 n += 1
+                if ev.read_at >= close_at:      # the next session owns it: never opened here
+                    continue
                 try:
                     expiry = resolve_alert_expiry(a.expiry_rule, ev.posted_at, ev.read_at)
                 except ValueError:
                     continue
                 open_refs.append(OpenRef(key, a.underlying, a.right, a.short, a.long, expiry,
                                          ev.read_at))
+                continue
+            if ev.read_at < prev_settle:        # the previous session's exit: not linked here
+                links[(ev.id, j)] = ((), False)
+                j += 1
                 continue
             try:
                 keys, inferred = link_exit(a, open_refs, ev.posted_at)
@@ -134,7 +152,7 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
             open_refs = [r for r in open_refs if r.key not in keys]
             j += 1
     return Shared(inp.day, inp.quotes, tuple(inp.calendar), settlement_time(inp.day),
-                  frozenset(dups), links)
+                  frozenset(dups), links, close_at, prev_settle)
 
 
 def _fill_step(ctx: BookCtx, now: datetime) -> None:
@@ -177,9 +195,15 @@ def _settle(ctx: BookCtx, now: datetime, settlements: dict, day: date) -> None:
         t.exit = round(pos.entry_credit - pnl / (100 * pos.qty), 6)
 
 
-def _mark(ctx: BookCtx, now: datetime) -> None:
+def _mark(ctx: BookCtx, now: datetime, pre_open: bool = False) -> None:
+    """Before the open only the positions' last marks are refreshed: no ledger point and no
+    day-record effect, so the day's first mark is at 09:30."""
     syms = [l.symbol for p in ctx.account.positions.values() for l in p.legs]
-    ctx.account.mark(now, ctx.latest(syms, now))
+    quotes = ctx.latest(syms, now)
+    if pre_open:
+        ctx.account.refresh_marks(now, quotes)
+    else:
+        ctx.account.mark(now, quotes)
 
 
 def _cents(x: float | None) -> float | None:
@@ -253,7 +277,7 @@ def run_replay(inp: ReplayInput, books: list) -> dict[str, BookResult]:
         if now.second == 0:
             for _, ctx in runs:
                 if now >= open_ or ctx.account.positions:
-                    _mark(ctx, now)
+                    _mark(ctx, now, pre_open=now < open_)
         now += timedelta(seconds=1)
     return {ctx.account.name: _result(ctx, inp.day) for _, ctx in runs}
 
@@ -269,10 +293,7 @@ def load_replay_input(store, channels_db: str, day: date,
     if channel is None:
         from desk.books.settings import BooksSettings
         channel = BooksSettings.model_fields["FOLLOW_CHANNEL"].default
-    prev = day - timedelta(days=1)
-    while not is_session(prev):
-        prev -= timedelta(days=1)
-    lo = datetime.combine(prev, time(16, 0), ET)
+    lo = close_time(prev_session(day))     # entries read from the previous close are this day's
     hi = settlement_time(day)
 
     conn = sqlite3.connect(f"file:{channels_db}?mode=ro", uri=True)

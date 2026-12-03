@@ -311,3 +311,44 @@ def test_material_edit_replaces_a_held_entry():
     assert decided(d, "T1:7:1:0") == [] and decided(d, "T1:7:2:0") == [at(9, 45)]
     [t] = d.trades
     assert t.key == "T1:7:2:0" and t.entry == pytest.approx(7.30)
+
+
+# --- Fix round 1: an entry read at or after D's close belongs to the next session -----------
+
+def test_entry_read_after_close_fills_only_in_next_session_replay():
+    quotes = spread(7410, 7430, thu(16, 5), thu(16, 7), 7.20, 7.40)
+    events = [ev(1, ENTRY_FRI, thu(16, 5))]
+    books = lambda: [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)]
+    d = run_replay(ReplayInput(date(2026, 12, 3), events, ListQuoteSource(quotes), {}, {}),
+                   books())
+    for r in d.values():
+        assert r.trades == []
+        assert codes(r) == [("T1:1:1:0", ("entry_next_session",))]
+    n = run_replay(ReplayInput(DAY, events, ListQuoteSource(quotes), {}, {}), books())
+    [t] = n["t1_follow/unlimited"].trades
+    assert t.opened_at == thu(16, 5, 2)
+    assert ("T1:1:1:0", ("held_until_0945",)) in codes(n["t1_disciplined/10k"])
+    assert decided(n["t1_disciplined/10k"], "T1:1:1:0") == [at(9, 45)]
+
+
+def test_exit_read_before_previous_settlement_stays_in_that_day():
+    quotes = (spread(7410, 7430, thu(16, 5), thu(16, 7), 7.20, 7.40)
+              + spread(7410, 7430, thu(16, 10), thu(16, 12), 4.30, 4.40))
+    events = [ev(1, ENTRY_FRI, thu(16, 5)), ev(2, CLOSE_FRI, thu(16, 10))]
+    n = run(events, quotes, [FollowBook("unlimited")])["t1_follow/unlimited"]
+    [t] = n.trades
+    assert t.closed_at is None                       # the 16:10 exit belongs to Dec 3
+    assert ("T1:2:2:0", ("exit_prev_session",)) in codes(n)
+    d = run_replay(ReplayInput(date(2026, 12, 3), events, ListQuoteSource(quotes), {}, {}),
+                   [FollowBook("unlimited")])["t1_follow/unlimited"]
+    assert d.trades == [] and ("T1:1:1:0", ("exit_no_position",)) not in codes(d)
+
+
+def test_pre_open_marks_stay_out_of_the_day_record_and_ledger():
+    quotes = (spread(7410, 7430, thu(20, 30), thu(20, 31), 7.20, 7.40)
+              + spread(7410, 7430, at(8, 0), at(8, 5), 12.00, 12.20)     # adverse pre-open
+              + spread(7410, 7430, at(9, 30), at(9, 31), 7.20, 7.40))
+    r = run([ev(1, ENTRY_FRI, thu(20, 30))], quotes, [FollowBook("unlimited")])
+    f = r["t1_follow/unlimited"]
+    assert f.equity[0].ts == at(9, 30)
+    assert f.day.worst_marked_loss < 100            # the 08:00 ~$480 mark is not counted

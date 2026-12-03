@@ -93,6 +93,16 @@ class Shared:
     settle_at: datetime
     duplicates: frozenset[int]                  # event ids of duplicate `new` events
     links: dict                                 # (event id, exit index) -> (keys, inferred)
+    close_at: datetime | None = None            # the day's close: entries read from then on belong
+                                                # to the next session (entry_next_session)
+    prev_settle: datetime | None = None         # previous session's settlement time: exits read
+                                                # before it belong to that day (exit_prev_session)
+
+    def next_session_entry(self, read_at: datetime) -> bool:
+        return self.close_at is not None and read_at >= self.close_at
+
+    def prev_session_exit(self, read_at: datetime) -> bool:
+        return self.prev_settle is not None and read_at < self.prev_settle
 
 
 @dataclass
@@ -237,6 +247,9 @@ class _Book:
                 continue
             keys, inferred = ctx.shared.links.get((event.id, j), ((), False))
             j += 1
+            if ctx.shared.prev_session_exit(event.read_at):
+                ctx.log(now, ek, "exit_prev_session")
+                continue
             if not keys:
                 ctx.log(now, ek, "exit_unlinked")
             for k in keys:
@@ -272,7 +285,16 @@ class _Book:
             out += self._enter(key, a, event, now, ctx)
         return out
 
+    def _next_session(self, key, event, now, ctx: BookCtx) -> bool:
+        """Read at or after this day's close: the next session's replay owns it."""
+        if ctx.shared.next_session_entry(event.read_at):
+            ctx.log(now, key, "entry_next_session")
+            return True
+        return False
+
     def _enter(self, key, a: EntryAlert, event, now, ctx: BookCtx) -> list[Order]:
+        if self._next_session(key, event, now, ctx):
+            return []
         if a.underlying not in SUPPORTED_UNDERLYINGS:
             ctx.log(now, key, "unsupported_underlying")
             return []
@@ -424,6 +446,8 @@ class DisciplinedBook(_Book):
     # R42: an entry received before 09:45 ET of a session (pre-open, 09:30-09:45, overnight,
     # weekend) is held and decided at 09:45:00 ET with that as the governor's clock
     def _enter(self, key, a, event, now, ctx):
+        if self._next_session(key, event, now, ctx):
+            return []
         decide = held_until(now)
         if decide is not None and decide > now:
             ctx.held[key] = (a, event, decide)

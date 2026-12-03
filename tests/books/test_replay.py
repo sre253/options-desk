@@ -177,3 +177,19 @@ def test_trade_pnl_and_equity_are_cent_rounded():
               + spread(7410, 7430, at(11, 0), at(11, 1), 4.30, 4.40),
               [DisciplinedBook("10k", limits=BIG)])["t1_disciplined/10k"].trades
     assert t.pnl == 285.0                     # (7.30 - 4.40) x 100 - 5.00 commissions
+
+
+def test_early_close_alert_is_owned_by_the_next_session(tmp_path):
+    from desk.books.sim import ET
+    cdb = str(tmp_path / "channels.db")
+    cs = ChannelStore(cdb)
+    t = datetime(2026, 12, 24, 13, 15, tzinfo=ET).astimezone(timezone.utc)
+    cs.save_event("OptionT1", 1, "new", t, "Sell SPX 7410C n Buy 7430C n collect $730 for 12/28",
+                  read_at=t.isoformat())
+    cs.conn.close()
+    store = BooksStore(str(tmp_path / "books.db"))
+    assert [e.message_id for e in load_replay_input(store, cdb, date(2026, 12, 28)).events] == [1]
+    inp = load_replay_input(store, cdb, date(2026, 12, 24))
+    res = run_replay(inp, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    for r in res.values():
+        assert codes(r) == [("OptionT1:1:1:0", ("entry_next_session",))]

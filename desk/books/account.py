@@ -209,6 +209,12 @@ class SimAccount:
         return pnl
 
     # --- marking and day ledger ----------------------------------------
+    def refresh_marks(self, now: datetime, quotes: dict[str, Quote]) -> None:
+        """Update positions' last marks only: no ledger point, no day-record effect."""
+        _, _, _, costs = self._evaluate(now, quotes)
+        for ref, cost in costs.items():
+            self.positions[ref].last_cost = cost
+
     def mark(self, now: datetime, quotes: dict[str, Quote]) -> EquityPoint:
         equity, stale, _, costs = self._evaluate(now, quotes)
         for ref, cost in costs.items():
