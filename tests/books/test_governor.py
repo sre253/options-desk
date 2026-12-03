@@ -257,3 +257,12 @@ def test_ndxp_position_matches_ndx_proposal():
     a.open(order("n1", lg), 1.0, T)
     p = proposal(underlying="NDX", short=20000.0, long=20015.0)
     assert "overlap_short_strike" in check(a, p).reasons
+
+
+def test_event_exit_unknown_spot_is_due_fail_safe():
+    import math
+    now = at(15, 45, THU)
+    for spot in (math.nan, None):
+        assert event_exit_due(pos(7490.0, DAY), now, NFP, math.nan, spot) is True
+    # no release next session: still not due
+    assert event_exit_due(pos(7490.0, DAY), now, [], math.nan, math.nan) is False

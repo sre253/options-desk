@@ -278,3 +278,23 @@ def test_am_flagged_position_is_not_settled_on_the_pm_value():
                           {"SPX": 7400.0})
     [t] = r.trades
     assert t.reason == "unsettled"
+
+
+# --- I6: event exit with no live spot is due (fail safe) -----------------------------------
+
+def test_event_exit_due_when_spot_unknown():
+    from desk.books.calendar import Event
+    from datetime import time
+    thu, fri = date(2026, 12, 3), date(2026, 12, 4)
+    legs = [occ_schwab("SPXW", fri, "C", 7410), occ_schwab("SPXW", fri, "C", 7430)]
+    t0 = et(2026, 12, 3, 15, 40)
+    quotes = []
+    for s in range(0, 600):
+        t = t0 + timedelta(seconds=s)
+        quotes += [Quote(legs[0], t, 8.20, 8.45), Quote(legs[1], t, 1.00, 1.05)]
+    ev = row(1, "Sell SPX 7410C n Buy 7430C n collect $730 for Friday", t0, t0)
+    inp = ReplayInput(thu, [ev], ListQuoteSource(quotes), {}, {},
+                      (Event(fri, time(8, 30), "NFP"),))       # no $SPX quotes at all
+    r = run_replay(inp, [DisciplinedBook("10k", limits=BIG)])["t1_disciplined/10k"]
+    [t] = r.trades
+    assert t.reason == "event_exit" and t.closed_at >= et(2026, 12, 3, 15, 45)

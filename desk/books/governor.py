@@ -5,6 +5,7 @@ RUT/RUTW -> RUT, XSP -> XSP, ETFs as-is. So an SPX (AM) and an SPXW (PM) positio
 strikes and expiry are the same underlying. Proposal.underlying and the losses_today keys use
 the underlying name. Working close orders are ignored; only working entries count.
 """
+import math
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
@@ -118,7 +119,8 @@ def check_entry(account: SimAccount, proposal: Proposal, now: datetime,
 
 
 def event_exit_due(position: Position, now: datetime, events: list[Event],
-                   expected_move: float, spot: float, sessions=is_session) -> bool:
+                   expected_move: float, spot: float | None, sessions=is_session) -> bool:
+    """spot None/NaN (no live underlying quote): the distance test counts as met (fail safe)."""
     et = _et(now)
     today, t = et.date(), et.time()
     short = _shape(position.legs)[3]
@@ -132,6 +134,8 @@ def event_exit_due(position: Position, now: datetime, events: list[Event],
         while not sessions(nxt):
             nxt += timedelta(days=1)
         release = any(e.kind in RELEASE_KINDS for e in events_on(nxt, events))
-        if release and position.expiry >= nxt and abs(short - spot) <= expected_move:
+        unknown = (spot is None or expected_move is None or math.isnan(spot)
+                   or math.isnan(expected_move))
+        if release and position.expiry >= nxt and (unknown or abs(short - spot) <= expected_move):
             return True
     return False

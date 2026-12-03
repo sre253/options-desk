@@ -405,7 +405,9 @@ class DisciplinedBook(_Book):
         und = underlying(pos.root)
         s = und if und in ETFS else index_symbol(und)
         q = ctx.latest([s], now).get(s)
-        return q.last if q is not None and q.last is not None else math.nan
+        if not is_live(q, now, MAX_AGE_S) or q.last is None:
+            return math.nan         # unknown spot: event_exit_due fails safe (exit)
+        return q.last
 
     def manage(self, now, ctx):
         out = []
