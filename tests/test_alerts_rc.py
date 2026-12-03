@@ -601,3 +601,77 @@ def test_large_strikes_without_symbol_are_spx_only_in_spx_range():
 def test_close_percent_of_stop_word_is_not_an_exit():
     assert parse("Close 30% of ME") == []
     assert parse("Close 30% of NDX") == [X("generic")]
+
+
+# --- blind-check patterns (Ruling R34: A, B-narrow, D, E; not C) ----------------------------
+
+def test_pattern_a_ticker_and_side_before_sell():
+    assert _e(parse("SPX Bear calls: Sell 7400C / Buy 7410C, collect $300")) == (
+        "SPX", 7400.0, 7410.0, "C", "today", 3.00)
+    assert _e(parse("QQQ bull puts - Sell 590P / Buy 588P, collect $60")) == (
+        "QQQ", 590.0, 588.0, "P", "today", 0.60)
+    # a known ticker beats the "large strikes mean SPX" rule
+    assert _e(parse("RUT Bull Puts Sell 2410P / Buy 2400P collect $280"))[0] == "RUT"
+    # the side words give the right when the strikes carry no C/P
+    assert _e(parse("SPX Bear calls: Sell 7400 / Buy 7410, collect $300"))[3] == "C"
+
+
+def test_pattern_a_headline_caps_cannot_hijack():
+    assert parse("NEW Bear calls: Sell 590C / Buy 592C, collect $60") == []
+    assert _e(parse("GREAT Bear calls: Sell 6900C / Buy 6910C, collect $300"))[0] == "SPX"
+    assert _e(parse("HIGH RISK Bull puts Sell 6900P / Buy 6890P, collect $300"))[0] == "SPX"
+
+
+def test_pattern_b_template_entry_with_credit():
+    assert _e(parse("Take SPX 7410/7425 bear calls, collect $300")) == (
+        "SPX", 7410.0, 7425.0, "C", "today", 3.00)
+    # bull puts: the sold strike is the higher one, whichever order they are written in
+    assert _e(parse("Adding more QQQ 588/590 bull puts for 0.60 credit")) == (
+        "QQQ", 590.0, 588.0, "P", "today", 0.60)
+    assert _e(parse("SPX 7425/7410C credit 3.00 for Friday")) == (
+        "SPX", 7410.0, 7425.0, "C", "friday", 3.00)
+    assert _e(parse("add SPX 6800/6790P here. We collect $250")) == (
+        "SPX", 6800.0, 6790.0, "P", "today", 2.50)
+
+
+def test_pattern_b_negatives():
+    # an exit verb governs the clause: exit, not entry
+    assert parse("took gains on SPX 7410/7425 bear calls") == [X("strikes", "SPX", "C", 7410.0, 7425.0)]
+    r = parse("Took gains on SPX 7410/7425 bear calls, we collect $300 next time")
+    assert not [a for a in r if isinstance(a, EntryAlert)]
+    assert parse("Close SPX 7410/7425 bear calls, collect $300 later") == [
+        X("strikes", "SPX", "C", 7410.0, 7425.0)]
+    # no credit phrase in the message: no entry
+    assert parse("Take SPX 7410/7425 bear calls") == []
+    # no explicit side: no entry
+    assert parse("Take SPX 7410/7425, collect $300") == []
+    # a remark about a held position is not an entry, even with a credit elsewhere
+    r = parse("SPX 6900/6910 bear calls are 40% green. Next: Sell 6950C / Buy 6960C collect $300")
+    assert [(e.short, e.long) for e in r if isinstance(e, EntryAlert)] == [(6950.0, 6960.0)]
+    # a sell/buy entry is not read twice
+    assert len(parse("SPX 7410/7425 bear calls: Sell 7410C / Buy 7425C, collect $300")) == 1
+
+
+def test_pattern_d_close_with_ticker_and_side_before_pair():
+    assert parse("Close SPX bear calls 7410/7425") == [X("strikes", "SPX", "C", 7410.0, 7425.0)]
+    assert parse("Closing bull puts 6790/6800 now") == [X("strikes", None, "P", 6800.0, 6790.0)]
+    assert parse("Close the SPX 7410/7425 here") == [X("strikes", "SPX", None, 7410.0, 7425.0)]
+
+
+def test_pattern_e_doubled_letters_in_gains_and_profits():
+    assert parse("Take gainns on SPX Bear calls") == [X("underlying_side", "SPX", "C")]
+    assert parse("Book proffits on the QQQ Bull Puts") == [X("underlying_side", "QQQ", "P")]
+    assert parse("take profiits now") == [X("generic")]
+
+
+def test_new_patterns_time_bounded():
+    cases = [
+        "Take SPX 7410/7425 bear calls, " * 130 + "collect $300",
+        "SPX Bear calls: " * 250 + "Sell 7400C / Buy 7410C, collect $300",
+        "Close SPX bear calls " * 190 + "7410/7425",
+        "gaiiiiiiiins " * 300 + "take gaiiiiiiins",
+        "for next " * 400 + "Sell SPX 6900C / Buy 6910C",
+        "Sell SPX 6900C / Buy 6910C " + "exp exp exp for for " * 190,
+    ]
+    for text in cases:
+        assert _slowest(text) < 0.25, text[:30]
