@@ -71,7 +71,7 @@ _NOT_TICKER = frozenset({
     "CALL", "PUT", "PUTS", "CALLS", "BULL", "BEAR", "HEY", "OUT", "GET", "PLAY", "WATCH", "EASY",
     "SAFE", "QUICK", "SMALL", "SIZE", "IDEA", "MORE", "ADD", "HALF", "ONE", "BACK", "OPEN", "OKAY",
     "PLS", "ME", "YOU", "THIS", "THAT", "WHAT", "BUT", "THEN", "ALSO", "WAIT", "LET", "GOOD", "NICE",
-    "GREAT", "HUGE", "MAX",
+    "GREAT", "HUGE", "MAX", "SL", "TP",
 })
 # real tickers that read as words elsewhere; accepted only directly before "Sell"
 _PREFIX_OK = frozenset({"BE", "AN"})
@@ -94,6 +94,15 @@ _SELL_OK = frozenset({"ON", "ALL", "IT", "NOW", "LOW", "SO", "PM", "ET"})
 # futures roots: an entry on one is unsupported (its root is the underlying), never SPX
 _FUTURES = frozenset({"ES", "MES", "NQ", "MNQ", "RTY", "YM", "MYM"})
 _FUT_RX = re.compile(r"(?<![A-Za-z0-9])(?:/?(?-i:(M?ES|M?NQ|RTY|M?YM))|/(es|nq|rty|ym))(?![A-Za-z0-9])", re.I)
+# entry guards: a negated, hypothetical, conditional, past or questioned "Sell" is not an entry
+_SELL_AT = re.compile(r"\bsell\b", re.I)
+_ENTRY_NEG = re.compile(r"\b(?:don['’]?t|dont|never|not|no)\s+(?:ever\s+)?$", re.I)
+_ENTRY_WOULD = re.compile(r"\b(?:would|\w+['’]d)\s+(?:\w+\s+)?$", re.I)
+_ENTRY_COND = re.compile(r"\b(?:when|once|if\b(?!\s+(?:filled|fills?|any\s*one|you|u)\b))", re.I)
+_ENTRY_PAST = re.compile(
+    r"\b(?:yesterday|earlier|ago|said|was|were|recap|last\s+(?:week|night|time|session|trade"
+    r"|mon\w*|tue\w*|wed\w*|thu\w*|fri\w*))\b", re.I)
+_FUT_PREFIX = re.compile(r"(?<![A-Za-z0-9])/?(m?es|m?nq|rty|m?ym)[\s:,-]*$", re.I)
 _AFTER_WORD = re.compile(r"[A-Za-z'’] $")       # "HIGH RISK Sell": the prefix follows a word
 # a range ("$620 to $610"), but not a trailing contract count ("collect $55 - 2 contracts")
 _CREDIT_TAIL = (r"(?:\s*(?:to|-)\s*\$?(\d+(?:\.\d+)?)(?![\d.])"
@@ -155,7 +164,8 @@ _PCT_STATUS_BEFORE = re.compile(
     re.I)
 _PCT_NARRATIVE = re.compile(
     r"\b(?:was|were|had|has\s+been|have\s+been|yesterday|earlier|ago|recap|did|went|booked|took"
-    r"|closed|made|got|last\s+(?:week|night|time|session|trade))\b", re.I)
+    r"|closed|made|got|last\s+(?:week|night|time|session|trade)"
+    r"|target|aim|would|so\s+far|already|hit|reached)\b", re.I)
 _HOLDING = re.compile(r"\b(?:holding|still\s+hold\w*|we\s+hold)\b", re.I)
 _HOLDER_BEFORE = re.compile(r"\b(?:who|those|anyone|anybody|you|u)\b[\w\s'’]{0,12}$", re.I)
 _PK = r"(?:\d{3,5}(?:\.\d+)?|\d{1,4}\.\d+)"
@@ -203,6 +213,14 @@ _TRIGGER = re.compile(
 _STOP_LEVEL_AFTER = re.compile(r"^\s*(?:(?:is|at|if|when|once|above|below|near|of|=|@)\b|[=@:]|\$?\d)", re.I)
 _NEGATED_BEFORE = re.compile(r"\b(?:no|not|don['’]?t|dont|never|won['’]?t|didn['’]?t)\s+$", re.I)
 _BARE_MAX_WORDS = 3
+# a bare "Trim" is a generic exit only as the whole message, with at most now/here/it/them/please
+_BARE_ALONE = re.compile(
+    r"^\W*(?:(?:pl|pls|please|ok|okay)\s+)?trim(?:ming)?(?:\s+(?:now|here|it|them|please|pls))*[\s.!]*$", re.I)
+# after any trim: future or hedge talk in the same clause is not an exit now
+_TRIM_LATER = re.compile(
+    r"^(?:(?!\b(?:and|n|but|hold\w*|keep\w*)\b)[^,;.!?\n]){0,40}?"
+    r"\b(?:soon|later|tomorrow|tmrw|maybe|coming|next|eventually|probably|tonight)\b"
+    r"|^\s+the\s+fat\b", re.I)
 _TARGET_HINT = re.compile(r"\d|call|put", re.I)
 _PAST_TIME = re.compile(r"\b(?:yesterday|earlier|ago|last\s+(?:week|night|time|session|trade))\b", re.I)
 _NEEDS_TARGET = re.compile(r"took\b|.*\d\s*[cp]?\s*-\s*\d", re.I | re.S)
@@ -351,7 +369,20 @@ def _hyphen_pair_ok(k1: str, k2: str) -> bool:
     return a > 0 and 0.8 <= b / a <= 1.25
 
 
-def _entry_matches(text: str) -> list[tuple[int, int, int, tuple]]:
+_TIME_AFTER = re.compile(r"^\s*(?:et|est|edt|ct|cst|am|pm|a\.m|p\.m)\b", re.I)
+
+
+def _hyphen_time(k1: str, k2: str, after: str, cp: bool, tick: bool) -> bool:
+    """Does a hyphen pair read as a time span? "1030-1100 ET", "10:30-11:00 am", or two valid
+    HHMM times with no C/P suffix and no ticker in front ("bear calls 1030-1100")."""
+    if _TIME_AFTER.match(after):
+        return True
+    def hhmm(k):
+        return re.fullmatch(r"\d{4}", k) is not None and int(k[:2]) <= 23 and int(k[2:]) <= 59
+    return hhmm(k1) and hhmm(k2) and not cp and not tick
+
+
+def _entry_matches(text: str) -> list[tuple[int, int, int, int, tuple]]:
     """(start, end, symbol-or-strike start, first-strike start, groups) of every entry match, in
     text order. Groups: pre, pre_side, sym, buy_sym, k1, r1, k2, r2, word, kind ("legs"/"pair")."""
     legs = []
@@ -365,7 +396,8 @@ def _entry_matches(text: str) -> list[tuple[int, int, int, tuple]]:
         pre, pre_side, sym, k1, c1, sep, k2, c2, word = m.groups()
         if legs and _covered(starts, ends, m.start(), m.end() - 1):
             continue
-        if sep == "-" and not _hyphen_pair_ok(k1, k2):
+        if sep == "-" and not (_hyphen_pair_ok(k1, k2) and not _hyphen_time(
+                k1, k2, text[m.end():m.end() + 8], bool(c1 or c2), bool(sym or pre))):
             continue
         r = c1 or c2
         if r is None and word:
@@ -382,12 +414,16 @@ def _entry_matches(text: str) -> list[tuple[int, int, int, tuple]]:
     return sorted(legs + pairs, key=lambda x: x[0])
 
 
-def _futures_root(pre: str | None, sym: str | None, line: str) -> str | None:
-    """A futures root written as the entry's symbol, or (when no ticker is written) on its line
-    before the first strike."""
-    for tok in (pre, sym):
+def _futures_root(pre: str | None, sym: str | None, buy_sym: str | None, line: str,
+                  before_sell: str) -> str | None:
+    """A futures root written as the symbol of either leg or just before "Sell" (any case), or
+    (when no ticker is written) on the entry's line before the first strike."""
+    for tok in (pre, sym, buy_sym):
         if tok and tok.isupper() and tok in _FUTURES:
             return tok
+    p = _FUT_PREFIX.search(before_sell)
+    if p:
+        return p.group(1).upper()
     if (sym and _is_ticker(sym)) or (pre and _is_ticker(pre)):
         return None
     m = _FUT_RX.search(line)
@@ -398,6 +434,8 @@ def _entries(text: str) -> list[tuple[int, int, EntryAlert]]:
     out = []
     matches = _entry_matches(text)
     prev_end = 0
+    bounds = [0] + [x.end() for x in _SENTENCE_END.finditer(text)]     # sentence starts
+    seps = [x.start() for x in _SENTENCE_END.finditer(text)] + [len(text)]  # sentence ends
     for i, (m_start, m_end, sym_start, k1_start, groups) in enumerate(matches):
         pre, pre_side, sym, buy_sym, k1, r1, k2, r2, word, kind = groups
         end = matches[i + 1][0] if i + 1 < len(matches) else len(text)
@@ -413,15 +451,30 @@ def _entries(text: str) -> list[tuple[int, int, EntryAlert]]:
         short, long_ = float(k1), float(k2)
         if (right == "C" and long_ <= short) or (right == "P" and long_ >= short):
             continue
-        if kind == "pair" and _credit(seg) is None:
-            continue                # one verb and a pair: only with a credit written
+        sell = _SELL_AT.search(text, m_start)
+        sell_start = sell.start() if sell else m_start
+        sent_start = bounds[bisect_right(bounds, sell_start) - 1]
+        sent_end = seps[bisect_left(seps, m_end)]
+        lo, hi = max(sent_start, m_start - _WINDOW), min(sent_end, m_end + _WINDOW)
+        sentence = text[lo:hi]
+        before_sell = text[max(sent_start, sell_start - 30):sell_start]
+        if (_ENTRY_NEG.search(before_sell) or _ENTRY_WOULD.search(before_sell)
+                or _ENTRY_COND.search(sentence) or _ENTRY_PAST.search(sentence)
+                or text[sent_start:sent_end].rstrip().endswith("?")):
+            continue                # "Don't sell ...", "we'd sell ... if ...", "Yesterday: Sell ...?"
+        if kind == "pair":
+            # one verb and a pair: only with a plausible credit written in the same sentence
+            c = _credit(text[m_end:hi])
+            if c is None or not _plausible(c, abs(long_ - short)):
+                continue
         prev_m_end = matches[i - 1][1] if i else 0
         line = text[max(prev_m_end, m_start - _PRE_LOOK, text.rfind("\n", 0, m_start) + 1):k1_start]
         # a ticker written before "Sell": a known symbol always; an unknown ALL-CAPS word only
         # when it is not a headline/flag word and does not follow another word ("HIGH RISK Sell")
         pre_ok = pre is not None and (_known(pre) or (
             (_is_ticker(pre) or pre in _PREFIX_OK) and not _AFTER_WORD.search(text[max(0, m_start - 2):m_start])))
-        root = _futures_root(pre, sym, line)
+        root = _futures_root(pre, sym, buy_sym, line,
+                             text[max(prev_m_end, m_start - 12, text.rfind("\n", 0, m_start) + 1):sell_start])
         if root:
             und = root              # unsupported underlying, reported as such (never SPX)
         elif sym and _is_ticker(sym):
@@ -490,8 +543,11 @@ def _targets(scope: str, base: int) -> list[tuple[int, ExitAlert]]:
         before = scope[max(0, m.start() - _LOOK):m.start()]
         sa = _SIDE_AFTER_PAIR.search(scope[m.end():m.end() + _LOOK])
         sb = _SIDE_BEFORE_PAIR.search(before)
-        if sep == "-" and not (_hyphen_pair_ok(k1, k2) and (sa or sb or c1 or c2)):
-            continue                # "7410-7425 range", "between 7400-7450 today": not a pair
+        tb = _TICK_BEFORE_PAIR.search(before)
+        if sep == "-" and not (_hyphen_pair_ok(k1, k2) and (sa or sb or c1 or c2)
+                               and not _hyphen_time(k1, k2, scope[m.end():m.end() + 8], bool(c1 or c2),
+                                                    bool(tb and _is_ticker(tb.group(1))))):
+            continue                # "7410-7425 range", "between 7400-7450", "1030-1100 ET": not a pair
         if sa or sb:
             right = _right((sa or sb).group(1))
         elif c1 or c2:
@@ -502,7 +558,6 @@ def _targets(scope: str, base: int) -> list[tuple[int, ExitAlert]]:
             right = _right(min(near, key=lambda x: abs(x.start() - m.start())).group(0))
         else:
             right = None
-        tb = _TICK_BEFORE_PAIR.search(before)
         und = _norm_symbol(tb.group(1)) if tb and _is_ticker(tb.group(1)) else None
         if und is None and out and ps and re.fullmatch(
                 r"\s*(?:,|and|n|&)\s*", scope[pe[-1]:m.start()], re.I):
@@ -595,30 +650,38 @@ def _exits(text: str) -> list[tuple[int, ExitAlert]]:
     holding = [x.start() for x in _HOLDING.finditer(text)
                if not _HOLDER_BEFORE.search(text[max(0, x.start() - 20):x.start()])]
     past = [x.start() for x in _PAST_TIME.finditer(text)]
+    conditional = [x.start() for x in _CONDITIONAL_CLAUSE.finditer(text)]
+    question = [text[a:b].rstrip().endswith("?") for a, b in zip(sent_starts, sent_ends)]
     for m in _STRIKES_PCT.finditer(text):
         i = bisect_right(sent_starts, m.start()) - 1
         lo, hi = max(sent_starts[i], m.start() - _WINDOW), min(max(sent_ends[i], m.end()), m.end() + _WINDOW)
-        if (_PCT_STATUS_BEFORE.search(text[max(sent_starts[i], m.start() - 25):m.start()])
-                or _any_in(narrative, lo, hi) or _any_in(holding, lo, hi)):
-            continue                # a status or recap line, not an instruction
+        if (question[i] or _PCT_STATUS_BEFORE.search(text[max(sent_starts[i], m.start() - 25):m.start()])
+                or _any_in(narrative, lo, hi) or _any_in(holding, lo, hi)
+                or _any_in(conditional, lo, hi)):
+            continue                # a status, recap, target or question, not an instruction
         add(_targets(text[m.start():m.end()], m.start()))
-    few_words = len(text.split()) <= _BARE_MAX_WORDS and "?" not in text
+    few_words = (len(text.split()) <= _BARE_MAX_WORDS and "?" not in text
+                 and bool(_BARE_ALONE.match(text)))
     for t in _TRIGGER.finditer(text):
         if _NOT_NOW_BEFORE.search(text[max(0, t.start() - 25):t.start()]):
             continue
+        if _NEGATED_BEFORE.search(text[max(0, t.start() - 12):t.start()]):
+            continue                # "don't stop out ...", "never take loss ..."
         if t.group("stop") and _STOP_LEVEL_AFTER.search(text[t.end():t.end() + 12]):
             continue
+        if t.group(0)[:4].lower() == "trim" and _TRIM_LATER.search(text[t.end():t.end() + 60]):
+            continue                # "Trim coming soon", "trim 50% later", "trim the fat"
         # a count trim, a long-message bare trim, "took" (R38) and a hyphen-pair object never
         # fall back to a generic exit
         needs_target = bool(t.group("count") or (t.group("bare") and not few_words)
                             or _NEEDS_TARGET.match(t.group(0)))
-        if (t.group("count") or t.group("bare")) and _NEGATED_BEFORE.search(
-                text[max(0, t.start() - 10):t.start()]):
-            continue
         i = bisect_right(sent_starts, t.start()) - 1
         s0, s1 = sent_starts[i], sent_ends[i]
-        if t.group("stop") and _any_in(past, max(s0, t.start() - _WINDOW), min(s1, t.end() + _WINDOW)):
-            continue                # "SL hit yesterday on ...": a recap
+        if question[i]:
+            continue                # "SL hit?", "should I trim 2 of 3 ...?"
+        if ((t.group("stop") or t.group(0)[:4].lower() == "took")
+                and _any_in(past, max(s0, t.start() - _WINDOW), min(s1, t.end() + _WINDOW))):
+            continue                # "SL hit yesterday on ...", "took profits ... yesterday": a recap
         lo = max(s0, t.start() - _WINDOW)
         clause_start = max([lo] + [text.rfind(c, lo, t.start()) + 1 for c in ",;-"])
         if _CONDITIONAL_CLAUSE.search(text[lo if t.group("stop") else clause_start:t.start()]):

@@ -471,6 +471,7 @@ def test_parse_time_bounded_on_adversarial_input():
         assert _slowest(text) < 0.25, text[:30]
 
 
+
 # --- fix round 2 ----------------------------------------------------------------------------
 
 def test_be_and_an_are_words_outside_the_sell_prefix():
@@ -665,6 +666,7 @@ def test_new_patterns_time_bounded():
         assert _slowest(text) < 0.25, text[:30]
 
 
+
 # --- seed-9 patterns A-F, H guard (task X2; synthetic strings) -------------------------------
 
 def test_x2_a_pct_on_strikes_widened():
@@ -807,6 +809,93 @@ def test_x2_new_patterns_time_bounded():
         "collect $55 - " * 280, "Sell ON 50C / Buy ON 52C " * 160, "Sell ON " * 500,
         "/ES /NQ RTY ES NQ " * 220 + "Sell 7410C / Buy 7425C collect $300",
         "ES Sell 7410C / Buy 7425C collect $300 " * 100, "NQ: Sell /ES " * 300 + "7410C",
+        "don't stop out " * 260, "Trim coming soon " * 230, "80% on 7410/7425? " * 220,
+        "if 80% on 7410/7425 would " * 150, "Don't sell 7410/7425C credit 3 " * 125,
+        "Sell SPX 7410C / Buy ES 7425C collect $300 " * 90, "es Sell " * 500,
+        "SL hit? " * 500, "bear calls 1030-1100 ET " * 160, "took profits on SPX 7410/7425 yesterday " * 95,
     ]
+    parse(cases[0])                                     # one-time warm-up (regex compile caches)
     for text in cases:
-        assert _slowest(text) < 0.25, text[:30]
+        assert _slowest(text) < 0.05, text[:30]
+
+
+
+# --- X2 fix round 1 (synthetic strings) ------------------------------------------------------
+
+def test_x2f_stop_loss_negated_is_not_an_exit():
+    for t in ("don't stop out SPX bull puts", "not stopping out SPX bull puts",
+              "we never stop out SPX bull puts", "don't take loss on SPX bear calls"):
+        assert parse(t) == [], t
+
+
+def test_x2f_bare_trim_only_with_now_here_it_them_please():
+    for t in ("Trim coming soon", "Trim soon", "Trim later", "Trim tomorrow", "Trim maybe", "trim the fat",
+              "Trim coming soon on SPX bear calls", "trim 50% later"):
+        assert parse(t) == [], t
+    for t in ("Trim", "Trim now", "Trim here", "Trim it", "Trim them please"):
+        assert parse(t) == [X("generic")], t
+
+
+def test_x2f_pct_on_strikes_conditions_and_status():
+    for t in ("80% on 7410/7425 is the target", "target 80% on 7410/7425", "aim for 80% on 7410/7425",
+              "if we get 80% on 7410/7425 close", "80% on 7410/7425 would be nice", "80% on 7410/7425?",
+              "hit 80% on 7410/7425", "reached 80% on 7410/7425", "80% on 7410/7425 so far",
+              "80% on 7410/7425 already", "book remaining 50% on 7410/7425 if it hits 7400",
+              "50% on 7410/7425 bear calls if it hits"):
+        assert parse(t) == [], t
+    assert parse("80% on 7410/7425") == [X("strikes", None, None, 7410.0, 7425.0)]
+    assert parse("book remaining 50% on 7410/7425") == [X("strikes", None, None, 7410.0, 7425.0)]
+
+
+def test_x2f_entry_guards():
+    for t in ("Don't sell 7410/7425C here, credit 3 too low",
+              "Never sell 7410/7425 bear calls for credit 3",
+              "we would sell 7410/7425C if it breaks, credit 3.00",
+              "we sell SPX 7410/7425 bear calls when it breaks, credit 3",
+              "Last week we said sell 7410/7425C collect $300 and it worked",
+              "yesterday we sell SPX 7410/7425 bear calls credit 3",
+              "Sell 7410/7425C\nRecap from Monday: collect $300",
+              "Sell SPX 7410/7425C collect $5",                    # credit below 0.10: implausible
+              # the same guards on the two-leg form
+              "Don't sell SPX 7410C / Buy 7425C, collect $300",
+              "We'd sell SPX 7410C / Buy 7425C if it breaks 7400, collect $300",
+              "Yesterday: Sell SPX 7410C / Buy 7425C collect $300"):
+        assert not [x for x in parse(t) if isinstance(x, EntryAlert)], t
+    assert _e(parse("Sell 7410/7425C collect $300")) == ("SPX", 7410.0, 7425.0, "C", "today", 3.00)
+    # a condition in a later sentence does not void the entry
+    assert _e(parse("Sell SPX 7410C / Buy 7425C collect $300. If it fills, great"))[0] == "SPX"
+
+
+def test_x2f_futures_root_on_buy_leg_and_lowercase_prefix():
+    for t, root in (("Sell SPX 7410C / Buy ES 7425C collect $300", "ES"),
+                    ("Sell 7410C / Buy /ES 7425C collect $300", "ES"),
+                    ("es Sell 7410C / Buy 7425C collect $300", "ES")):
+        assert [e.underlying for e in parse(t) if isinstance(e, EntryAlert)] == [root], t
+
+
+def test_x2f_sl_tp_are_not_tickers():
+    r = parse("my SL hit on bear calls, I'm out")
+    assert all(getattr(x, "underlying", None) not in ("SL", "TP") for x in r), r
+    assert all(getattr(x, "underlying", None) != "TP" for x in parse("TP hit, take gains on bear calls"))
+
+
+def test_x2f_questions_never_trigger():
+    for t in ("SL hit?", "did SL hit on SPX bear calls?", "should I trim 2 of 3 on 7410/7425?",
+              "should I trim 50% on 7410/7425?", "Take gains now?",
+              "Sell SPX 7410C / Buy 7425C collect $300?"):
+        assert parse(t) == [], t
+    # a question in another sentence does not void the instruction
+    assert parse("Nice move right? Take gains on SPX bear calls") == [X("underlying_side", "SPX", "C")]
+
+
+def test_x2f_hyphen_times_are_not_pairs():
+    for t in ("take gains on bear calls 1030-1100 ET", "take gains on bear calls 1030-1100 am",
+              "Close bear calls 1030-1100 pm", "trim 80% on bear calls 1030-1100"):
+        assert [x for x in parse(t) if x.scope == "strikes"] == [], t
+    assert parse("Close 7410-7425 bear calls") == [X("strikes", None, "C", 7410.0, 7425.0)]
+    assert parse("Close SPX 1030-1100C") == [X("strikes", "SPX", "C", 1030.0, 1100.0)]
+
+
+def test_x2f_took_with_past_time_is_a_recap():
+    assert parse("took profits on SPX 7410/7425 bear calls yesterday") == []
+    assert parse("took gains on SPX 7410/7425 bear calls") == [X("strikes", "SPX", "C", 7410.0, 7425.0)]
