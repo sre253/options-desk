@@ -267,6 +267,8 @@ class SchwabData:
                     elif bid is None or ask is None or bid < 0 or ask <= 0:
                         continue  # a 0.0 option bid is real; never substitute last
                     ms = q.get("quoteTime")
+                    if not ms and sym.startswith("$"):
+                        ms = q.get("tradeTime")  # Schwab index quotes carry tradeTime only
                     if not ms:
                         continue  # no timestamp: never pass off a stale quote as fresh
                     ts = datetime.fromtimestamp(ms / 1000, timezone.utc)

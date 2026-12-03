@@ -413,3 +413,16 @@ def test_refresh_network_or_server_error_is_not_auth_failed(tmp_path):
     assert c.quotes(["SPY"]) is None and c.last_error == "TokenHTTP503"
     c = client(s, FakeHttp(posts=[Resp(400)]))
     assert c.quotes(["SPY"]) is None and c.last_error == "AuthFailed"
+
+
+def test_index_quote_uses_trade_time_when_no_quote_time(tmp_path):
+    # Live Schwab index quotes ($SPX, $XSP) carry lastPrice + tradeTime, no bid/ask/quoteTime
+    s = settings(tmp_path)
+    write_token(s)
+    r = Resp(200, {"$SPX": {"quote": {"lastPrice": 7401.26, "closePrice": 7401.26,
+                                      "tradeTime": 1_780_000_000_000}},
+                   "SPY": {"quote": {"bidPrice": 1, "askPrice": 2, "tradeTime": 1_780_000_000_000}}})
+    out = client(s, FakeHttp(gets=[r])).quotes(["$SPX", "SPY"])
+    assert out["$SPX"].bid == out["$SPX"].ask == 7401.26
+    assert out["$SPX"].ts == datetime.fromtimestamp(1_780_000_000, timezone.utc)
+    assert "SPY" not in out  # non-index quotes still need quoteTime
