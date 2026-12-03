@@ -49,13 +49,21 @@ class BooksStore:
         cols = [r[1] for r in self.conn.execute("pragma table_info(quotes)")]
         if not cols or "seen_first" in cols:
             return
-        with self.conn:
+        # one transaction (no executescript: it commits), so a crash leaves the old table intact
+        create = [x.strip() for x in SCHEMA.split(";") if " quotes " in x or "quotes (" in x]
+        self.conn.execute("begin")      # explicit: sqlite3 does not open one for DDL
+        try:
             self.conn.execute("alter table quotes rename to quotes_old")
-            self.conn.executescript(SCHEMA)
+            for stmt in create:
+                self.conn.execute(stmt)
             self.conn.execute(
                 "insert or ignore into quotes (symbol, ts, bid, ask, last, source, seen_first,"
                 " seen_last) select symbol, ts, bid, ask, last, source, ts, ts from quotes_old")
             self.conn.execute("drop table quotes_old")
+            self.conn.commit()
+        except BaseException:
+            self.conn.rollback()
+            raise
 
     def add_quotes(self, quotes: list[Quote], source: str, seen_at: datetime | None = None) -> int:
         """Record quotes observed at seen_at (the poll time; default each quote's own

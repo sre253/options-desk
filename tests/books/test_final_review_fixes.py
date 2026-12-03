@@ -378,3 +378,24 @@ def test_report_notes_rulings_placeholder_and_data_quality_counts():
     stale = sum(1 for p in r.equity if p.stale)
     assert stale > 300
     assert f"| t1_follow/unlimited | 1 | {stale} | {len(r.equity)} |" in text
+
+
+def test_store_migration_is_atomic(tmp_path, monkeypatch):
+    import sqlite3
+    from desk.books import store as st
+    p = tmp_path / "old.db"
+    c = sqlite3.connect(p)
+    c.execute("create table quotes (symbol text not null, ts text not null, bid real, ask real,"
+              " last real, source text not null, primary key (symbol, ts))")
+    c.execute("insert into quotes values ('A', '2026-12-04T15:00:00+00:00', 1, 2, null, 'schwab')")
+    c.commit()
+    c.close()
+    # the index statement fails after the rename and the new table: all of it must roll back
+    monkeypatch.setattr(st, "SCHEMA", st.SCHEMA.replace("quotes_key on quotes (symbol,",
+                                                        "quotes_key on quotes (nosuchcol,"))
+    with pytest.raises(sqlite3.Error):
+        st.BooksStore(p)
+    c = sqlite3.connect(p)
+    assert [r[1] for r in c.execute("pragma table_info(quotes)")] == [
+        "symbol", "ts", "bid", "ask", "last", "source"]
+    assert c.execute("select count(*) from quotes").fetchone()[0] == 1
