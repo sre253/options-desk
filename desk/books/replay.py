@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 from bisect import bisect_right
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Protocol
 
@@ -88,6 +88,8 @@ class BookResult:
     equity: list[EquityPoint]
     decisions: list[DecisionRow]
     day: DayRecord
+    open_marks: dict = field(default_factory=dict)  # AlertKey -> per-spread cost_to_close at the final mark (open trades)
+    open_qty: dict = field(default_factory=dict)    # AlertKey -> contracts of each open trade
 
 
 def settlement_time(day: date) -> datetime:
@@ -181,11 +183,13 @@ def _result(ctx: BookCtx, day: date) -> BookResult:
     account keeps its own unrounded arithmetic."""
     acct = ctx.account
     trades = []
+    open_marks, open_qty = {}, {}
     for t in sorted(ctx.trades.values(), key=lambda t: (t.opened_at, t.key)):
         if t.closed_at is None:          # still open: report at the last mark
             pos = acct.positions[t.key]
             cost = pos.last_cost if pos.last_cost is not None else pos.entry_credit
             pnl = (pos.entry_credit - cost) * 100 * pos.qty - t.open_commission
+            open_marks[t.key], open_qty[t.key] = cost, pos.qty
             trades.append(TradeRecord(t.key, t.opened_at, t.entry, None, cost,
                                       t.reason or "open", _cents(pnl), t.inferred))
         else:
@@ -195,7 +199,7 @@ def _result(ctx: BookCtx, day: date) -> BookResult:
     d = acct.day_record(day)
     d = replace(d, e0=_cents(d.e0), worst_marked_loss=_cents(d.worst_marked_loss),
                 worst_with_working=_cents(d.worst_with_working))
-    return BookResult(acct.name, trades, equity, list(ctx.decisions), d)
+    return BookResult(acct.name, trades, equity, list(ctx.decisions), d, open_marks, open_qty)
 
 
 def run_replay(inp: ReplayInput, books: list) -> dict[str, BookResult]:

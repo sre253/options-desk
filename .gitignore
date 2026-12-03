@@ -13,3 +13,4 @@ backtests/
 .venv/
 *.session
 *.session-journal
+reports/
