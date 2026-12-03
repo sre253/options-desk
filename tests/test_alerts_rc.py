@@ -1027,3 +1027,41 @@ def test_tomorrows_bear_calls_without_ticker():
 
 def test_take_gains_alone_is_generic():
     assert parse("Take gains") == [X("generic")]
+
+
+# --- task 4 fix round 1 -------------------------------------------------------------------
+def test_r52_needs_a_state_after_see():
+    # a bare "when/if/once you see this" is not a condition on the position
+    assert parse("When you see this, book gains on SPX bear calls") == [
+        X("underlying_side", "SPX", "C")]
+    assert parse("If you see this message, take gains on 7380/7400 bear calls") == [
+        X("strikes", None, "C", 7380.0, 7400.0)]
+    assert parse("Once you see the fill, take gains on SPX bull puts") == [
+        X("underlying_side", "SPX", "P")]
+    assert parse("If you notice your fills differ, take gains on 7380/7400 anyway") == [
+        X("strikes", None, None, 7380.0, 7400.0)]
+    assert parse("When you see this alert, close 7380/7400 bear calls") == [
+        X("strikes", None, "C", 7380.0, 7400.0)]
+
+
+def test_r52_state_conditions_still_rejected():
+    for t in ("take gains if you see 40%",
+              "if we see a pop, take gains",
+              "If they're green, take gains",
+              "if you see SPX at 7400, take gains",
+              "when you see it up 30%, book gains"):
+        assert parse(t) == [], t
+
+
+def test_r52_condition_after_the_instruction_clause_still_exits():
+    assert parse("Take gains on SPX bear calls now, when you see the bounce we re-enter") == [
+        X("underlying_side", "SPX", "C")]
+    assert parse("Book gains on SPX bear calls, once it's green we look for a new entry") == [
+        X("underlying_side", "SPX", "C")]
+
+
+def test_bare_side_takes_every_ticker_named_regardless_of_punctuation():
+    want = [X("underlying_side", "QQQ", "C"), X("underlying_side", "SPY", "C")]
+    assert sorted(parse("QQQ and SPY ran. Book gains on the bear calls"), key=str) == want
+    assert sorted(parse("QQQ and SPY ran, book gains on the bear calls"), key=str) == want
+    assert parse("Markets ran. Book gains on the bear calls") == [X("underlying_side", None, "C")]

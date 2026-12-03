@@ -119,7 +119,7 @@ The gate is not passed after three blind rounds. Every fresh sample turns up phr
 
 Milestone 1 uses the parser only in paper replay books, and the attribution report shows any mis-parsed alert. Live trading on parsed alerts needs the gate to pass. Whether to keep widening the grammar (rounds with new blind samples) or change the approach is the owner's decision.
 
-## After milestone-2 T4 (R51, R52, "tomorrow's" exits), regex arm
+## After milestone-2 T4 (R51, R52, "tomorrow's" exits, fix round 1), regex arm
 
 These seeds are no longer blind: they were used to develop earlier rounds, so this is a regression check, not a gate.
 
@@ -127,10 +127,9 @@ These seeds are no longer blind: they were used to develop earlier rounds, so th
 |---|---|---|---|---|
 | 8 | 1 | 8 | 87/108 | 1 / 8 / 91 |
 | 9 | 0 | 6 | 89/108 | 0 / 6 / 92 |
-| 10 | 1 | 5 | 134/187 | 1 / 5 / 136 |
+| 10 | 1 | 5 | 136/187 | 1 / 5 / 136 |
 
-Entries are unchanged. The 9 exits that no longer score as linked split into two groups:
-- **5 are a labelling convention.** A credit side with no ticker ("book gains on the Bear calls") is now `underlying_side` with no underlying (R51: a side is not a generic exit, and it links to that side of every open underlying). The labels predate R51 and mark these `generic`.
-- **4 are R52.** Each is a "when you see ..." exit, which the owner ruled is not an exit. The labels predate R52.
-
-No exit was lost for any other reason.
+Entries are unchanged. Compared with the parser before T4, 9 labelled exits no longer score as linked and 2 new ones do:
+- **6 lost to a labelling convention.** A credit side with no strikes is now `underlying_side`: one exit per ticker the message names, or any underlying when it names none (R51: a side is not a generic exit). The labels predate R51 and mark these `generic`. By seed: 3, 2 and 1.
+- **3 lost to R52.** Each is a "when you see ..." exit with a state ("in gains", a %, a level), which the owner ruled is not an exit. The labels predate R52. One per seed.
+- **2 gained (seed 10).** A condition that governs only a later re-entry or hold clause ("..., once it's green we look for a new entry") no longer suppresses the exit before it.

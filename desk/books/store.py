@@ -44,6 +44,19 @@ def _utc_iso(ts: datetime) -> str:
     return ts.astimezone(timezone.utc).isoformat()
 
 
+def _ok_screen_rows(conn, channel: str):
+    """(row, posted_at) of the ok screen reads of a channel; a row without a parseable
+    posted_at (a round-0 row) is skipped."""
+    for r in conn.execute(
+            "select message_id, posted_at, spreads_json, read_at from screen_reads"
+            " where channel=? and status='ok' order by message_id", (channel,)):
+        try:
+            posted = datetime.fromisoformat(r["posted_at"])
+        except (TypeError, ValueError):
+            continue
+        yield r, posted
+
+
 class BooksStore:
     def __init__(self, path):
         if str(path) != ":memory:":
@@ -233,10 +246,15 @@ class BooksStore:
     def screen_reads(self, channel: str) -> dict:
         """message_id -> (posted_at, [ScreenSpread]) for the ok reads of a channel."""
         from desk.books.screenshots import spreads_from_json
+        return {r["message_id"]: (posted, spreads_from_json(r["spreads_json"]))
+                for r, posted in _ok_screen_rows(self.conn, channel)}
+
+    def screen_read_times(self, channel: str) -> dict:
+        """message_id -> read_at (None if unknown) for the same rows as screen_reads."""
         out = {}
-        for r in self.conn.execute(
-                "select message_id, posted_at, spreads_json from screen_reads"
-                " where channel=? and status='ok' order by message_id", (channel,)):
-            out[r["message_id"]] = (datetime.fromisoformat(r["posted_at"]),
-                                    spreads_from_json(r["spreads_json"]))
+        for r, _ in _ok_screen_rows(self.conn, channel):
+            try:
+                out[r["message_id"]] = datetime.fromisoformat(r["read_at"])
+            except (TypeError, ValueError):
+                out[r["message_id"]] = None
         return out

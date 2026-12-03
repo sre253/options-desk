@@ -92,7 +92,7 @@ class Shared:
     calendar: tuple
     settle_at: datetime
     duplicates: frozenset[int]                  # event ids of duplicate `new` events
-    links: dict                                 # (event id, exit index) -> (keys, inferred)
+    links: dict                                 # (event id, exit index) -> (keys, inferred, act_at)
     # Session ownership: an entry read in [prev_close, close_at) belongs to this day's replay;
     # an exit belongs to the replay owning the entry it links to. `skipped` holds the exits
     # (event id, exit index) another day owns -> exit_prev_session / exit_next_session.
@@ -123,6 +123,7 @@ class BookCtx:
     channel_exited: set[AlertKey] = field(default_factory=set)    # keys a channel exit linked
     held: dict[AlertKey, tuple] = field(default_factory=dict)     # R42: key -> (alert, event, decide_at)
     live_seen: set[str] = field(default_factory=set)              # window-1 orders that saw live quotes
+    deferred: list[tuple] = field(default_factory=list)          # (act_at, keys, inferred), C1
     seq: int = 0
 
     def latest(self, symbols, now: datetime) -> dict:
@@ -253,7 +254,7 @@ class _Book:
                 out += self._enter(key, a, event, now, ctx)
                 n += 1
                 continue
-            keys, inferred = ctx.shared.links.get((event.id, j), ((), False))
+            keys, inferred, act_at = ctx.shared.links.get((event.id, j), ((), False, None))
             skip = ctx.shared.skipped.get((event.id, j))    # another day's replay owns it
             j += 1
             if skip:
@@ -261,9 +262,29 @@ class _Book:
                 continue
             if not keys:
                 ctx.log(now, ek, "exit_unlinked")
-            for k in keys:
-                ctx.channel_exited.update((k, ctx.resolve(k)))
-                out += self._linked_exit(ctx.resolve(k), inferred, now, ctx)
+            if act_at is not None and act_at > now:
+                # C1: linked through a later screenshot: acts when that screenshot is knowable
+                ctx.deferred.append((act_at, keys, inferred))
+                continue
+            out += self._apply_exit(keys, inferred, now, ctx)
+        return out
+
+    def _apply_exit(self, keys, inferred, now, ctx: BookCtx) -> list[Order]:
+        out: list[Order] = []
+        for k in keys:
+            ctx.channel_exited.update((k, ctx.resolve(k)))
+            out += self._linked_exit(ctx.resolve(k), inferred, now, ctx)
+        return out
+
+    def _due_exits(self, now, ctx: BookCtx) -> list[Order]:
+        """Deferred screenshot-linked exits whose acting time has come, in arrival order."""
+        due = [d for d in ctx.deferred if d[0] <= now]
+        if not due:
+            return []
+        ctx.deferred = [d for d in ctx.deferred if d[0] > now]
+        out: list[Order] = []
+        for _, keys, inferred in due:
+            out += self._apply_exit(keys, inferred, now, ctx)
         return out
 
     @staticmethod
@@ -384,6 +405,7 @@ class _Book:
 
     # --- ticks ---------------------------------------------------------
     def on_tick(self, now: datetime, ctx: BookCtx) -> list[Order]:
+        due = self._due_exits(now, ctx)
         for oid in sorted(ctx.account.working):
             o = ctx.account.working[oid].order
             if o.purpose != "open":
@@ -407,7 +429,7 @@ class _Book:
                     ctx.log(now, o.ref, "entry_second_window")
                     continue
                 ctx.log(now, o.ref, "entry_unfilled")
-        return self.manage(now, ctx)
+        return due + self.manage(now, ctx)
 
     def manage(self, now: datetime, ctx: BookCtx) -> list[Order]:
         return []

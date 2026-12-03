@@ -40,3 +40,15 @@ def test_daily_bars_roundtrip(tmp_path):
     assert s.conn.execute("select count(*) from daily_bars").fetchone()[0] == 3
     assert s.daily_bars("$XSP", date(2026, 12, 3), 5) == bars[:2]       # day < before
     assert s.daily_bars("SPY", date(2026, 12, 4), 2) == []
+
+
+def test_screen_reads_skip_rows_without_posted_at(tmp_path):
+    s = BooksStore(tmp_path / "b.db")
+    s.put_screen_read("T1", 1, "h1", T.isoformat(), "m", "v", "ok", "[]", T)
+    s.put_screen_read("T1", 2, "h2", "", "m", "v", "ok", "[]", T)
+    s.put_screen_read("T1", 3, "h3", "not a time", "m", "v", "ok", "[]", T)
+    with s.conn:
+        s.conn.execute("update screen_reads set posted_at=null where message_id=3")
+    s.put_screen_read("T1", 4, "h4", "garbage", "m", "v", "ok", "[]", T)
+    assert s.screen_reads("T1") == {1: (T, [])}
+    assert s.screen_read_times("T1") == {1: T}

@@ -196,21 +196,47 @@ def test_early_close_alert_is_owned_by_the_next_session(tmp_path):
 
 
 # --- R51: a generic exit links only to spreads named in a nearby screenshot ---------------
-def _screen_run(shot_at):
+def _screen_run(shot_at, read_at=None, exit_at=None):
+    """Entry at 10:00, "Take gains" at exit_at (13:45), one screenshot of the spread. The
+    spread's close quotes: 5.00/5.10 at 13:45, 4.00/4.10 from 13:46, 3.00/3.10 from 13:47."""
     from desk.books.screenshots import ScreenSpread
+    exit_at = exit_at or at(13, 45)
     quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
-              + spread(7410, 7430, at(13, 45), at(13, 46), 5.00, 5.10))
-    events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Take gains", at(13, 45))]
-    screens = {77: (shot_at.astimezone(timezone.utc), [ScreenSpread("SPX", "C", 7410, 7430, None)])}
+              + spread(7410, 7430, at(13, 45), at(13, 45, 59), 5.00, 5.10)
+              + spread(7410, 7430, at(13, 46), at(13, 46, 59), 4.00, 4.10)
+              + spread(7410, 7430, at(13, 47), at(16, 20), 3.00, 3.10, step=30))
+    events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Take gains", exit_at)]
+    sp = [ScreenSpread("SPX", "C", 7410, 7430, None)]
+    utc = shot_at.astimezone(timezone.utc)
+    screens = {77: (utc, sp) if read_at is None else (utc, sp, read_at.astimezone(timezone.utc))}
     inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {"SPX": 7401.0}, {}, screens=screens)
     return run_replay(inp, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
 
 
 def test_generic_exit_closes_the_spread_in_a_screenshot_within_120s():
+    # C1: the screenshot is posted at 13:46, so the close acts from 13:46 on, never on the
+    # 13:45 quote (5.00/5.10)
     res = _screen_run(at(13, 46))
-    for name in ("t1_follow/unlimited", "t1_disciplined/10k"):
+    for name, price in (("t1_follow/unlimited", 4.05), ("t1_disciplined/10k", 4.10)):
         [t] = res[name].trades
         assert (t.key, t.reason, t.inferred_link) == ("T1:1:1:0", "channel_exit", True)
+        assert t.exit == pytest.approx(price)
+        assert t.closed_at >= at(13, 46)
+
+
+def test_generic_exit_acts_only_once_the_screenshot_is_read():
+    res = _screen_run(at(13, 46), read_at=at(13, 47))
+    [t] = res["t1_follow/unlimited"].trades
+    assert (t.reason, t.exit) == ("channel_exit", pytest.approx(3.05))
+    assert t.closed_at >= at(13, 47)
+
+
+def test_screenshot_link_acting_after_the_replay_end_is_the_next_sessions():
+    res = _screen_run(at(16, 14, 30), read_at=at(16, 20), exit_at=at(16, 14))
+    for name in ("t1_follow/unlimited", "t1_disciplined/10k"):
+        assert ("T1:2:2:0", ("exit_next_session",)) in codes(res[name])
+        [t] = res[name].trades
+        assert t.reason != "channel_exit"
 
 
 def test_generic_exit_with_screenshot_over_120s_away_is_unlinked():
@@ -219,6 +245,27 @@ def test_generic_exit_with_screenshot_over_120s_away_is_unlinked():
         assert ("T1:2:2:0", ("exit_unlinked",)) in codes(res[name])
         [t] = res[name].trades
         assert t.reason != "channel_exit"
+
+
+ENTRY_C = "Sell SPX 7450C n Buy 7470C n collect $500 for today"
+
+
+def test_entry_fill_screenshots_do_not_link_a_generic_exit():
+    # I4: a fill screenshot of a new entry (in the entry message, or just after it) is not an
+    # exit link; the older trade it doesn't show is not touched either
+    from desk.books.screenshots import ScreenSpread
+    quotes = (spread(7450, 7470, at(9, 50), at(9, 51), 5.20, 5.40)
+              + spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40))
+    sp = [ScreenSpread("SPX", "C", 7410, 7430, None)]
+    for screens in ({3: (at(10, 0, 30).astimezone(timezone.utc), sp)},
+                    {1: (at(10, 0).astimezone(timezone.utc), sp)}):
+        events = [ev(5, ENTRY_C, at(9, 50), msg=5), ev(1, ENTRY_A, at(10, 0)),
+                  ev(2, "Take gains", at(10, 1))]
+        inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {}, {}, screens=screens)
+        res = run_replay(inp, [FollowBook("unlimited")])["t1_follow/unlimited"]
+        assert ("T1:2:2:0", ("exit_unlinked",)) in codes(res)
+        assert sorted(t.key for t in res.trades) == ["T1:1:1:0", "T1:5:5:0"]
+        assert all(t.reason != "channel_exit" for t in res.trades)
 
 
 def test_generic_exit_without_screenshot_is_unlinked():
@@ -246,7 +293,7 @@ def test_load_replay_input_reads_channel_screens(tmp_path):
     store.put_screen_read("other", 7, "h3", shot.isoformat(), "m", "v", "ok",
                           spreads_to_json(sp), shot)
     inp = load_replay_input(store, cdb, DAY)
-    assert inp.screens == {5: (shot, sp)}
+    assert inp.screens == {5: (shot, sp, shot)}
 
 
 def test_load_replay_input_without_screen_reads_table(tmp_path):

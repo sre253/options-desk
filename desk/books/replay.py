@@ -18,7 +18,8 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Protocol
 
-from desk.alerts_rc import EntryAlert, OpenRef, link_exit, parse, resolve_alert_expiry
+from desk.alerts_rc import (EntryAlert, OpenRef, _norm_symbol, link_exit, parse,
+                            resolve_alert_expiry)
 from desk.books.account import DayRecord, EquityPoint, SimAccount
 from desk.books.calendar import early_close, is_session, load_events
 from desk.books.followers import (AlertKey, BookCtx, DecisionRow, Shared, TradeRecord,
@@ -87,7 +88,8 @@ class ReplayInput:
     settlements: dict           # underlying -> settlement value
     prev_close: dict[str, float]    # account name -> previous close equity
     calendar: tuple = ()        # economic events (desk.books.calendar.Event)
-    # the channel's screenshot reads: message_id -> (posted_at, [ScreenSpread]) (R51)
+    # the channel's screenshot reads: message_id -> (posted_at, [ScreenSpread]) or
+    # (posted_at, [ScreenSpread], read_at | None) (R51; read_at delays the link, C1)
     screens: dict = field(default_factory=dict)
 
 
@@ -117,11 +119,32 @@ def prev_session(day: date) -> date:
     return prev
 
 
-def _named(screens: dict, posted_at: datetime) -> list:
-    """Spreads read from the channel's screenshots posted within SCREEN_WINDOW of posted_at
-    (the exit message's own image included), in message order."""
-    return [s for _, (at, spreads) in sorted(screens.items())
-            if abs(at - posted_at) <= SCREEN_WINDOW for s in spreads]
+def _same_spread(s, a: EntryAlert) -> bool:
+    return ((_norm_symbol(s.underlying), s.right.upper(), float(s.short), float(s.long))
+            == (a.underlying, a.right, a.short, a.long))
+
+
+def _exit_screens(screens: dict, events: list[ChannelEventRow], parsed: dict) -> list[tuple]:
+    """(posted_at, ready_at, spreads) of the screenshots that may name an exit's spread, in
+    message order. ready_at = max(posted_at, read_at): the screen is knowable only then. A
+    screenshot of an entry (in an entry message, or posted within SCREEN_WINDOW after an entry
+    whose spread it shows) is a fill, not an exit link (I4)."""
+    entries: dict[int, tuple] = {}
+    for ev in events:
+        es = [a for a in parsed[ev.id] if isinstance(a, EntryAlert)]
+        if ev.kind == "new" and es:
+            entries.setdefault(ev.message_id, (ev.posted_at, es))
+    out = []
+    for mid, v in sorted(screens.items()):
+        posted, spreads = v[0], v[1]
+        read_at = v[2] if len(v) > 2 else None
+        if mid in entries or any(
+                timedelta(0) <= posted - ep <= SCREEN_WINDOW
+                and any(_same_spread(s, a) for s in spreads for a in es)
+                for ep, es in entries.values()):
+            continue
+        out.append((posted, max(posted, read_at or posted), spreads))
+    return out
 
 
 def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Shared:
@@ -132,6 +155,8 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
     close_at, prev_close, prev_settle = close_time(inp.day), close_time(prev), settlement_time(prev)
     owners: dict[AlertKey, str | None] = {}     # entry key -> None (this day) or the owner code
     skipped: dict = {}
+    end = settlement_time(inp.day)
+    screens = _exit_screens(inp.screens, events, parsed)
     for ev in events:
         if ev.kind != "new":
             continue
@@ -153,11 +178,19 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
                 open_refs.append(OpenRef(key, a.underlying, a.right, a.short, a.long, expiry,
                                          ev.read_at))
                 continue
-            named = _named(inp.screens, ev.posted_at) if a.scope == "generic" else None
+            near = ([(ready, sp) for posted, ready, sp in screens
+                     if abs(posted - ev.posted_at) <= SCREEN_WINDOW]
+                    if a.scope == "generic" else [])
+            named = [s for _, sp in near for s in sp] if a.scope == "generic" else None
             try:
                 keys, inferred = link_exit(a, open_refs, ev.posted_at, named=named)
             except ValueError:          # malformed expiry (e.g. "2/30"): books log exit_unlinked
                 keys, inferred = [], False
+            # C1: a screenshot-linked exit acts once every screenshot it used is knowable
+            act_at = None
+            if a.scope == "generic" and keys:
+                act_at = max([ev.read_at] + [ready for ready, sp in near
+                                             if set(link_exit(a, open_refs, named=sp)[0]) & set(keys)])
             open_refs = [r for r in open_refs if r.key not in keys]
             # an exit belongs to the replay owning the entry it links to; unlinked and read
             # before the previous settlement time, it is the previous session's
@@ -168,7 +201,9 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
                                        else "exit_prev_session")
             elif not keys and ev.read_at < prev_settle:
                 skipped[(ev.id, j)] = "exit_prev_session"
-            links[(ev.id, j)] = (mine, inferred)
+            elif act_at is not None and act_at > end:
+                skipped[(ev.id, j)] = "exit_next_session"   # knowable only after this replay
+            links[(ev.id, j)] = (mine, inferred, act_at)
             j += 1
     return Shared(inp.day, inp.quotes, tuple(inp.calendar), settlement_time(inp.day),
                   frozenset(dups), links, close_at, prev_close, skipped)
@@ -351,6 +386,10 @@ def load_replay_input(store, channels_db: str, day: date,
         reads = BooksStore.screen_reads(store, channel)
     except sqlite3.OperationalError:    # a books.db from before the screen_reads table
         reads = {}
-    screens = {mid: (_aware(t), spreads) for mid, (t, spreads) in reads.items()}
+        times = {}
+    else:
+        times = BooksStore.screen_read_times(store, channel)
+    screens = {mid: (_aware(t), spreads, _aware(times[mid]) if times.get(mid) else None)
+               for mid, (t, spreads) in reads.items()}
     return ReplayInput(day, events, ListQuoteSource(quotes), settlements, {},
                        tuple(load_events()), screens)
