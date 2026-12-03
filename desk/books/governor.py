@@ -1,4 +1,10 @@
-"""Pure entry/exit rules for the disciplined book. No I/O."""
+"""Pure entry/exit rules for the disciplined book. No I/O.
+
+Positions are compared on the underlying, not the OCC root: SPX/SPXW -> SPX, NDX/NDXP -> NDX,
+RUT/RUTW -> RUT, XSP -> XSP, ETFs as-is. So an SPX (AM) and an SPXW (PM) position at the same
+strikes and expiry are the same underlying. Proposal.underlying and the losses_today keys use
+the underlying name. Working close orders are ignored; only working entries count.
+"""
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
@@ -7,6 +13,7 @@ from desk.books.calendar import Event, events_on, is_session
 from desk.books.model import Quote
 from desk.books.sim import ET, Leg
 
+ROOT_TO_UNDERLYING = {"SPXW": "SPX", "NDXP": "NDX", "RUTW": "RUT"}
 RELEASE_KINDS = {"CPI", "NFP", "PCE", "GDP"}
 
 
@@ -36,13 +43,17 @@ def _et(now: datetime) -> datetime:
     return now.astimezone(ET)
 
 
+def underlying(root: str) -> str:
+    return ROOT_TO_UNDERLYING.get(root, root)
+
+
 def _shape(legs: list[Leg]):
     """(root, expiry, right, short strike, lo, hi) of a spread's legs."""
     parsed = [(parse_occ_schwab(leg.symbol), leg.side) for leg in legs]
     root, expiry, right, _ = parsed[0][0]
     strikes = [p[0][3] for p in parsed]
     short = next(p[0][3] for p in parsed if p[1] == "sell")
-    return root, expiry, right, short, min(strikes), max(strikes)
+    return underlying(root), expiry, right, short, min(strikes), max(strikes)
 
 
 def _existing(account: SimAccount):
@@ -50,6 +61,8 @@ def _existing(account: SimAccount):
     for p in account.positions.values():
         yield _shape(p.legs), p.max_loss
     for w in account.working.values():
+        if w.order.purpose != "open":
+            continue
         yield _shape(w.order.legs), w.max_loss
 
 
@@ -79,7 +92,7 @@ def check_entry(account: SimAccount, proposal: Proposal, now: datetime,
     open_ml = 0.0
     for (root, expiry, right, short, slo, shi), ml in _existing(account):
         open_ml += ml
-        if (root, expiry, right) != (proposal.underlying, proposal.expiry, proposal.right):
+        if (root, expiry, right) != (underlying(proposal.underlying), proposal.expiry, proposal.right):
             continue
         if short == proposal.short:
             overlap = True

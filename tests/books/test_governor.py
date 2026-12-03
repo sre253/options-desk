@@ -218,3 +218,42 @@ def test_event_exit_fomc_0dte():
 def test_event_exit_naive_rejected():
     with pytest.raises(ValueError):
         event_exit_due(pos(7420.0, DAY), datetime(2026, 12, 3, 15, 45), NFP, 60.0, 7400.0)
+
+
+# --- fix round 1 ----------------------------------------------------------
+def add_working_close(a, right="C", short=7400.0, long=7415.0, max_loss=100.0):
+    lg = [Leg(sym(right, short), "buy"), Leg(sym(right, long), "sell")]   # reversed legs
+    o = Order(id="c1", account="a", legs=lg, limit=1.0, is_credit=False, created_at=T,
+              deadline=T, purpose="close", ref="o1")
+    a.submit(o, max_loss, 0.0)
+
+
+def test_working_close_ignored_for_strikes():
+    a = acct()
+    add_open(a)
+    add_working_close(a)
+    r = check(a, proposal(short=7415.0, long=7430.0)).reasons
+    assert "widens_position" in r and "overlap_short_strike" not in r
+
+
+def test_working_close_not_counted_in_open_risk():
+    a = acct(Limits(None, None, None, 300.0))
+    add_open(a, short=7000.0, long=7015.0)
+    add_working_close(a, short=7000.0, long=7015.0, max_loss=500.0)
+    ml = 300.0 - a.positions["o1"].max_loss
+    assert "open_risk_cap" not in check(a, proposal(max_loss=ml)).reasons
+    assert "open_risk_cap" in check(a, proposal(max_loss=ml + 0.01)).reasons
+
+
+def test_spxw_position_overlaps_spx_proposal():
+    a = acct()
+    add_open(a)
+    assert "overlap_short_strike" in check(a, proposal(underlying="SPX")).reasons
+
+
+def test_ndxp_position_matches_ndx_proposal():
+    a = acct()
+    lg = [Leg(sym("C", 20000.0, root="NDXP"), "sell"), Leg(sym("C", 20015.0, root="NDXP"), "buy")]
+    a.open(order("n1", lg), 1.0, T)
+    p = proposal(underlying="NDX", short=20000.0, long=20015.0)
+    assert "overlap_short_strike" in check(a, p).reasons
