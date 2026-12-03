@@ -10,7 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from desk.alerts_rc import EntryAlert, parse, resolve_expiry
-from desk.books.calendar import early_close, is_session
+from desk.books.calendar import early_close, is_session, next_session
 from desk.books.schwab import (SUPPORTED_UNDERLYINGS, SchwabData, index_symbol, occ_schwab,
                                option_root)
 from desk.books.settings import BooksSettings
@@ -22,7 +22,8 @@ ET = ZoneInfo("America/New_York")
 STEP = {"SPX": 5, "XSP": 1, "NDX": 25, "RUT": 5, "SPY": 1, "QQQ": 1, "IWM": 1}
 INDEXES = {"SPX", "XSP", "NDX", "RUT"}
 LADDER = 3
-OPEN, CLOSE = time(9, 25), time(16, 20)
+EVENING = time(20, 0)       # R44: polling starts 20:00 ET the evening before a session day
+AFTER_CLOSE_MIN = 60        # ... and runs to close + 60 min (17:00; early close 14:00)
 OUTSIDE_SLEEP_S = 60
 AUTH_FAIL_LIMIT = 5         # consecutive polls failing on auth (e.g. token invalidated by another login)
 AUTH_ERRORS = {"AuthFailed", "NoToken"}
@@ -37,12 +38,13 @@ def _at(day: date, t: time, plus_min: int = 0) -> datetime:
 
 
 def in_quote_window(now: datetime) -> bool:
+    """R44: from 20:00 ET on the evening before a session day through 17:00 ET on that day
+    (close + 60 min, so 14:00 on an early close; the last hour keeps settlement retries)."""
     local = now.astimezone(ET)
     day = local.date()
-    if not is_session(day):
-        return False
-    end = _at(day, early_close(day), 20) if early_close(day) else _at(day, CLOSE)
-    return _at(day, OPEN) <= local <= end
+    if is_session(day) and local <= _at(day, _close_time(day), AFTER_CLOSE_MIN):
+        return True
+    return local.time() >= EVENING and is_session(day + timedelta(days=1))
 
 
 def settle_time(underlying: str, day: date) -> datetime:
@@ -140,23 +142,26 @@ class Recorder:
         local = now.astimezone(ET)
         today = local.date()
         if in_quote_window(now):
-            unders = self.store.active_underlyings(today)
+            in_session = is_session(today) and local <= self._cutoff(today)
+            day = today if in_session else next_session(today)    # evening: the next session
+            unders = self.store.active_underlyings(day)
             if not unders:
                 return
-            symbols = self.store.active_watch(today) + [underlying_symbol(u) for u in unders]
+            symbols = self.store.active_watch(day) + [underlying_symbol(u) for u in unders]
             got = self.schwab.quotes(symbols)
             self._track_gap(now, got)
             if got:
                 # ts stays the exchange quoteTime; this poll's time is the observation (R33)
                 self.store.add_quotes(list(got.values()), "schwab", seen_at=now)
-                self._settle(now, today, got)
+                if in_session:
+                    self._settle(now, today, got)
         elif is_session(today) and local <= self._cutoff(today):
             self._retry_settlements(now, today)
         elif is_session(today):
             self._mark_missed(now, today)
 
     def _cutoff(self, day: date) -> datetime:
-        return _at(day, _close_time(day), 60)
+        return _at(day, _close_time(day), AFTER_CLOSE_MIN)
 
     def _track_gap(self, now: datetime, got) -> None:
         err = getattr(self.schwab, "last_error", None)

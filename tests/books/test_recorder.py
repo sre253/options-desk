@@ -66,10 +66,12 @@ def test_tick_polls_watch_and_index(tmp_path):
 
 def test_after_hours_alert_watched_no_poll(tmp_path):
     rec, ch, store, sc = make(tmp_path)
-    ch.save_event("OptionT1", 1, "new", et(2026, 12, 2, 16, 25), TEXT)
-    rec.tick(et(2026, 12, 2, 16, 25))
+    # R44: the window closes at 17:00 ET and reopens at 20:00 ET before the next session
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 2, 17, 30), TEXT)
+    rec.tick(et(2026, 12, 2, 17, 30))
     assert watched(store) and sc.calls == []
-    assert not in_quote_window(et(2026, 12, 2, 16, 25))
+    assert not in_quote_window(et(2026, 12, 2, 17, 30))
+    assert in_quote_window(et(2026, 12, 2, 16, 25))
     assert in_quote_window(et(2026, 12, 2, 9, 25))
     assert not in_quote_window(et(2026, 12, 5, 12, 0))  # Saturday
 
@@ -125,8 +127,9 @@ def test_early_close_settlement_time(tmp_path):
     assert store.conn.execute("select count(*) from settlements").fetchone()[0] == 0
     rec.tick(et(2026, 12, 24, 13, 15, 1))
     assert store.conn.execute("select count(*) from settlements").fetchone()[0] == 1
-    assert in_quote_window(et(2026, 12, 24, 13, 20))
-    assert not in_quote_window(et(2026, 12, 24, 13, 21))
+    assert in_quote_window(et(2026, 12, 24, 14, 0))     # R44: early close + 60 min
+    assert not in_quote_window(et(2026, 12, 24, 14, 0, 1))
+    assert not in_quote_window(et(2026, 12, 24, 21, 0))  # Dec 25 is a holiday
 
 
 def test_third_friday_watches_both_roots(tmp_path):
@@ -192,12 +195,12 @@ def test_settlement_kinds(tmp_path):
 def test_restart_after_window_still_settles(tmp_path):
     rec, ch, store, sc = make(tmp_path)
     ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0), TEXT)
-    rec.tick(et(2026, 12, 4, 16, 30))
-    assert sc.calls == [["$SPX"]]
+    rec.tick(et(2026, 12, 4, 16, 30))       # R44: 16:30 is inside the window: a full poll
+    assert "$SPX" in sc.calls[0]
     assert store.conn.execute("select value from settlements").fetchone()[0] == 7450.0
     assert len(store.events("settlement")) == 1
     rec.tick(et(2026, 12, 4, 16, 31))
-    assert len(sc.calls) == 1
+    assert len(store.events("settlement")) == 1
 
 
 def test_stale_quote_not_used_and_missed_once(tmp_path):
@@ -269,3 +272,27 @@ def test_unsupported_underlying_entry_skipped_rest_of_message_watched(tmp_path):
     [ev] = store.events("unsupported_underlying")
     assert ev["detail"] == "event 1"
     assert store.events("alert_error") == []
+
+
+# --- R44: polling window from 20:00 ET the evening before a session to 17:00 ET -------------
+
+def test_quote_window_evening_before_session_through_1700():
+    assert in_quote_window(et(2026, 12, 2, 21, 0))       # Wed 21:00 before Thu session
+    assert not in_quote_window(et(2026, 12, 4, 18, 0))   # Fri 18:00 before the weekend
+    assert in_quote_window(et(2026, 12, 6, 20, 30))      # Sun 20:30 before Mon session
+    assert in_quote_window(et(2026, 12, 3, 3, 0))        # Thu 03:00
+    assert not in_quote_window(et(2026, 12, 3, 17, 30))  # Thu 17:30
+    assert in_quote_window(et(2026, 12, 3, 17, 0))
+    assert not in_quote_window(et(2026, 12, 3, 19, 59))
+    assert in_quote_window(et(2026, 12, 3, 20, 0))
+    assert not in_quote_window(et(2026, 12, 5, 21, 0))   # Sat evening: Sunday is no session
+
+
+def test_evening_poll_watches_next_session_and_never_settles(tmp_path):
+    rec, ch, store, sc = make(tmp_path)
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0), TEXT)    # expires Fri 12/4
+    rec.tick(et(2026, 12, 3, 21, 0))
+    assert sc.calls and "$SPX" in sc.calls[0]
+    assert store.conn.execute("select count(*) from settlements").fetchone()[0] == 0
+    rec.tick(et(2026, 12, 4, 21, 0))        # Fri evening: outside the window, nothing polled
+    assert len(sc.calls) == 1
