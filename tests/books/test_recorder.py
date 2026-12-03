@@ -318,7 +318,7 @@ def chunks(sc):
 
 
 def cycles(sc):
-    return -(-len(chunks(sc)) // 5)     # 982 symbols = 5 chunks of <= 200
+    return -(-len(chunks(sc)) // 8)     # 1430 symbols = 8 chunks of <= 200
 
 
 def test_chain_symbols_spx():
@@ -338,16 +338,16 @@ def test_chain_symbols_skip_weekend_and_holiday():
         ["261223", "261224", "261228", "261229", "261230"]
     # a Saturday starts at the next session
     assert exp(chain_symbols("XSP", 740, date(2026, 12, 5)))[0] == "261207"
-    assert len(exp(chain_symbols("XSP", 740, date(2026, 12, 5)))) == 3
+    assert len(exp(chain_symbols("XSP", 740, date(2026, 12, 5)))) == 5
 
 
 def test_chain_symbols_xsp_and_spy_rounding():
     x = chain_symbols("XSP", 740.4, date(2026, 12, 3))
-    assert len(x) == 3 * 31 * 2
-    assert {int(s[-8:]) // 1000 for s in x} == set(range(725, 756))
+    assert len(x) == 5 * 41 * 2 == 410
+    assert {int(s[-8:]) // 1000 for s in x} == set(range(720, 761))
     assert {s[:6].strip() for s in x} == {"XSP"}
     y = chain_symbols("SPY", 740.6, date(2026, 12, 3))
-    assert {int(s[-8:]) // 1000 for s in y} == set(range(726, 757))
+    assert {int(s[-8:]) // 1000 for s in y} == set(range(721, 762))
     assert {s[:6].strip() for s in y} == {"SPY"}
 
 
@@ -357,11 +357,11 @@ def test_chain_polled_with_empty_watch_table(tmp_path):
     assert watched(store) == set()
     assert sorted(sc.calls[0]) == ["$SPX", "$XSP", "SPY"]
     assert len(sc.calls) == 2 and len(sc.calls[1]) == 200      # one chunk on the first tick
-    for i in range(1, 6):
+    for i in range(1, 9):
         rec.tick(et(2026, 12, 3, 10, 0, 3 * i))
-    assert [len(c) for c in chunks(sc)] == [200] * 4 + [182]
+    assert [len(c) for c in chunks(sc)] == [200] * 7 + [30]
     n = store.conn.execute("select count(*) from quotes").fetchone()[0]
-    assert n == 3 + 982
+    assert n == 3 + 1430
 
 
 def test_chain_not_polled_outside_window(tmp_path):
@@ -374,18 +374,18 @@ def test_chain_not_polled_outside_window(tmp_path):
 def test_chain_cadence_fast_in_session(tmp_path):
     rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
     t0 = et(2026, 12, 3, 10, 0)
-    for i in range(0, 140, 3):
+    for i in range(0, 150, 3):
         rec.tick(t0 + timedelta(seconds=i))
-    assert len(chunks(sc)) == 15 and cycles(sc) == 3   # t=0, 60, 120: one cycle per minute
-    assert len(sc.calls) == 47 + 15
+    assert len(chunks(sc)) == 24 and cycles(sc) == 3   # t=0, 60, 120: one cycle per minute
+    assert len(sc.calls) == 50 + 24
 
 
 def test_chain_cadence_slow_in_evening(tmp_path):
     rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
     t0 = et(2026, 12, 2, 21, 0)
-    for i in range(0, 621, 3):
+    for i in range(0, 633, 3):
         rec.tick(t0 + timedelta(seconds=i))
-    assert cycles(sc) == 3 and len(chunks(sc)) == 15    # 21:00, 21:05, 21:10
+    assert cycles(sc) == 3 and len(chunks(sc)) == 24    # 21:00, 21:05, 21:10
     # the evening chain targets the next session
     assert min(s[6:12] for s in chunks(sc)[0]) == "261203"
 
@@ -501,12 +501,12 @@ class FlakyChain(SpotSchwab):
 
 def test_failed_chunk_loses_only_that_chunk(tmp_path):
     rec, ch, store, sc = make(tmp_path, schwab=FlakyChain({2}))
-    for i in range(0, 18, 3):
+    for i in range(0, 24, 3):
         rec.tick(et(2026, 12, 3, 10, 0, i))
-    assert [len(c) for c in chunks(sc)] == [200] * 4 + [182]
+    assert [len(c) for c in chunks(sc)] == [200] * 7 + [30]
     n = store.conn.execute("select count(*) from quotes where symbol not in ('$SPX','$XSP','SPY')"
                            ).fetchone()[0]
-    assert n == 982 - 200
+    assert n == 1430 - 200
     [g] = store.events("chain_gap")
     assert g["detail"] == "RateLimited count=1"
     assert not store.events("quote_gap") and rec.auth_failures == 0
@@ -518,7 +518,77 @@ def test_chain_gap_rate_limited_and_counts_reset(tmp_path):
         rec.tick(et(2026, 12, 3, 10, 0) + timedelta(seconds=i))
     gaps = store.events("chain_gap")
     assert len(gaps) == 3 and gaps[0]["detail"] == "RateLimited count=1"
-    assert gaps[1]["detail"] == "RateLimited count=6"       # 60 s later: 5 chunks of cycle 1 + first of cycle 2
+    assert gaps[1]["detail"] == "RateLimited count=9"       # 60 s later: 8 chunks of cycle 1 + first of cycle 2
     sc.fail_chunks = set()
     rec.tick(et(2026, 12, 3, 10, 3))        # next cycle: success resets the count
     assert rec._chain_failed == 0
+
+
+# --- daily bars (own books) ------------------------------------------------------------------
+
+from desk.books.model import DailyBar
+
+BAR_SYMBOLS = ["$SPX", "$XSP", "SPY"]
+
+
+class BarSchwab(SpotSchwab):
+    def __init__(self, fail=False):
+        super().__init__()
+        self.bar_calls, self.fail = [], fail
+
+    def daily_bars(self, symbol, years=2):
+        self.bar_calls.append(symbol)
+        if self.fail:
+            self.last_error = "HTTP500"
+            return None
+        return [DailyBar(date(2026, 12, 2), 1.0, 2.0, 0.5, 1.5)]
+
+
+def bar_rows(store):
+    return store.conn.execute("select symbol, count(*) from daily_bars group by symbol order by 1"
+                              ).fetchall()
+
+
+def test_daily_bars_fetched_on_first_poll_only_until_after_1620(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=BarSchwab())
+    t0 = et(2026, 12, 3, 10, 0)
+    for i in range(0, 300, 3):
+        rec.tick(t0 + timedelta(seconds=i))
+    assert sc.bar_calls == BAR_SYMBOLS
+    assert [tuple(r) for r in bar_rows(store)] == [("$SPX", 1), ("$XSP", 1), ("SPY", 1)]
+    assert [e["detail"] for e in store.events("daily_bars")] == \
+        ["$SPX 1", "$XSP 1", "SPY 1"]
+    rec.tick(et(2026, 12, 3, 16, 10))
+    assert len(sc.bar_calls) == 3
+    rec.tick(et(2026, 12, 3, 16, 21))
+    assert len(sc.bar_calls) == 6
+    rec.tick(et(2026, 12, 3, 16, 40))
+    rec.tick(et(2026, 12, 3, 16, 59))
+    assert len(sc.bar_calls) == 6       # once per session day after 16:20
+    rec.tick(et(2026, 12, 4, 10, 0))
+    assert len(sc.bar_calls) == 6       # no refetch next morning; the post-close fetch is due
+    rec.tick(et(2026, 12, 4, 16, 21))
+    assert len(sc.bar_calls) == 9
+
+
+def test_daily_bars_failure_records_gap_and_does_not_block_quotes(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=BarSchwab(fail=True))
+    rec.tick(et(2026, 12, 3, 10, 0))
+    assert [e["detail"] for e in store.events("daily_bars_gap")] == \
+        ["$SPX HTTP500", "$XSP HTTP500", "SPY HTTP500"]
+    assert not store.events("daily_bars")
+    assert store.conn.execute("select count(*) from quotes").fetchone()[0] >= 3
+    rec.tick(et(2026, 12, 3, 10, 0, 3))
+    assert len(sc.bar_calls) == 3       # a failed fetch is not retried every tick
+    rec.tick(et(2026, 12, 3, 10, 11))
+    assert len(sc.bar_calls) == 6       # but is retried after 10 minutes
+
+
+def test_daily_bars_exception_does_not_block_quotes(tmp_path):
+    class Boom(BarSchwab):
+        def daily_bars(self, symbol, years=2):
+            raise RuntimeError("x")
+    rec, ch, store, sc = make(tmp_path, schwab=Boom())
+    rec.tick(et(2026, 12, 3, 10, 0))
+    assert store.conn.execute("select count(*) from quotes").fetchone()[0] >= 3
+    assert [e["detail"] for e in store.events("daily_bars_gap")][0] == "$SPX RuntimeError"

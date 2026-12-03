@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from desk.books.calendar import is_session
-from desk.books.model import Quote
+from desk.books.model import DailyBar, Quote
 
 log = logging.getLogger(__name__)
 
@@ -281,6 +281,24 @@ class SchwabData:
                                      close=float(close) if close else None)
                 except Exception as e:
                     log.warning("schwab quote parse failed: %s", type(e).__name__)
+        return out
+
+    def daily_bars(self, symbol: str, years: int = 2) -> list[DailyBar] | None:
+        """Daily candles for `years` years; the ET calendar date of each candle. None on failure."""
+        data = self._get("/marketdata/v1/pricehistory", {
+            "symbol": symbol, "periodType": "year", "period": years,
+            "frequencyType": "daily", "frequency": 1})
+        if not isinstance(data, dict) or not isinstance(data.get("candles"), list):
+            self.last_error = self.last_error or "NoCandles"
+            return None
+        out = []
+        for c in data["candles"]:
+            try:
+                day = datetime.fromtimestamp(c["datetime"] / 1000, timezone.utc).astimezone(ET).date()
+                out.append(DailyBar(day, float(c["open"]), float(c["high"]), float(c["low"]),
+                                    float(c["close"])))
+            except Exception as e:
+                log.warning("schwab candle parse failed: %s", type(e).__name__)
         return out
 
 

@@ -2,11 +2,13 @@ import json
 import logging
 import os
 import stat
+from zoneinfo import ZoneInfo
 from datetime import date, datetime, timezone
 
 import pytest
 
 from desk.books import schwab as sw
+from desk.books.model import DailyBar
 from desk.books.schwab import SchwabData, occ_schwab, option_root, index_symbol
 from desk.books.settings import BooksSettings
 
@@ -426,3 +428,33 @@ def test_index_quote_uses_trade_time_when_no_quote_time(tmp_path):
     assert out["$SPX"].bid == out["$SPX"].ask == 7401.26
     assert out["$SPX"].ts == datetime.fromtimestamp(1_780_000_000, timezone.utc)
     assert "SPY" not in out  # non-index quotes still need quoteTime
+
+
+def test_daily_bars_parses_candles(tmp_path):
+    s = settings(tmp_path)
+    write_token(s)
+    ms = int(datetime(2026, 12, 2, 0, 0, tzinfo=ZoneInfo("America/New_York")).timestamp() * 1000)
+    http = FakeHttp(gets=[Resp(200, {"candles": [
+        {"open": 1, "high": 2, "low": 0.5, "close": 1.5, "datetime": ms}]})])
+    assert client(s, http).daily_bars("$XSP") == [DailyBar(date(2026, 12, 2), 1, 2, 0.5, 1.5)]
+    url, kw = http.get_calls[0]
+    assert url.endswith("/marketdata/v1/pricehistory")
+    assert kw["params"] == {"symbol": "$XSP", "periodType": "year", "period": 2,
+                            "frequencyType": "daily", "frequency": 1}
+
+
+def test_daily_bars_error_gives_none(tmp_path):
+    s = settings(tmp_path)
+    write_token(s)
+    c = client(s, FakeHttp(gets=[Resp(500)]))
+    assert c.daily_bars("$XSP") is None
+    assert c.last_error == "HTTP500"
+
+
+def test_daily_bars_skips_bad_candles(tmp_path):
+    s = settings(tmp_path)
+    write_token(s)
+    ms = int(datetime(2026, 12, 2, 0, 0, tzinfo=ZoneInfo("America/New_York")).timestamp() * 1000)
+    http = FakeHttp(gets=[Resp(200, {"candles": [
+        {"open": 1, "high": 2, "low": 0.5, "close": 1.5, "datetime": ms}, {"open": 1}]})])
+    assert len(client(s, http).daily_bars("SPY")) == 1

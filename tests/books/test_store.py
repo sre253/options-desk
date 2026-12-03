@@ -1,6 +1,6 @@
 from datetime import date, datetime, timezone
 
-from desk.books.model import Quote
+from desk.books.model import DailyBar, Quote
 from desk.books.store import BooksStore
 
 T = datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc)
@@ -29,3 +29,14 @@ def test_cursor_and_settlement_once(tmp_path):
     assert s.cursor("c") == 7
     assert s.add_settlement("SPX", date(2026, 12, 4), 1.0, "pm_close")
     assert not s.add_settlement("SPX", date(2026, 12, 4), 2.0, "pm_close")
+
+
+def test_daily_bars_roundtrip(tmp_path):
+    s = BooksStore(tmp_path / "b.db")
+    bars = [DailyBar(date(2026, 12, d), 1.0 + d, 2.0 + d, 0.5, 1.5 + d) for d in (1, 2, 3)]
+    assert s.add_daily_bars("$XSP", bars) == 3
+    assert s.daily_bars("$XSP", date(2026, 12, 4), 2) == bars[1:]
+    s.add_daily_bars("$XSP", bars[:1])
+    assert s.conn.execute("select count(*) from daily_bars").fetchone()[0] == 3
+    assert s.daily_bars("$XSP", date(2026, 12, 3), 5) == bars[:2]       # day < before
+    assert s.daily_bars("SPY", date(2026, 12, 4), 2) == []

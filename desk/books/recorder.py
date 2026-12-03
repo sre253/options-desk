@@ -29,9 +29,12 @@ AUTH_FAIL_LIMIT = 5         # consecutive polls failing on auth (e.g. token inva
 AUTH_ERRORS = {"AuthFailed", "NoToken"}
 CHAIN = {            # underlying: (strike step, half-width in points, number of expiries)
     "SPX": (5, 150, 5),
-    "XSP": (1, 15, 3),
-    "SPY": (1, 15, 3),
+    "XSP": (1, 20, 5),
+    "SPY": (1, 20, 5),
 }
+BAR_SYMBOLS = ("$SPX", "$XSP", "SPY")     # daily bars for the own books
+BARS_AFTER = time(16, 20)                 # refetch once per session day after this ET time
+BARS_RETRY_S = 600                        # a failed fetch is retried after 10 minutes
 CHAIN_FAST_S = 60    # chain poll interval 09:30 to close + 15 min (settlement time)
 CHAIN_SLOW_S = 300   # chain poll interval at other times inside the quote window
 OPEN = time(9, 30)
@@ -98,6 +101,7 @@ class Recorder:
         self._chain_next = None     # when the next chain cycle is due
         self._chain_queue = []      # chunks of the running cycle, one sent per tick
         self._chain_failed, self._chain_gap_logged = 0, None
+        self._bars_due = {}         # symbol -> when its daily bars are next fetched
 
     def tick(self, now: datetime) -> None:
         for step in (self._read_alerts, self._poll):
@@ -184,6 +188,7 @@ class Recorder:
                 if in_session:
                     self._settle(now, today, got)
             self._poll_chain(now, day, set(watch), got)
+            self._poll_daily_bars(now)
         elif is_session(today):
             self._mark_missed(now, today)
 
@@ -214,6 +219,44 @@ class Recorder:
         if self._chain_gap_logged is None or now - self._chain_gap_logged >= timedelta(seconds=60):
             self.store.add_event(now, "chain_gap", f"{err} count={self._chain_failed}")
             self._chain_gap_logged = now
+
+    def _poll_daily_bars(self, now: datetime) -> None:
+        """Daily bars for the own books: on the first poll of a process, then once per session
+        day after 16:20 ET; a failure is a daily_bars_gap and is retried after 10 minutes. Never
+        raises, so it cannot block the quotes."""
+        fetch = getattr(self.schwab, "daily_bars", None)
+        if fetch is None:
+            return
+        for sym in BAR_SYMBOLS:
+            due = self._bars_due.get(sym)
+            if due is not None and now < due:
+                continue
+            try:
+                bars = fetch(sym)
+                err = getattr(self.schwab, "last_error", None)
+                if bars is not None:
+                    n = self.store.add_daily_bars(sym, bars)
+                    self.store.add_event(now, "daily_bars", f"{sym} {n}")
+                    self._bars_due[sym] = self._next_bars_due(now)
+                    continue
+            except Exception as e:
+                log.error("daily bars failed: %s", type(e).__name__)
+                err = type(e).__name__
+            self._bars_due[sym] = now + timedelta(seconds=BARS_RETRY_S)
+            try:
+                self.store.add_event(now, "daily_bars_gap", f"{sym} {err}")
+            except Exception:
+                pass
+
+    @staticmethod
+    def _next_bars_due(now: datetime) -> datetime:
+        """The next 16:20 ET on a session day strictly after now."""
+        d = now.astimezone(ET).date()
+        while True:
+            t = _at(d, BARS_AFTER)
+            if is_session(d) and t > now:
+                return t
+            d += timedelta(days=1)
 
     def _start_chain_cycle(self, now: datetime, day: date, watched: set, got: dict) -> None:
         local = now.astimezone(ET)

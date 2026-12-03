@@ -8,7 +8,7 @@ import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from desk.books.model import Quote
+from desk.books.model import DailyBar, Quote
 
 SCHEMA = """
 create table if not exists quotes (
@@ -25,6 +25,9 @@ create table if not exists settlements (
 create table if not exists alert_cursor (
     channel text primary key, last_event_id integer not null);
 create table if not exists recorder_events (ts text not null, kind text not null, detail text);
+create table if not exists daily_bars (
+    symbol text not null, day text not null, open real, high real, low real, close real,
+    primary key (symbol, day));
 """
 
 
@@ -141,3 +144,20 @@ class BooksStore:
     def events(self, kind: str | None = None) -> list[dict]:
         q = "select * from recorder_events" + (" where kind=?" if kind else "") + " order by rowid"
         return [dict(r) for r in self.conn.execute(q, (kind,) if kind else ())]
+
+    def add_daily_bars(self, symbol: str, bars: list[DailyBar]) -> int:
+        """Insert or replace one row per (symbol, day); returns the number of bars written."""
+        with self.conn:
+            self.conn.executemany(
+                "insert or replace into daily_bars (symbol, day, open, high, low, close)"
+                " values (?, ?, ?, ?, ?, ?)",
+                [(symbol, b.day.isoformat(), b.open, b.high, b.low, b.close) for b in bars])
+        return len(bars)
+
+    def daily_bars(self, symbol: str, before: date, n: int) -> list[DailyBar]:
+        """The latest n bars with day < before, oldest first."""
+        rows = self.conn.execute(
+            "select day, open, high, low, close from daily_bars where symbol = ? and day < ?"
+            " order by day desc limit ?", (symbol, before.isoformat(), n)).fetchall()
+        return [DailyBar(date.fromisoformat(r["day"]), r["open"], r["high"], r["low"], r["close"])
+                for r in reversed(rows)]

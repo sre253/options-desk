@@ -1,6 +1,6 @@
 """Shared value types for the books package."""
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 
 
 @dataclass(frozen=True)
@@ -33,3 +33,13 @@ def is_live(quote: "Quote | None", now: datetime, max_age_s: float = MAX_AGE_S) 
     """Is this the live quote at `now`: observed by then and seen within the freshness bar."""
     return (quote is not None and quote.first_seen <= now
             and (now - quote.last_seen).total_seconds() <= max_age_s)
+
+
+@dataclass(frozen=True)
+class DailyBar:
+    """One regular-session daily bar; day is the ET calendar date."""
+    day: date
+    open: float
+    high: float
+    low: float
+    close: float
