@@ -50,7 +50,7 @@ def test_parsed_spreads_stored_and_request_shape(tmp_path):
     c = FakeClient(Extraction(kind="positions", spreads=[_sp()]))
     assert _run(store, db, c) == 1
     got = store.screen_reads("T1")
-    assert got == {100: (NOW, [ScreenSpread("SPX", "C", 7410.0, 7425.0, date(2026, 12, 4))])}
+    assert got == {100: (NOW, [ScreenSpread("SPX", "C", 7410.0, 7425.0, date(2026, 12, 4))], NOW)}
     kw = c.calls[0]
     assert kw["max_tokens"] == 1024 and kw["output_format"] is Extraction
     assert kw["system"] == [{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}]
@@ -114,7 +114,7 @@ def test_two_spreads(tmp_path):
 def test_chart_gives_no_spreads(tmp_path):
     store, db = _setup(tmp_path)
     _run(store, db, FakeClient(Extraction(kind="chart", spreads=[_sp()])))
-    assert store.screen_reads("T1") == {100: (NOW, [])}
+    assert store.screen_reads("T1") == {100: (NOW, [], NOW)}
 
 
 class _Err(Exception):
@@ -164,8 +164,8 @@ def test_repost_across_channels_one_call_two_rows(tmp_path):
     c = FakeClient(Extraction(kind="positions", spreads=[_sp()]))
     assert _run(store, str(tmp_path / "ch.db"), c) == 1 and len(c.calls) == 1
     want = [ScreenSpread("SPX", "C", 7410.0, 7425.0, date(2026, 12, 4))]
-    assert store.screen_reads("RC") == {10: (NOW, want)}
-    assert store.screen_reads("T1") == {20: (NOW, want)}
+    assert store.screen_reads("RC") == {10: (NOW, want, NOW)}
+    assert store.screen_reads("T1") == {20: (NOW, want, NOW)}
     assert store.conn.execute("select count(*) from screen_reads").fetchone()[0] == 2
 
 
@@ -191,7 +191,7 @@ def test_old_sha_keyed_table_migrates(tmp_path):
     conn.commit()
     conn.close()
     store = BooksStore(tmp_path / "b.db")
-    assert store.screen_reads("T1") == {5: (NOW, [])}
+    assert store.screen_reads("T1") == {5: (NOW, [], NOW)}
     assert store.screen_calls_between(*screenshots._et_day_bounds(NOW)) == 1
 
 
@@ -219,3 +219,34 @@ def test_settings_defaults():
     from desk.books.settings import BooksSettings
     s = BooksSettings(_env_file=None)
     assert s.SCREENSHOT_MODEL == "claude-opus-5-5" and s.SCREENSHOT_DAILY_MAX == 200
+
+
+def test_screen_reads_carry_the_media_receipt_time(tmp_path):
+    # the follower sees the image when it arrives: channel_media.read_at, not Claude's read
+    from datetime import timedelta
+    chans = ChannelStore(tmp_path / "ch.db")
+    p = tmp_path / "x.jpg"
+    p.write_bytes(b"\xff\xd8synthetic-r")
+    got = NOW + timedelta(seconds=2)
+    chans.save_media("T1", 100, NOW, got.isoformat(), str(p),
+                     hashlib.sha256(p.read_bytes()).hexdigest())
+    chans.conn.close()
+    store = BooksStore(tmp_path / "b.db")
+    later = NOW + timedelta(hours=5)
+    read_pending(store, str(tmp_path / "ch.db"), FakeClient(Extraction(kind="other", spreads=[])),
+                 "m", now=later)
+    assert store.screen_reads("T1") == {100: (NOW, [], got)}
+
+
+def test_round_1_table_gains_media_read_at(tmp_path):
+    conn = sqlite3.connect(tmp_path / "b.db")
+    conn.execute("create table screen_reads (channel text not null, message_id integer not null,"
+                 " sha256 text not null, posted_at text, model text, prompt_version text,"
+                 " status text, spreads_json text, read_at text, attempts integer not null"
+                 " default 0, primary key (channel, message_id))")
+    conn.execute("insert into screen_reads values ('T1',5,'h',?,'m','ss-v1','ok','[]',?,1)",
+                 (NOW.isoformat(), NOW.isoformat()))
+    conn.commit()
+    conn.close()
+    store = BooksStore(tmp_path / "b.db")
+    assert store.screen_reads("T1") == {5: (NOW, [], NOW)}    # receipt falls back to posted_at

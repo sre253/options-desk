@@ -89,7 +89,8 @@ class ReplayInput:
     prev_close: dict[str, float]    # account name -> previous close equity
     calendar: tuple = ()        # economic events (desk.books.calendar.Event)
     # the channel's screenshot reads: message_id -> (posted_at, [ScreenSpread]) or
-    # (posted_at, [ScreenSpread], read_at | None) (R51; read_at delays the link, C1)
+    # (posted_at, [ScreenSpread], received_at | None) (R51; a link acts from the image's
+    # receipt, channel_media.read_at, C1)
     screens: dict = field(default_factory=dict)
 
 
@@ -125,8 +126,9 @@ def _same_spread(s, a: EntryAlert) -> bool:
 
 
 def _exit_screens(screens: dict, events: list[ChannelEventRow], parsed: dict) -> list[tuple]:
-    """(posted_at, ready_at, spreads) of the screenshots that may name an exit's spread, in
-    message order. ready_at = max(posted_at, read_at): the screen is knowable only then. A
+    """(posted_at, received_at, spreads) of the screenshots that may name an exit's spread, in
+    message order. received_at is the image's receipt (the follower sees it then), else its
+    posted_at; Claude's read time is desk latency and does not count. A
     screenshot of an entry (in an entry message, or posted within SCREEN_WINDOW after an entry
     whose spread it shows) is a fill, not an exit link (I4)."""
     entries: dict[int, tuple] = {}
@@ -137,13 +139,13 @@ def _exit_screens(screens: dict, events: list[ChannelEventRow], parsed: dict) ->
     out = []
     for mid, v in sorted(screens.items()):
         posted, spreads = v[0], v[1]
-        read_at = v[2] if len(v) > 2 else None
+        received = v[2] if len(v) > 2 and v[2] is not None else posted
         if mid in entries or any(
                 timedelta(0) <= posted - ep <= SCREEN_WINDOW
                 and any(_same_spread(s, a) for s in spreads for a in es)
                 for ep, es in entries.values()):
             continue
-        out.append((posted, max(posted, read_at or posted), spreads))
+        out.append((posted, received, spreads))
     return out
 
 
@@ -186,7 +188,7 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
                 keys, inferred = link_exit(a, open_refs, ev.posted_at, named=named)
             except ValueError:          # malformed expiry (e.g. "2/30"): books log exit_unlinked
                 keys, inferred = [], False
-            # C1: a screenshot-linked exit acts once every screenshot it used is knowable
+            # C1: a screenshot-linked exit acts once every screenshot it used was received
             act_at = None
             if a.scope == "generic" and keys:
                 act_at = max([ev.read_at] + [ready for ready, sp in near
@@ -386,10 +388,6 @@ def load_replay_input(store, channels_db: str, day: date,
         reads = BooksStore.screen_reads(store, channel)
     except sqlite3.OperationalError:    # a books.db from before the screen_reads table
         reads = {}
-        times = {}
-    else:
-        times = BooksStore.screen_read_times(store, channel)
-    screens = {mid: (_aware(t), spreads, _aware(times[mid]) if times.get(mid) else None)
-               for mid, (t, spreads) in reads.items()}
+    screens = {mid: (_aware(t), spreads, _aware(got)) for mid, (t, spreads, got) in reads.items()}
     return ReplayInput(day, events, ListQuoteSource(quotes), settlements, {},
                        tuple(load_events()), screens)

@@ -196,43 +196,52 @@ def test_early_close_alert_is_owned_by_the_next_session(tmp_path):
 
 
 # --- R51: a generic exit links only to spreads named in a nearby screenshot ---------------
-def _screen_run(shot_at, read_at=None, exit_at=None):
-    """Entry at 10:00, "Take gains" at exit_at (13:45), one screenshot of the spread. The
-    spread's close quotes: 5.00/5.10 at 13:45, 4.00/4.10 from 13:46, 3.00/3.10 from 13:47."""
+def _screen_run(shot_at, received_at=None, exit_at=None):
+    """Entry at 10:00, "Take gains" at exit_at (13:45), one screenshot of the spread received
+    at received_at. The spread's close quotes: 5.00/5.10 13:45:00-13:46:01, 4.00/4.10
+    13:46:02-13:46:59, 3.00/3.10 from 13:47."""
     from desk.books.screenshots import ScreenSpread
     exit_at = exit_at or at(13, 45)
     quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
-              + spread(7410, 7430, at(13, 45), at(13, 45, 59), 5.00, 5.10)
-              + spread(7410, 7430, at(13, 46), at(13, 46, 59), 4.00, 4.10)
+              + spread(7410, 7430, at(13, 45), at(13, 46, 1), 5.00, 5.10)
+              + spread(7410, 7430, at(13, 46, 2), at(13, 46, 59), 4.00, 4.10)
               + spread(7410, 7430, at(13, 47), at(16, 20), 3.00, 3.10, step=30))
     events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Take gains", exit_at)]
     sp = [ScreenSpread("SPX", "C", 7410, 7430, None)]
     utc = shot_at.astimezone(timezone.utc)
-    screens = {77: (utc, sp) if read_at is None else (utc, sp, read_at.astimezone(timezone.utc))}
+    screens = {77: (utc, sp) if received_at is None
+               else (utc, sp, received_at.astimezone(timezone.utc))}
     inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {"SPX": 7401.0}, {}, screens=screens)
     return run_replay(inp, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
 
 
-def test_generic_exit_closes_the_spread_in_a_screenshot_within_120s():
-    # C1: the screenshot is posted at 13:46, so the close acts from 13:46 on, never on the
-    # 13:45 quote (5.00/5.10)
-    res = _screen_run(at(13, 46))
+def test_generic_exit_acts_at_the_screenshot_receipt():
+    # C1: posted 13:46:00, received 13:46:02: the close prices on quotes from 13:46:02 on,
+    # never on the 13:45-13:46:01 quote (5.00/5.10)
+    res = _screen_run(at(13, 46), received_at=at(13, 46, 2))
     for name, price in (("t1_follow/unlimited", 4.05), ("t1_disciplined/10k", 4.10)):
         [t] = res[name].trades
         assert (t.key, t.reason, t.inferred_link) == ("T1:1:1:0", "channel_exit", True)
         assert t.exit == pytest.approx(price)
-        assert t.closed_at >= at(13, 46)
+        assert t.closed_at > at(13, 46, 2)
 
 
-def test_generic_exit_acts_only_once_the_screenshot_is_read():
-    res = _screen_run(at(13, 46), read_at=at(13, 47))
+def test_screenshot_receipt_falls_back_to_posted_at():
+    res = _screen_run(at(13, 46))
+    [t] = res["t1_follow/unlimited"].trades
+    assert t.reason == "channel_exit" and t.closed_at > at(13, 46)
+    assert t.exit == pytest.approx(5.05)     # the quote observed at 13:46:00
+
+
+def test_generic_exit_waits_for_a_late_screenshot_receipt():
+    res = _screen_run(at(13, 46), received_at=at(13, 47))
     [t] = res["t1_follow/unlimited"].trades
     assert (t.reason, t.exit) == ("channel_exit", pytest.approx(3.05))
     assert t.closed_at >= at(13, 47)
 
 
 def test_screenshot_link_acting_after_the_replay_end_is_the_next_sessions():
-    res = _screen_run(at(16, 14, 30), read_at=at(16, 20), exit_at=at(16, 14))
+    res = _screen_run(at(16, 14, 30), received_at=at(16, 20), exit_at=at(16, 14))
     for name in ("t1_follow/unlimited", "t1_disciplined/10k"):
         assert ("T1:2:2:0", ("exit_next_session",)) in codes(res[name])
         [t] = res[name].trades
@@ -287,13 +296,15 @@ def test_load_replay_input_reads_channel_screens(tmp_path):
     store = BooksStore(str(tmp_path / "books.db"))
     shot = at(13, 46).astimezone(timezone.utc)
     sp = [ScreenSpread("SPX", "C", 7410.0, 7430.0, None)]
+    got = at(13, 46, 2).astimezone(timezone.utc)
+    claude = at(22, 0).astimezone(timezone.utc)     # a batch read hours later does not count
     store.put_screen_read("OptionT1", 5, "h1", shot.isoformat(), "m", "v", "ok",
-                          spreads_to_json(sp), shot)
+                          spreads_to_json(sp), claude, media_read_at=got.isoformat())
     store.put_screen_read("OptionT1", 6, "h2", shot.isoformat(), "m", "v", "failed", "[]", shot)
     store.put_screen_read("other", 7, "h3", shot.isoformat(), "m", "v", "ok",
                           spreads_to_json(sp), shot)
     inp = load_replay_input(store, cdb, DAY)
-    assert inp.screens == {5: (shot, sp, shot)}
+    assert inp.screens == {5: (shot, sp, got)}
 
 
 def test_load_replay_input_without_screen_reads_table(tmp_path):

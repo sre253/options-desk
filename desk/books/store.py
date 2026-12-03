@@ -31,7 +31,7 @@ create table if not exists daily_bars (
 create table if not exists screen_reads (
     channel text not null, message_id integer not null, sha256 text not null, posted_at text,
     model text, prompt_version text, status text, spreads_json text, read_at text,
-    attempts integer not null default 0, primary key (channel, message_id));
+    attempts integer not null default 0, media_read_at text, primary key (channel, message_id));
 create index if not exists screen_reads_sha on screen_reads (sha256);
 create table if not exists screen_calls (read_at text not null);
 create index if not exists screen_calls_at on screen_calls (read_at);
@@ -48,7 +48,7 @@ def _ok_screen_rows(conn, channel: str):
     """(row, posted_at) of the ok screen reads of a channel; a row without a parseable
     posted_at (a round-0 row) is skipped."""
     for r in conn.execute(
-            "select message_id, posted_at, spreads_json, read_at from screen_reads"
+            "select * from screen_reads"     # *: a read-only round-1 db has no media_read_at
             " where channel=? and status='ok' order by message_id", (channel,)):
         try:
             posted = datetime.fromisoformat(r["posted_at"])
@@ -65,6 +65,10 @@ class BooksStore:
         self.conn.row_factory = sqlite3.Row
         self._migrate()
         self.conn.executescript(SCHEMA)
+        cols = [r["name"] for r in self.conn.execute("pragma table_info(screen_reads)")]
+        if "media_read_at" not in cols:     # a round-1 table: the media receipt time
+            with self.conn:
+                self.conn.execute("alter table screen_reads add column media_read_at text")
 
     def _migrate_screen_reads(self) -> None:
         """Round-0 screen_reads was keyed by sha256 alone: rebuild keyed by (channel, message_id)."""
@@ -220,22 +224,25 @@ class BooksStore:
 
     def put_screen_read(self, channel: str, message_id: int, sha256: str, posted_at: str,
                         model: str, prompt_version: str, status: str, spreads_json: str,
-                        read_at: datetime, counts_attempt: bool = True) -> None:
+                        read_at: datetime, counts_attempt: bool = True,
+                        media_read_at: str | None = None) -> None:
         """Insert or replace the read of one message's image. attempts counts counted failures
-        and successes of real calls (a transient error passes counts_attempt=False)."""
+        and successes of real calls (a transient error passes counts_attempt=False).
+        media_read_at is when the image itself was received (channel_media.read_at)."""
         inc = 1 if counts_attempt else 0
         with self.conn:
             self.conn.execute(
                 "insert into screen_reads (channel, message_id, sha256, posted_at, model,"
-                " prompt_version, status, spreads_json, read_at, attempts)"
-                " values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " prompt_version, status, spreads_json, read_at, attempts, media_read_at)"
+                " values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " on conflict (channel, message_id) do update set sha256=excluded.sha256,"
                 " posted_at=excluded.posted_at, model=excluded.model,"
                 " prompt_version=excluded.prompt_version, status=excluded.status,"
                 " spreads_json=excluded.spreads_json, read_at=excluded.read_at,"
+                " media_read_at=excluded.media_read_at,"
                 " attempts=screen_reads.attempts + ?",
                 (channel, message_id, sha256, posted_at, model, prompt_version, status,
-                 spreads_json, _utc_iso(read_at), inc, inc))
+                 spreads_json, _utc_iso(read_at), inc, media_read_at, inc))
 
     def screen_calls_between(self, start: datetime, end: datetime) -> int:
         """API calls made in [start, end)."""
@@ -244,17 +251,15 @@ class BooksStore:
             (_utc_iso(start), _utc_iso(end))).fetchone()[0]
 
     def screen_reads(self, channel: str) -> dict:
-        """message_id -> (posted_at, [ScreenSpread]) for the ok reads of a channel."""
+        """message_id -> (posted_at, [ScreenSpread], received_at) for the ok reads of a
+        channel. received_at is the image's receipt (channel_media.read_at), else posted_at."""
         from desk.books.screenshots import spreads_from_json
-        return {r["message_id"]: (posted, spreads_from_json(r["spreads_json"]))
-                for r, posted in _ok_screen_rows(self.conn, channel)}
-
-    def screen_read_times(self, channel: str) -> dict:
-        """message_id -> read_at (None if unknown) for the same rows as screen_reads."""
         out = {}
-        for r, _ in _ok_screen_rows(self.conn, channel):
+        for r, posted in _ok_screen_rows(self.conn, channel):
             try:
-                out[r["message_id"]] = datetime.fromisoformat(r["read_at"])
+                got = datetime.fromisoformat(
+                    r["media_read_at"] if "media_read_at" in r.keys() else None)
             except (TypeError, ValueError):
-                out[r["message_id"]] = None
+                got = posted
+            out[r["message_id"]] = (posted, spreads_from_json(r["spreads_json"]), got)
         return out

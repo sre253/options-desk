@@ -50,5 +50,4 @@ def test_screen_reads_skip_rows_without_posted_at(tmp_path):
     with s.conn:
         s.conn.execute("update screen_reads set posted_at=null where message_id=3")
     s.put_screen_read("T1", 4, "h4", "garbage", "m", "v", "ok", "[]", T)
-    assert s.screen_reads("T1") == {1: (T, [])}
-    assert s.screen_read_times("T1") == {1: T}
+    assert s.screen_reads("T1") == {1: (T, [], T)}

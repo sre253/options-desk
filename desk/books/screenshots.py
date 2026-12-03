@@ -158,13 +158,13 @@ def read_pending(store, channels_db: str, client, model: str, limit: int = 50, *
     uri = f"file:{Path(channels_db).resolve()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     try:
-        rows = conn.execute("select channel, message_id, posted_at, path, sha256 from"
+        rows = conn.execute("select channel, message_id, posted_at, path, sha256, read_at from"
                             " channel_media order by id").fetchall()
     finally:
         conn.close()
     start, end = _et_day_bounds(now)
     used = store.screen_calls_between(start, end)
-    for channel, message_id, posted_at, path, sha in rows:
+    for channel, message_id, posted_at, path, sha, media_read_at in rows:
         if counts["sent"] >= limit or used >= daily_max:
             break
         prior = store.screen_read_row(channel, message_id)
@@ -173,7 +173,7 @@ def read_pending(store, channels_db: str, client, model: str, limit: int = 50, *
         copy = store.screen_ok_copy(sha, model, PROMPT_VERSION)
         if copy is not None:        # same image already read: no API call
             store.put_screen_read(channel, message_id, sha, posted_at, model, PROMPT_VERSION,
-                                  "ok", copy, now)
+                                  "ok", copy, now, media_read_at=media_read_at)
             counts["cached"] += 1
             continue
         try:
@@ -189,7 +189,8 @@ def read_pending(store, channels_db: str, client, model: str, limit: int = 50, *
         status = "ok" if ex is not None else "failed"
         counts["transient" if transient else status] += 1
         store.put_screen_read(channel, message_id, sha, posted_at, model, PROMPT_VERSION, status,
-                              spreads_to_json(spreads), now, counts_attempt=not transient)
+                              spreads_to_json(spreads), now, counts_attempt=not transient,
+                              media_read_at=media_read_at)
     return counts["sent"]
 
 
