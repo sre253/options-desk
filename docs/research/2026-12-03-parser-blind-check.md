@@ -94,6 +94,25 @@ New parser error patterns, described in my own words:
 - **G.** The buy leg is joined with "and". 1 missed.
 - **H.** A futures root is dropped and the entry is booked as SPX. 1 false.
 
+## Round 4: seed 10 (fresh days, fresh labellers, after X2 fixes), FAIL, with LLM arms
+
+The labels are in `rc-archive/labels-seed10/`: 20 days, 543 rows, 60 labelled entries, 187 exits and 50 images. The LLM arms were scored on the droplet with the prompt pinned as `x3-v1`. No call failed in any arm.
+
+| Arm | Parsed | False | Missed | Exits linked | Cost | Verdict |
+|---|---|---|---|---|---|---|
+| regex | | 1 (1.8%) | 5 (8.3%) | 136/187 (72.7%) | $0 | FAIL (missed, linked) |
+| Haiku 5.5 | 58 | 2 (3.4%) | 4 (6.7%) | 159/187 (85.0%) | $0.04 | FAIL (all three) |
+| Opus 5.5 | 58 | 1 (1.7%) | 3 (5.0%) | 170/187 (90.9%) | $1.28 | FAIL (linked only) |
+| regex + Haiku agreement | 55 | 0 (0.0%) | 5 (8.3%) | 125/187 (66.8%) | $0 (cached) | FAIL (missed, linked) |
+| regex + Opus agreement | 55 | 0 (0.0%) | 5 (8.3%) | 127/187 (67.9%) | $0 (cached) | FAIL (missed, linked) |
+
+The regex arm also had 1 duplicate booking. None of the other arms had any.
+
+What this shows:
+- Agreement mode removes every false entry. But it can only miss what the regex parser misses, and it links only the exits both sides agree on. So it is safe and incomplete.
+- Opus alone is the closest arm. It is at the missed bar and under the false bar, and it is 4 points short on linked exits. At about $1.30 for 20 days, it would cost about $2 a month on live traffic.
+- None of these mismatches has been adjudicated yet. Raw numbers in earlier rounds improved after adjudication.
+
 ## Outcome
 
 The gate is not passed after three blind rounds. Every fresh sample turns up phrasings that earlier samples did not contain. The fixes stop false entries, but the long tail of exit and entry wording keeps the missed and linked rates under the bar.
