@@ -22,6 +22,8 @@ class BooksSettings(BaseSettings):
     ALPACA_DATA_URL: str = "https://data.alpaca.markets"
     QUOTE_POLL_SECONDS: float = 3.0
     SCHWAB_MAX_REQ_PER_MIN: int = 60
+    SCREENSHOT_MODEL: str = "claude-opus-5-5"  # desk.books.screenshots vision reader
+    SCREENSHOT_DAILY_MAX: int = 200  # model calls per ET day
     ALERTS_LLM_MODEL: str = "claude-haiku-5-5"  # desk.alerts_llm extractor (claude-opus-5-5 to compare)
 
     @classmethod
