@@ -163,3 +163,16 @@ def test_follow_exit_reprices_by_5c_every_60s_capped_at_natural():
     assert t.reason == "channel_exit"
     assert t.exit == pytest.approx(2.16)
     assert t.closed_at == at(11, 2, 3)
+
+
+def test_disciplined_event_exit_on_fomc_day_at_1400():
+    from desk.books.calendar import Event
+    from datetime import time
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+              + spread(7410, 7430, at(13, 59, 50), at(14, 0, 5), 5.00, 5.10))
+    inp = ReplayInput(DAY, [ev(1, ENTRY_A, at(10, 0))], ListQuoteSource(quotes), {}, {},
+                      (Event(DAY, time(14, 0), "FOMC"),))
+    [t] = run_replay(inp, [DisciplinedBook("10k", limits=BIG)])["t1_disciplined/10k"].trades
+    assert t.reason == "event_exit"
+    assert t.exit == pytest.approx(5.10)
+    assert t.closed_at == at(14, 0, 2)

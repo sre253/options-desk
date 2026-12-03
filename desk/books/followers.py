@@ -101,6 +101,7 @@ class BookCtx:
     slots: dict[tuple, AlertKey] = field(default_factory=dict)     # (channel, msg, n) -> latest key
     alias: dict[AlertKey, AlertKey] = field(default_factory=dict)  # replaced key -> edit key
     pending_urgent: dict[AlertKey, str] = field(default_factory=dict)
+    channel_exited: set[AlertKey] = field(default_factory=set)    # keys a channel exit linked
     seq: int = 0
 
     def latest(self, symbols, now: datetime) -> dict:
@@ -207,7 +208,7 @@ class _Book:
             return []
         entries = [a for a in parsed if isinstance(a, EntryAlert)]
         if event.kind == "edit":
-            return self._edit(event, entries, now, ctx, ek)
+            return self._edit(event, parsed, entries, now, ctx, ek)
         out: list[Order] = []
         n = j = 0
         for a in parsed:
@@ -222,11 +223,14 @@ class _Book:
             if not keys:
                 ctx.log(now, ek, "exit_unlinked")
             for k in keys:
+                ctx.channel_exited.update((k, ctx.resolve(k)))
                 out += self._linked_exit(ctx.resolve(k), inferred, now, ctx)
         return out
 
-    def _edit(self, event, entries, now, ctx: BookCtx, ek) -> list[Order]:
-        if not entries:
+    def _edit(self, event, parsed, entries, now, ctx: BookCtx, ek) -> list[Order]:
+        for _ in range(len(parsed) - len(entries)):     # exits in an edit are never applied
+            ctx.log(now, ek, "edit_exit_ignored")
+        if not parsed:
             ctx.log(now, ek, "edit_ignored")
             return []
         out: list[Order] = []
@@ -234,7 +238,8 @@ class _Book:
             key = alert_key(event.channel, event.message_id, event.id, n)
             slot = (event.channel, event.message_id, n)
             prev = ctx.slots.get(slot)
-            if prev is None or prev in ctx.trades or ctx.working_for(prev, "open"):
+            if (prev is None or prev in ctx.trades or ctx.working_for(prev, "open")
+                    or prev in ctx.channel_exited):
                 ctx.log(now, key, "edit_ignored")
                 continue
             ctx.slots[slot] = key

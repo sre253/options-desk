@@ -117,7 +117,10 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
                 open_refs.append(OpenRef(key, a.underlying, a.right, a.short, a.long, expiry,
                                          ev.read_at))
                 continue
-            keys, inferred = link_exit(a, open_refs, ev.read_at)
+            try:
+                keys, inferred = link_exit(a, open_refs, ev.read_at)
+            except ValueError:          # malformed expiry (e.g. "2/30"): books log exit_unlinked
+                keys, inferred = [], False
             links[(ev.id, j)] = (tuple(keys), inferred)
             open_refs = [r for r in open_refs if r.key not in keys]
             j += 1
@@ -169,7 +172,13 @@ def _mark(ctx: BookCtx, now: datetime) -> None:
     ctx.account.mark(now, ctx.latest(syms, now))
 
 
+def _cents(x: float | None) -> float | None:
+    return None if x is None else round(x, 2)
+
+
 def _result(ctx: BookCtx, day: date) -> BookResult:
+    """Recorded money figures (trade P&L, equity, day record) are rounded to the cent; the
+    account keeps its own unrounded arithmetic."""
     acct = ctx.account
     trades = []
     for t in sorted(ctx.trades.values(), key=lambda t: (t.opened_at, t.key)):
@@ -178,12 +187,15 @@ def _result(ctx: BookCtx, day: date) -> BookResult:
             cost = pos.last_cost if pos.last_cost is not None else pos.entry_credit
             pnl = (pos.entry_credit - cost) * 100 * pos.qty - t.open_commission
             trades.append(TradeRecord(t.key, t.opened_at, t.entry, None, cost,
-                                      t.reason or "open", pnl, t.inferred))
+                                      t.reason or "open", _cents(pnl), t.inferred))
         else:
             trades.append(TradeRecord(t.key, t.opened_at, t.entry, t.closed_at, t.exit,
-                                      t.reason, t.pnl, t.inferred))
-    return BookResult(acct.name, trades, list(acct.equity_ledger), list(ctx.decisions),
-                      acct.day_record(day))
+                                      t.reason, _cents(t.pnl), t.inferred))
+    equity = [replace(p, equity=_cents(p.equity)) for p in acct.equity_ledger]
+    d = acct.day_record(day)
+    d = replace(d, e0=_cents(d.e0), worst_marked_loss=_cents(d.worst_marked_loss),
+                worst_with_working=_cents(d.worst_with_working))
+    return BookResult(acct.name, trades, equity, list(ctx.decisions), d)
 
 
 def run_replay(inp: ReplayInput, books: list) -> dict[str, BookResult]:

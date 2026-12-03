@@ -128,3 +128,48 @@ def test_load_replay_input_reads_day_window(tmp_path):
     assert inp.settlements == {"SPX": 7401.0}
     assert sorted(inp.quotes.times(at(9, 0), at(17, 0))) == [at(10, 0)]
     assert inp.quotes.latest([sym("C", 7410)], at(10, 5))[sym("C", 7410)].ts == at(10, 0)
+
+
+def test_malformed_side_exit_expiry_is_unlinked_not_a_crash():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Book gains on SPX bear calls 2/30", at(11, 0))]
+    res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    for name in ("t1_follow/unlimited", "t1_disciplined/10k"):
+        assert ("T1:2:2:0", ("exit_unlinked",)) in codes(res[name])
+        assert len(res[name].trades) == 1
+
+
+def test_exit_inside_an_edit_is_logged_and_ignored():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    events = [ev(1, ENTRY_A, at(10, 0), msg=7),
+              ev(2, "Close 7410/7430 bear calls", at(10, 30), kind="edit", msg=7)]
+    res = run(events, quotes, [FollowBook("unlimited")], settlements={"SPX": 7401.0})
+    follow = res["t1_follow/unlimited"]
+    assert ("T1:7:2:0", ("edit_exit_ignored",)) in codes(follow)
+    [t] = follow.trades
+    assert t.reason == "settled"
+
+
+def test_edit_cannot_reopen_an_alert_the_channel_exited():
+    quotes = spread(7410, 7430, at(10, 30), at(10, 31), 7.20, 7.40)
+    events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $900 for today", at(10, 0), msg=7),
+              ev(2, "Close 7410/7430 bear calls", at(10, 20)),
+              ev(3, ENTRY_A, at(10, 30), kind="edit", msg=7)]
+    res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    for name in ("t1_follow/unlimited", "t1_disciplined/10k"):
+        assert res[name].trades == []
+        assert ("T1:7:3:0", ("edit_ignored",)) in codes(res[name])
+
+
+def test_trade_pnl_and_equity_are_cent_rounded():
+    inp, books = _scenario()
+    for r in run_replay(inp, books()).values():
+        for t in r.trades:
+            assert t.pnl == round(t.pnl, 2)
+        for p in r.equity:
+            assert p.equity == round(p.equity, 2)
+    [t] = run([ev(1, ENTRY_A, at(10, 0)), ev(2, "Close 7410/7430 bear calls", at(11, 0))],
+              spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+              + spread(7410, 7430, at(11, 0), at(11, 1), 4.30, 4.40),
+              [DisciplinedBook("10k", limits=BIG)])["t1_disciplined/10k"].trades
+    assert t.pnl == 285.0                     # (7.30 - 4.40) x 100 - 5.00 commissions
