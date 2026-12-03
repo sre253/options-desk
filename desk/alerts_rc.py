@@ -77,14 +77,33 @@ _NOT_TICKER = frozenset({
 _PREFIX_OK = frozenset({"BE", "AN"})
 _K = r"\d{1,5}(?:\.\d+)?"
 _ENTRY = re.compile(
-    rf"(?:\b({_TICK})\s+(?:(bear\s+calls?|bull\s+puts?)\b[\s:,-]{{0,4}})?)?\bsell\s+(?:({_TICK})\s*)?\$?({_K})\s*([cp])?\b.{{0,15}}?"
-    rf"buy\s*(?:{_TICK}\s*)?\$?({_K})\s*([cp])?\b(?:\s*(calls?|puts?)\b)?",
+    rf"(?:\b({_TICK})\s+(?:(bear\s+calls?|bull\s+puts?)\b[\s:,-]{{0,4}})?)?\bsell\s+(?:/?({_TICK})\s*)?\$?({_K})\s*([cp])?\b.{{0,15}}?"
+    rf"buy\s*(?:/?({_TICK})\s*)?\$?({_K})\s*([cp])?\b(?:\s*(calls?|puts?)\b)?",
     re.I | re.S,
 )
+# one sell verb and a strike pair: "Sell SPX 7410-7425C, collect $300" (a credit must be written;
+# a hyphen pair also needs 3-5 digit strikes of the same magnitude, see _hyphen_pair_ok)
+_ENTRY_PAIR = re.compile(
+    rf"(?:\b({_TICK})\s+(?:(bear\s+calls?|bull\s+puts?)\b[\s:,-]{{0,4}})?)?\bsell\s+(?:/?({_TICK})\s*)?"
+    rf"({_K})\s*([cp])?\s*([/-])\s*({_K})(?:\s*([cp])\b|\s*(bear\s+calls?|bull\s+puts?|calls?|puts?)\b)",
+    re.I,
+)
+# stop-listed words that are real listed tickers: read as a ticker only directly after "Sell" in
+# a full "Sell <T> K1 / Buy (<T>) K2" entry with a credit or the same ticker on both legs
+_SELL_OK = frozenset({"ON", "ALL", "IT", "NOW", "LOW", "SO", "PM", "ET"})
+# futures roots: an entry on one is unsupported (its root is the underlying), never SPX
+_FUTURES = frozenset({"ES", "MES", "NQ", "MNQ", "RTY", "YM", "MYM"})
+_FUT_RX = re.compile(r"(?<![A-Za-z0-9])(?:/?(?-i:(M?ES|M?NQ|RTY|M?YM))|/(es|nq|rty|ym))(?![A-Za-z0-9])", re.I)
 _AFTER_WORD = re.compile(r"[A-Za-z'’] $")       # "HIGH RISK Sell": the prefix follows a word
+# a range ("$620 to $610"), but not a trailing contract count ("collect $55 - 2 contracts")
+_CREDIT_TAIL = (r"(?:\s*(?:to|-)\s*\$?(\d+(?:\.\d+)?)(?![\d.])"
+                r"(?!\s*(?:x\b|contracts?|cons?\b|cts?\b|lots?|qty|spreads?|units?)))?")
 _CREDIT = re.compile(
     r"collect\s*(?:(?:around|about|approx(?:imately|\.)?|~)\s*)?\$?\s*(\d+(?:\.\d+)?)"
-    r"(?:\s*(?:to|-)\s*\$?(\d+(?:\.\d+)?))?", re.I)
+    + _CREDIT_TAIL, re.I)
+# "credit 0.55": read only when no "collect" is written, and only just after the entry
+_CREDIT_WORD = re.compile(r"\bcredit\s*[:=]?\s*\$?\s*(\d+(?:\.\d+)?)" + _CREDIT_TAIL, re.I)
+_CREDIT_WORD_LOOK = 60
 _DATE = r"\d{1,2}/\d{1,2}(?:/\d{2,4})?"
 _MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 _MON = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
@@ -120,14 +139,28 @@ _FLAGS = {
 # --- exits ---------------------------------------------------------------------------------
 _SIDEW = r"(?:be?ar\s+calls?|bull\s+puts?|calls?|puts?)"
 _SIDE = r"(bear\s+call|bull\s+put)s?"
-# "N% on 7410/7425 Bear calls" (a strikes exit even without a verb)
+# "N% on 7410/7425 Bear calls" (a strikes exit even without a verb); also "remaining/rest 50%",
+# "70%+", the side before the strikes ("80% on bear calls 7410/7425") or no side at all
+_PCT_K = r"\d{3,5}(?:\.\d)?"
 _STRIKES_PCT = re.compile(
-    rf"\d{{1,3}}%\s+on\s+(?:({_SYMS})\s+)?(\d{{3,5}}(?:\.\d)?)\s*/\s*(\d{{3,5}}(?:\.\d)?)\s+{_SIDE}\b",
+    rf"(?<![\d.])\d{{1,3}}%\+?\s+(?:(?:of\s+)?(?:the\s+)?(?:remaining|rest)\s+)?on\s+(?:the\s+)?"
+    rf"(?:({_SYMS})\s+)?(?:{_SIDE}\s+)?({_PCT_K})\s*[cp]?\s*[/-]\s*({_PCT_K})(?:\s*[cp]\b)?(?![\d/])"
+    rf"(?:\s+{_SIDE}\b)?",
     re.I,
 )
+# a "N% on strikes" line that is a status or a recap, not an instruction: "now at 60% on ...",
+# "we were up 40% on ... yesterday", "... holding"
+_PCT_STATUS_BEFORE = re.compile(
+    r"\b(?:at|up|down|is|are|was|were|now|currently|sitting)\s+(?:(?:about|around|over|nearly|almost)\s+|~\s*)?$",
+    re.I)
+_PCT_NARRATIVE = re.compile(
+    r"\b(?:was|were|had|has\s+been|have\s+been|yesterday|earlier|ago|recap|did|went|booked|took"
+    r"|closed|made|got|last\s+(?:week|night|time|session|trade))\b", re.I)
+_HOLDING = re.compile(r"\b(?:holding|still\s+hold\w*|we\s+hold)\b", re.I)
+_HOLDER_BEFORE = re.compile(r"\b(?:who|those|anyone|anybody|you|u)\b[\w\s'’]{0,12}$", re.I)
 _PK = r"(?:\d{3,5}(?:\.\d+)?|\d{1,4}\.\d+)"
 _PAIR = re.compile(
-    rf"(?<![\d/.])({_PK})(?:\s*([cp])\b)?\s*/\s*({_PK})(?:\s*([cp])\b)?(?![\d/])", re.I)
+    rf"(?<![\d/.])({_PK})(?:\s*([cp])\b)?\s*([/-])\s*({_PK})(?:\s*([cp])\b)?(?![\d/])", re.I)
 _SEP = r"\s*(?:/|,|&|\band\b|\bn\b)\s*"
 # what a close/roll verb must act on: a position, not "the gap" or "to Q1 planning"
 _SPREAD = r"(?:be?ar\s+calls?|bull\s+puts?|calls\b|puts\b|(?:call|put)\s+spreads?\b|positions?\b)"
@@ -136,9 +169,13 @@ _STOP = "|".join(sorted(_NOT_TICKER - _PREFIX_OK, key=len, reverse=True))
 _POS_TICK = rf"(?!(?-i:(?:{_STOP}))(?![A-Za-z])){_TICK}"
 _POSITION = (rf"(?:(?:the|all|both|our|your|my|of|(?:today|tomorrow|yesterday)['’]?s?)\s+)*"
              rf"(?:{_POS_TICK}(?:{_SEP}{_POS_TICK})*+(?:\s+(?:\d|{_SPREAD})|\s*(?:$|[,.;!]))"
-             rf"|\d{{3,5}}(?:\.\d+)?\s*(?:/|[cp]\b|be?ar\b|bull\b|calls\b|puts\b)"
+             rf"|\d{{3,5}}(?:\.\d+)?\s*(?:/|-\s*\d|[cp]\b|be?ar\b|bull\b|calls\b|puts\b)"
              rf"|{_SPREAD}|trades?\b|contracts?\b|each\b|it\b|them\b"
              rf"|remaining\b|rest\b|others?\b|here\b|at\s+(?:the\s+)?market\b)")
+# a strike pair as the object of close/took: "7410/7425", or a hyphen pair with a side word or C/P
+_OBJ_PAIR = (rf"(?:(?:{_TICK}\s+)?(?:{_SIDEW}\s+)?\d{{3,5}}(?:\.\d+)?\s*[cp]?\s*/"
+             rf"|(?:{_TICK}\s+)?{_SIDEW}\s+\d{{3,5}}(?:\.\d+)?\s*[cp]?\s*-\s*\d"
+             rf"|(?:{_TICK}\s+)?\d{{3,5}}(?:\.\d+)?\s*[cp]?\s*-\s*\d{{3,5}}(?:\.\d+)?\s*(?:[cp]\b|{_SIDEW}))")
 _TRIGGER = re.compile(
     r"\b(?:(?:take|taking)\s+(?:all\s+|full\s+|small\s+|partial\s+|some\s+|the\s+)?(?:\d{1,3}%\s+)?"
     r"(?:gai+ns?|prof+i+ts?|loss(?:es)?)"
@@ -147,14 +184,28 @@ _TRIGGER = re.compile(
     r"(?!\s+(?:is|are|was|were|would|will|works?|makes?|means?)\b)"
     rf"|clos(?:e|ing)\s+(?:another\s+)?\d{{1,3}}%(?=\s*(?:$|[,.;!]|now\b|and\b|n\b|here\b|at\s+(?:the\s+)?market\b|(?:of|on|with)\s+{_POSITION}))"
     rf"|clos(?:e|ing)\s+(?:all|remaining|it|them|the\s+trade|positions?|at\s+break[\s-]*even"
-    rf"|(?:the\s+)?(?:{_TICK}\s+)?(?:{_SIDEW}\s+)?\d{{3,5}}(?:\.\d)?\s*[cp]?\s*/)"
+    rf"|(?:the\s+)?{_OBJ_PAIR})"
     r"|exit\s+(?:all|now|the\s+trade|positions?)"
     # "took gains on SPX 7410/7425 bear calls": past tense counts only with a strike pair (R38)
-    rf"|took\s+(?:\w+\s+)?(?:gai+ns?|prof+i+ts?)\s+(?:on|with|from|in)\s+(?:the\s+)?"
-    rf"(?:{_TICK}\s+)?(?:{_SIDEW}\s+)?\d{{3,5}}(?:\.\d+)?\s*[cp]?\s*/"
-    rf"|roll(?:ing)?\s+over(?=\s+(?:to\s+\w+(?:\s+\w+){{0,2}}\s+)?{_POSITION}))",
+    rf"|took\s+(?:\w+\s+)?(?:gai+ns?|prof+i+ts?)\s+(?:on|with|from|in)\s+(?:the\s+)?{_OBJ_PAIR}"
+    rf"|roll(?:ing)?\s+over(?=\s+(?:to\s+\w+(?:\s+\w+){{0,2}}\s+)?{_POSITION})"
+    # stop-loss wording; "stop loss at 7450 if it breaks" / "SL is 7450" are levels, not exits
+    r"|(?P<stop>(?:take|taking|book)\s+(?:the\s+)?stop[\s-]*loss(?:es)?|sl\s+hit|stop[\s-]*loss\s+hit"
+    r"|stop(?:ping)?\s+out|hit\s+(?:the\s+|our\s+)?(?:stop(?:[\s-]*loss)?|sl)\b)"
+    # "trim 2 out of 3 on 7410/7425": only with a target
+    r"|(?P<count>trim(?:ming)?\s+\d{1,2}\s+(?:out\s+)?of\s+\d{1,2}\b)"
+    # a bare "Trim": an exit alone in a message of at most 3 words, otherwise only with a target
+    r"|(?P<bare>trim(?:ming)?\b(?!\s*(?:\d|%|all\b|another\b))"
+    r"(?!\s+(?:is|are|was|were|would|will|works?|makes?|means?)\b)))",
     re.I,
 )
+# after a stop-loss verb: a level or a condition, not an exit now
+_STOP_LEVEL_AFTER = re.compile(r"^\s*(?:(?:is|at|if|when|once|above|below|near|of|=|@)\b|[=@:]|\$?\d)", re.I)
+_NEGATED_BEFORE = re.compile(r"\b(?:no|not|don['’]?t|dont|never|won['’]?t|didn['’]?t)\s+$", re.I)
+_BARE_MAX_WORDS = 3
+_TARGET_HINT = re.compile(r"\d|call|put", re.I)
+_PAST_TIME = re.compile(r"\b(?:yesterday|earlier|ago|last\s+(?:week|night|time|session|trade))\b", re.I)
+_NEEDS_TARGET = re.compile(r"took\b|.*\d\s*[cp]?\s*-\s*\d", re.I | re.S)
 # "be ready to book gains", "we'll take gains tomorrow": not an instruction to act now
 _NOT_NOW_BEFORE = re.compile(
     r"\b(?:(?:ready|plan(?:ning)?|wait(?:ing)?)\s+to|missed|after|before|without|(?<=\w )will"
@@ -270,7 +321,7 @@ def _right(side: str) -> str:
 
 
 def _credit(text: str) -> float | None:
-    m = _CREDIT.search(text)
+    m = _CREDIT.search(text) or _CREDIT_WORD.search(re.split(r"[\n.!?](?!\d)", text[:_CREDIT_WORD_LOOK])[0])
     if not m:
         return None
     vals = []
@@ -290,16 +341,69 @@ def _plausible(credit: float | None, width: float) -> bool:
     return credit is None or MIN_CREDIT - 1e-9 <= credit < width - 1e-9
 
 
+def _hyphen_pair_ok(k1: str, k2: str) -> bool:
+    """A hyphen joins two strikes only when both are 3-5 digits and of the same magnitude
+    ("7410-7425"), so ranges like "between 7400-7450" or "10-12" are not pairs. The caller also
+    needs a side word or a C/P suffix."""
+    if not (re.fullmatch(r"\d{3,5}(?:\.\d+)?", k1) and re.fullmatch(r"\d{3,5}(?:\.\d+)?", k2)):
+        return False
+    a, b = float(k1), float(k2)
+    return a > 0 and 0.8 <= b / a <= 1.25
+
+
+def _entry_matches(text: str) -> list[tuple[int, int, int, tuple]]:
+    """(start, end, symbol-or-strike start, first-strike start, groups) of every entry match, in
+    text order. Groups: pre, pre_side, sym, buy_sym, k1, r1, k2, r2, word, kind ("legs"/"pair")."""
+    legs = []
+    for m in _ENTRY.finditer(text):
+        pre, pre_side, sym, k1, r1, buy_sym, k2, r2, word = m.groups()
+        legs.append((m.start(), m.end(), m.start(3) if sym else m.start(4), m.start(4),
+                     (pre, pre_side, sym, buy_sym, k1, r1, k2, r2, word, "legs")))
+    starts, ends = [x[0] for x in legs], [x[1] - 1 for x in legs]
+    pairs = []
+    for m in _ENTRY_PAIR.finditer(text):
+        pre, pre_side, sym, k1, c1, sep, k2, c2, word = m.groups()
+        if legs and _covered(starts, ends, m.start(), m.end() - 1):
+            continue
+        if sep == "-" and not _hyphen_pair_ok(k1, k2):
+            continue
+        r = c1 or c2
+        if r is None and word:
+            r = _right(word)
+        if c1 and c2 and c1.upper() != c2.upper():
+            continue
+        a, b = float(k1), float(k2)
+        if a == b or r is None:
+            continue
+        lo, hi = (a, b) if a < b else (b, a)
+        short, long_ = (lo, hi) if r.upper() == "C" else (hi, lo)
+        pairs.append((m.start(), m.end(), m.start(3) if sym else m.start(4), m.start(4),
+                      (pre, pre_side, sym, None, f"{short:g}", r, f"{long_:g}", r, None, "pair")))
+    return sorted(legs + pairs, key=lambda x: x[0])
+
+
+def _futures_root(pre: str | None, sym: str | None, line: str) -> str | None:
+    """A futures root written as the entry's symbol, or (when no ticker is written) on its line
+    before the first strike."""
+    for tok in (pre, sym):
+        if tok and tok.isupper() and tok in _FUTURES:
+            return tok
+    if (sym and _is_ticker(sym)) or (pre and _is_ticker(pre)):
+        return None
+    m = _FUT_RX.search(line)
+    return (m.group(1) or m.group(2)).upper() if m else None
+
+
 def _entries(text: str) -> list[tuple[int, int, EntryAlert]]:
     out = []
-    matches = list(_ENTRY.finditer(text))
+    matches = _entry_matches(text)
     prev_end = 0
-    for i, m in enumerate(matches):
-        pre, pre_side, sym, k1, r1, k2, r2, word = m.groups()
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        seg = text[m.end():end]
-        flag_text = text[prev_end:m.start(3) if sym else m.start(4)] + seg
-        prev_end = m.end()
+    for i, (m_start, m_end, sym_start, k1_start, groups) in enumerate(matches):
+        pre, pre_side, sym, buy_sym, k1, r1, k2, r2, word, kind = groups
+        end = matches[i + 1][0] if i + 1 < len(matches) else len(text)
+        seg = text[m_end:end]
+        flag_text = text[prev_end:sym_start] + seg
+        prev_end = m_end
         if r1 and r2 and r1.upper() != r2.upper():
             continue
         r = r1 or r2 or (word[0] if word else None) or (_right(pre_side) if pre_side else None)
@@ -309,11 +413,18 @@ def _entries(text: str) -> list[tuple[int, int, EntryAlert]]:
         short, long_ = float(k1), float(k2)
         if (right == "C" and long_ <= short) or (right == "P" and long_ >= short):
             continue
+        if kind == "pair" and _credit(seg) is None:
+            continue                # one verb and a pair: only with a credit written
+        prev_m_end = matches[i - 1][1] if i else 0
+        line = text[max(prev_m_end, m_start - _PRE_LOOK, text.rfind("\n", 0, m_start) + 1):k1_start]
         # a ticker written before "Sell": a known symbol always; an unknown ALL-CAPS word only
         # when it is not a headline/flag word and does not follow another word ("HIGH RISK Sell")
         pre_ok = pre is not None and (_known(pre) or (
-            (_is_ticker(pre) or pre in _PREFIX_OK) and not _AFTER_WORD.search(text[max(0, m.start() - 2):m.start()])))
-        if sym and _is_ticker(sym):
+            (_is_ticker(pre) or pre in _PREFIX_OK) and not _AFTER_WORD.search(text[max(0, m_start - 2):m_start])))
+        root = _futures_root(pre, sym, line)
+        if root:
+            und = root              # unsupported underlying, reported as such (never SPX)
+        elif sym and _is_ticker(sym):
             und = _norm_symbol(sym)
         elif pre is not None and _known(pre):
             und = _norm_symbol(pre)
@@ -324,11 +435,13 @@ def _entries(text: str) -> list[tuple[int, int, EntryAlert]]:
             und = "SPX"
         elif pre_ok:
             und = _norm_symbol(pre)
+        elif (kind == "legs" and sym in _SELL_OK and (buy_sym == sym or (
+                buy_sym is None and _credit(seg) is not None))):
+            und = sym               # "Sell ON 50C / Buy ON 52C": a real ticker on the stop list
         else:
             continue
-        prev_m_end = matches[i - 1].end() if i else 0
-        pre_text = text[max(prev_m_end, m.start() - _PRE_LOOK):m.start()]
-        out.append((m.start(), m.end(), _entry(und, right, short, long_, seg, pre_text, flag_text)))
+        pre_text = text[max(prev_m_end, m_start - _PRE_LOOK):m_start]
+        out.append((m_start, m_end, _entry(und, right, short, long_, seg, pre_text, flag_text)))
     return out
 
 
@@ -373,10 +486,12 @@ def _targets(scope: str, base: int) -> list[tuple[int, ExitAlert]]:
     sides = [x for x in _SIDE_NEAR.finditer(scope) if not _debit_before(scope, x.start())]
     side_pos = [x.start() for x in sides]
     for m in _PAIR.finditer(scope):
-        k1, c1, k2, c2 = m.groups()
+        k1, c1, sep, k2, c2 = m.groups()
         before = scope[max(0, m.start() - _LOOK):m.start()]
         sa = _SIDE_AFTER_PAIR.search(scope[m.end():m.end() + _LOOK])
         sb = _SIDE_BEFORE_PAIR.search(before)
+        if sep == "-" and not (_hyphen_pair_ok(k1, k2) and (sa or sb or c1 or c2)):
+            continue                # "7410-7425 range", "between 7400-7450 today": not a pair
         if sa or sb:
             right = _right((sa or sb).group(1))
         elif c1 or c2:
@@ -467,35 +582,61 @@ def _exits(text: str) -> list[tuple[int, ExitAlert]]:
     non_credit = [m.start() for m in _NON_CREDIT.finditer(text)]
     credit_side = [m.start() for m in _CREDIT_SIDE.finditer(text)]
     memo: dict[tuple[int, int], list] = {}
+    # every target needs a digit or a call/put word: a window with neither has none (fast path)
+    hints = [x.start() for x in _TARGET_HINT.finditer(text)]
 
+    def targets_in(a: int, b: int) -> list:
+        if (a, b) not in memo:
+            memo[(a, b)] = _targets(text[a:b], a) if _any_in(hints, a, b) else []
+        return memo[(a, b)]
+
+    # status/recap words, found once: a "N% on strikes" or stop-loss line near one is not an exit
+    narrative = [x.start() for x in _PCT_NARRATIVE.finditer(text)]
+    holding = [x.start() for x in _HOLDING.finditer(text)
+               if not _HOLDER_BEFORE.search(text[max(0, x.start() - 20):x.start()])]
+    past = [x.start() for x in _PAST_TIME.finditer(text)]
     for m in _STRIKES_PCT.finditer(text):
+        i = bisect_right(sent_starts, m.start()) - 1
+        lo, hi = max(sent_starts[i], m.start() - _WINDOW), min(max(sent_ends[i], m.end()), m.end() + _WINDOW)
+        if (_PCT_STATUS_BEFORE.search(text[max(sent_starts[i], m.start() - 25):m.start()])
+                or _any_in(narrative, lo, hi) or _any_in(holding, lo, hi)):
+            continue                # a status or recap line, not an instruction
         add(_targets(text[m.start():m.end()], m.start()))
+    few_words = len(text.split()) <= _BARE_MAX_WORDS and "?" not in text
     for t in _TRIGGER.finditer(text):
         if _NOT_NOW_BEFORE.search(text[max(0, t.start() - 25):t.start()]):
             continue
+        if t.group("stop") and _STOP_LEVEL_AFTER.search(text[t.end():t.end() + 12]):
+            continue
+        # a count trim, a long-message bare trim, "took" (R38) and a hyphen-pair object never
+        # fall back to a generic exit
+        needs_target = bool(t.group("count") or (t.group("bare") and not few_words)
+                            or _NEEDS_TARGET.match(t.group(0)))
+        if (t.group("count") or t.group("bare")) and _NEGATED_BEFORE.search(
+                text[max(0, t.start() - 10):t.start()]):
+            continue
         i = bisect_right(sent_starts, t.start()) - 1
         s0, s1 = sent_starts[i], sent_ends[i]
+        if t.group("stop") and _any_in(past, max(s0, t.start() - _WINDOW), min(s1, t.end() + _WINDOW)):
+            continue                # "SL hit yesterday on ...": a recap
         lo = max(s0, t.start() - _WINDOW)
         clause_start = max([lo] + [text.rfind(c, lo, t.start()) + 1 for c in ",;-"])
-        if _CONDITIONAL_CLAUSE.search(text[clause_start:t.start()]):
-            continue
+        if _CONDITIONAL_CLAUSE.search(text[lo if t.group("stop") else clause_start:t.start()]):
+            continue                # (a stop-loss verb: a condition anywhere before it in the sentence)
         j = bisect_left(cuts, t.end())
         cut = cuts[j] if j < len(cuts) else None
         end = min(cut, s1) if cut is not None else s1
         end = min(end, t.end() + _WINDOW)
-        key = (lo, end)
-        if key not in memo:
-            memo[key] = _targets(text[lo:end], lo)
-        targets = memo[key]
+        targets = targets_in(lo, end)
         if not targets and not _any_in(non_credit, lo, end) and (s0, s1) != (0, len(text)):
             # target named in a neighbouring sentence of the same message
             lo = max(0, t.start() - _WINDOW)
             end = min(cut if cut is not None else len(text), t.end() + _WINDOW)
-            if (lo, end) not in memo:
-                memo[(lo, end)] = _targets(text[lo:end], lo)
-            targets = memo[(lo, end)]
+            targets = targets_in(lo, end)
         if targets:
             add(targets)
+        elif needs_target:
+            continue
         elif not _any_in(non_credit, lo, end) or _any_in(credit_side, lo, end):
             generic.append(t.start())
     if not found and generic:

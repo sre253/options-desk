@@ -663,3 +663,150 @@ def test_new_patterns_time_bounded():
     ]
     for text in cases:
         assert _slowest(text) < 0.25, text[:30]
+
+
+# --- seed-9 patterns A-F, H guard (task X2; synthetic strings) -------------------------------
+
+def test_x2_a_pct_on_strikes_widened():
+    assert parse("book remaining 50% on 7410/7425") == [X("strikes", None, None, 7410.0, 7425.0)]
+    assert parse("rest 50% on 7410/7425 now") == [X("strikes", None, None, 7410.0, 7425.0)]
+    assert parse("70%+ on 7410/7425") == [X("strikes", None, None, 7410.0, 7425.0)]
+    assert parse("80% on bear calls 7410/7425") == [X("strikes", None, "C", 7410.0, 7425.0)]
+    assert parse("80% on SPX bull puts 7285/7300") == [X("strikes", "SPX", "P", 7300.0, 7285.0)]
+    assert parse("80% on 7410/7425") == [X("strikes", None, None, 7410.0, 7425.0)]
+    # the existing form is unchanged, including the instruction to holders
+    assert parse("40% on 7410/7425 Bear calls for those who are holding") == [
+        X("strikes", None, "C", 7410.0, 7425.0)]
+    assert parse("80% on 7410/7425, hold the rest") == [X("strikes", None, None, 7410.0, 7425.0)]
+
+
+def test_x2_a_status_and_recap_lines_are_not_exits():
+    for t in ("now at 60% on SPX bear calls, holding",
+              "now at 60% on 7410/7425 bear calls, holding",
+              "we were up 40% on 7410/7425 yesterday",
+              "up 40% on 7410/7425 bear calls",
+              "60% on 7410/7425, still holding",
+              "Recap: 80% on 7410/7425 bear calls",
+              "We booked 70%+ on 7410/7425 earlier"):
+        assert parse(t) == [], t
+
+
+def test_x2_b_stop_loss_wording_is_an_exit():
+    assert parse("take stop loss on SPX bear calls") == [X("underlying_side", "SPX", "C")]
+    assert parse("SL hit on 7410/7425") == [X("strikes", None, None, 7410.0, 7425.0)]
+    assert parse("stop out SPX bull puts") == [X("underlying_side", "SPX", "P")]
+    assert parse("Stop loss hit on the NDX bear calls") == [X("underlying_side", "NDX", "C")]
+
+
+def test_x2_b_stop_levels_and_conditions_are_not_exits():
+    for t in ("stop loss at 7450 if it breaks", "SL is 7450", "take stop loss at 7450",
+              "take stop loss if it breaks 7450", "we will stop out if 7450 breaks",
+              "If 7450 breaks, take stop loss on SPX bear calls",
+              "SL hit yesterday on SPX bear calls, today is new"):
+        assert parse(t) == [], t
+
+
+def test_x2_c_trim_without_percentage():
+    assert parse("trim 2 out of 3 on 7410/7425") == [X("strikes", None, None, 7410.0, 7425.0)]
+    assert parse("trim 1 of 2 contracts SPX bear calls") == [X("underlying_side", "SPX", "C")]
+    assert parse("Trim the SPX bear calls now") == [X("underlying_side", "SPX", "C")]
+    for t in ("Trim", "Trim now", "Pl trim here"):
+        assert parse(t) == [X("generic")], t
+
+
+def test_x2_c_trim_without_target_or_negated_is_not_an_exit():
+    for t in ("trim 2 of 3 here please now", "Trim is good when it runs", "No trim", "Don't trim",
+              "Trim?", "we can trim later once it gets to the target", "trim is a good idea on SPX bear calls",
+              "Trim 50% is a good rule of thumb for beginners"):
+        assert parse(t) == [], t
+
+
+def test_x2_d_hyphen_pairs_in_exits():
+    assert parse("Close 7410-7425 bear calls") == [X("strikes", None, "C", 7410.0, 7425.0)]
+    assert parse("Close bear calls 7410-7425") == [X("strikes", None, "C", 7410.0, 7425.0)]
+    assert parse("take gains on SPX 7410-7425C") == [X("strikes", "SPX", "C", 7410.0, 7425.0)]
+    assert parse("80% on 7410-7425 bear calls") == [X("strikes", None, "C", 7410.0, 7425.0)]
+    assert parse("took gains on SPX 7410-7425 bear calls") == [X("strikes", "SPX", "C", 7410.0, 7425.0)]
+
+
+def test_x2_d_hyphen_ranges_are_not_pairs():
+    for t in ("7410-7425 range take gains", "between 7400-7450 today take gains"):
+        assert [x for x in parse(t) if x.scope == "strikes"] == [], t
+    for t in ("close 7400-7450 range", "80% on 7410-7425", "Close 7410-9425 bear calls",
+              "took gains on 7410-9425 bear calls", "Close 10-12 calls"):
+        assert parse(t) == [], t
+
+
+def test_x2_d_hyphen_pairs_in_entries():
+    assert _e(parse("Sell SPX 7410-7425C collect $300")) == ("SPX", 7410.0, 7425.0, "C", "today", 3.00)
+    assert _e(parse("Sell 7410-7425 bear calls, collect $300 for Friday")) == (
+        "SPX", 7410.0, 7425.0, "C", "friday", 3.00)
+    assert _e(parse("Sell SPX 7300-7285P collect $300")) == ("SPX", 7300.0, 7285.0, "P", "today", 3.00)
+    # one verb and a pair: only with a credit, and a hyphen only between same-sized strikes
+    for t in ("Sell SPX 7410-7425C", "Sell 7400-7450 range collect $300", "Sell SPX 7410-9425C collect $300"):
+        assert parse(t) == [], t
+
+
+def test_x2_e_contract_count_is_not_a_credit_range():
+    [e] = parse("Sell SPX 7410C / Buy 7415C collect $55 - 2 contracts")
+    assert e.credit == 0.55 and "credit_implausible" not in e.flags
+    [e] = parse("Sell SPX 7410C / Buy 7415C credit 0.55 - 5 cons")
+    assert e.credit == 0.55
+    [e] = parse("Sell SPX 7410C / Buy 7415C collect 0.55 - 5 cons")
+    assert e.credit == 0.55
+    # a real range still reads as one
+    assert parse("Sell SPX 7420C n Buy 7435C n collect $6.20-6.10")[0].credit == 6.10
+
+
+def test_x2_f_stop_listed_real_ticker_after_sell():
+    assert _e(parse("Sell ON 50C / Buy 52C collect $60")) == ("ON", 50.0, 52.0, "C", "today", 0.60)
+    assert _e(parse("Sell IT 300P / Buy IT 295P, for 1/16")) == ("IT", 300.0, 295.0, "P", "1/16", None)
+    for t in ("Sell ON 50C / Buy 52C",                     # no credit, no ticker on the buy leg
+              "Sell ON 50C / Buy QQQ 52C collect $60",     # tickers differ
+              "Sell ALL 200P / Buy ON 198P collect $90",
+              "ON Sell 50C / Buy 52C collect $60",         # before "Sell" it is still a word
+              "Sell on 50C / Buy 52C collect $60"):
+        assert parse(t) == [], t
+    # never in exits
+    assert parse("Close 30% of ON") == []
+    assert parse("Take gains on ALL bear calls") == [X("generic")]
+
+
+def test_x2_h_futures_root_is_unsupported_never_spx():
+    from desk.books.schwab import SUPPORTED_UNDERLYINGS
+    for t, root in (("ES Sell 7410C / Buy 7425C collect $300", "ES"),
+                    ("/ES Sell 7410C / Buy 7425C collect $300", "ES"),
+                    ("Sell /ES 7410C / Buy 7425C collect $300", "ES"),
+                    ("NQ: Sell 7410C / Buy 7425C collect $300", "NQ"),
+                    ("Sell NQ 21000C / Buy 21025C collect $300", "NQ"),
+                    ("/NQ Sell 21000C / Buy 21025C collect $300", "NQ"),
+                    ("RTY Sell 2410P / Buy 2400P collect $280", "RTY"),
+                    ("ES Sell SPX 7410C / Buy 7425C collect $300", "ES")):
+        [e] = parse(t)
+        assert e.underlying == root and e.underlying not in SUPPORTED_UNDERLYINGS, t
+    # an SPX entry that only mentions a future elsewhere on the line stays SPX
+    assert _e(parse("SPX vs ES today: Sell SPX 7410C / Buy 7425C collect $300"))[0] == "SPX"
+    assert _e(parse("ES is weak\nSell 7410C / Buy 7425C collect $300"))[0] == "SPX"
+    assert _e(parse("NQ outlook: Sell AAPL 200C / Buy 205C collect $100"))[0] == "AAPL"
+
+
+def test_x2_new_patterns_time_bounded():
+    # the bar is 50 ms on any 4,000-char input; the assertion is generous for slow CI machines
+    cases = [
+        "book remaining 70%+ on the SPX bear calls " * 100 + "7410/7425",
+        "80% on " * 570 + "7410/7425",
+        "80% on 7410/7425 bear calls, " * 140,
+        "now at 60% on 7410/7425 holding who are you " * 90,
+        "take stop loss " * 260, "SL hit " * 570, "stop out stop out SPX " * 180,
+        "stop loss at 7450 if " * 190, "hit the stop " * 300,
+        "trim 2 out of 3 " * 250, "trim 1 of " * 400 + "2", "trim " * 800,
+        "7410-7425 " * 400 + "bear calls", "7410-7425C " * 360, "Close 7410-" * 360,
+        "Close bear calls 7410-" * 180, "took gains on SPX bear calls 7410-" * 110,
+        "between 7400-7450 today " * 160, "Sell SPX 7410-7425C collect $300 " * 120, "Sell 7410-" * 400,
+        "Sell SPX 7410C / Buy 7415C collect $55 - 2 contracts " * 75, "credit 0.55 - 5 cons " * 190,
+        "collect $55 - " * 280, "Sell ON 50C / Buy ON 52C " * 160, "Sell ON " * 500,
+        "/ES /NQ RTY ES NQ " * 220 + "Sell 7410C / Buy 7425C collect $300",
+        "ES Sell 7410C / Buy 7425C collect $300 " * 100, "NQ: Sell /ES " * 300 + "7410C",
+    ]
+    for text in cases:
+        assert _slowest(text) < 0.25, text[:30]
