@@ -69,13 +69,14 @@ def option_root(underlying: str, expiry: date,
 
 
 class SchwabData:
-    def __init__(self, settings, http=requests, *, clock=_time.monotonic, sleep=_time.sleep,
-                 wall=None):
+    def __init__(self, settings, http=requests, *, clock=None, sleep=None, wall=None):
         self.s = settings
         self.http = http
-        self._clock, self._sleep = clock, sleep
+        self._clock = clock or _time.monotonic
+        self._sleep = sleep or (lambda s: _time.sleep(s))
         self._wall = wall or _time.time
         self._sent: deque[float] = deque()
+        self.last_error: str | None = None
 
     # ---- token file ----
     def _read_token(self) -> dict | None:
@@ -156,6 +157,7 @@ class SchwabData:
     def _refresh(self, tok: dict) -> dict | None:
         """Returns the updated token dict or None. Refresh expiry is NOT extended."""
         if tok.get("refresh_expires_at", 0) <= self._wall() or not tok.get("refresh_token"):
+            self.last_error = "RefreshExpired"
             return None
         try:
             body = self._token_post({"grant_type": "refresh_token",
@@ -168,13 +170,16 @@ class SchwabData:
             return new
         except Exception as e:
             log.warning("schwab refresh failed: %s", type(e).__name__)
+            self.last_error = "AuthFailed"
             return None
 
     # ---- market data ----
     def _get(self, path: str, params: dict):
         """Returns parsed json or None. Handles 401 (refresh+retry once) and 429 backoff."""
+        self.last_error = None
         tok = self._read_token()
         if not tok:
+            self.last_error = "NoToken"
             log.warning("schwab auth failed: no token")
             return None
         if tok.get("access_expires_at", 0) - self._wall() < REFRESH_MARGIN_S:
@@ -191,9 +196,11 @@ class SchwabData:
                     params=params, timeout=TIMEOUT)
             except Exception as e:
                 log.warning("schwab GET %s failed: %s", path, type(e).__name__)
+                self.last_error = type(e).__name__
                 return None
             if r.status_code == 401:
                 if refreshed_on_401:
+                    self.last_error = "AuthFailed"
                     log.warning("schwab auth failed")
                     return None
                 refreshed_on_401 = True
@@ -209,13 +216,16 @@ class SchwabData:
                 continue
             if not 200 <= r.status_code < 300:
                 log.warning("schwab GET %s status %s", path, r.status_code)
+                self.last_error = f"HTTP{r.status_code}"
                 return None
             try:
                 return r.json()
             except Exception:
                 log.warning("schwab GET %s unparseable json", path)
+                self.last_error = "BadJson"
                 return None
         log.warning("schwab GET %s gave up after rate limiting", path)
+        self.last_error = "RateLimited"
         return None
 
     def quotes(self, symbols: list[str]) -> dict[str, Quote] | None:
@@ -224,19 +234,21 @@ class SchwabData:
             data = self._get("/marketdata/v1/quotes",
                              {"symbols": ",".join(symbols[i:i + MAX_SYMBOLS])})
             if not isinstance(data, dict):
+                self.last_error = self.last_error or "NoQuote"
                 return None
             for sym, item in data.items():
                 try:
                     q = item["quote"]
                     last = q.get("lastPrice")
                     bid, ask = q.get("bidPrice"), q.get("askPrice")
-                    if bid is None or ask is None:
-                        if last is None:
+                    if bid is None or ask is None or bid <= 0 or ask <= 0:
+                        if last is None or last <= 0:
                             continue
                         bid = ask = last
                     ms = q.get("quoteTime")
-                    ts = (datetime.fromtimestamp(ms / 1000, timezone.utc) if ms
-                          else datetime.fromtimestamp(self._wall(), timezone.utc))
+                    if not ms:
+                        continue  # no timestamp: never pass off a stale quote as fresh
+                    ts = datetime.fromtimestamp(ms / 1000, timezone.utc)
                     out[sym] = Quote(sym, ts, float(bid), float(ask),
                                      float(last) if last is not None else None)
                 except Exception as e:
@@ -283,7 +295,7 @@ def main(argv=None, settings=None, http=requests, stdin=None) -> int:
         print(f"failed: {type(e).__name__}")
         return 1
     if not res or "$SPX" not in res:
-        print("failed: NoQuote")
+        print(f"failed: {c.last_error or 'NoQuote'}")
         return 1
     q = res["$SPX"]
     print(f"ok $SPX {q.last if q.last is not None else q.bid}; login valid until {_valid_until(c)}")

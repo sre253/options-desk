@@ -298,3 +298,61 @@ def test_cli_check_ok(tmp_path, capsys):
     rc = sw.main(["--check"], settings=s, http=http)
     out = capsys.readouterr().out
     assert rc == 0 and out.startswith("ok $SPX 7400.5; login valid until")
+
+
+# ---- fix round 1 ----
+
+def test_cli_check_reports_auth_failed(tmp_path, capsys):
+    s = settings(tmp_path)
+    write_token(s)
+    http = FakeHttp(gets=[Resp(401)], posts=[Resp(400)])
+    assert sw.main(["--check"], settings=s, http=http) == 1
+    assert capsys.readouterr().out.strip() == "failed: AuthFailed"
+
+
+def test_cli_check_reports_rate_limited(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(sw._time, "sleep", lambda x: None)
+    s = settings(tmp_path)
+    write_token(s)
+    http = FakeHttp(gets=[Resp(429)] * 6)
+    assert sw.main(["--check"], settings=s, http=http) == 1
+    assert capsys.readouterr().out.strip() == "failed: RateLimited"
+
+
+def test_last_error_kinds(tmp_path):
+    s = settings(tmp_path)
+    write_token(s, refresh_exp=NOW - 1, access_exp=NOW - 1)
+    c = client(s, FakeHttp())
+    assert c.quotes(["SPY"]) is None and c.last_error == "RefreshExpired"
+    write_token(s)
+    c = client(s, FakeHttp(gets=[Resp(500)]))
+    assert c.quotes(["SPY"]) is None and c.last_error == "HTTP500"
+
+
+def test_missing_quote_time_skipped(tmp_path):
+    s = settings(tmp_path)
+    write_token(s)
+    r = Resp(200, {"A": {"quote": {"bidPrice": 1, "askPrice": 2}},
+                   "B": {"quote": {"bidPrice": 1, "askPrice": 2, "quoteTime": 0}},
+                   "C": {"quote": {"bidPrice": 1, "askPrice": 2, "quoteTime": 5}}})
+    assert list(client(s, FakeHttp(gets=[r])).quotes(["A", "B", "C"])) == ["C"]
+
+
+def test_zero_bid_ask_falls_back_to_last(tmp_path):
+    s = settings(tmp_path)
+    write_token(s)
+    r = Resp(200, {"$SPX": {"quote": {"bidPrice": 0, "askPrice": 0, "lastPrice": 6800,
+                                      "quoteTime": 1_780_000_000_000}}})
+    q = client(s, FakeHttp(gets=[r])).quotes(["$SPX"])["$SPX"]
+    assert q.bid == q.ask == 6800
+
+
+def test_refresh_400_at_startup_returns_none_no_leak(caplog, tmp_path):
+    s = settings(tmp_path)
+    write_token(s, access_exp=NOW - 10)
+    http = FakeHttp(posts=[Resp(400)])
+    with caplog.at_level(logging.DEBUG):
+        assert client(s, http).quotes(["SPY"]) is None
+    assert len(http.post_calls) == 1 and http.get_calls == []
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "REFRESH-1" not in text and "sec" not in text
