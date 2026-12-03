@@ -241,10 +241,13 @@ class SchwabData:
                     q = item["quote"]
                     last = q.get("lastPrice")
                     bid, ask = q.get("bidPrice"), q.get("askPrice")
-                    if bid is None or ask is None or bid <= 0 or ask <= 0:
-                        if last is None or last <= 0:
-                            continue
-                        bid = ask = last
+                    if sym.startswith("$"):
+                        if bid is None or ask is None or bid <= 0 or ask <= 0:
+                            if last is None or last <= 0:
+                                continue
+                            bid = ask = last
+                    elif bid is None or ask is None or bid < 0 or ask <= 0:
+                        continue  # a 0.0 option bid is real; never substitute last
                     ms = q.get("quoteTime")
                     if not ms:
                         continue  # no timestamp: never pass off a stale quote as fresh

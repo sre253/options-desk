@@ -356,3 +356,18 @@ def test_refresh_400_at_startup_returns_none_no_leak(caplog, tmp_path):
     assert len(http.post_calls) == 1 and http.get_calls == []
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "REFRESH-1" not in text and "sec" not in text
+
+
+def test_option_zero_bid_is_real_and_bad_quotes_skipped(tmp_path):
+    s = settings(tmp_path)
+    write_token(s)
+    sym = "SPXW  261204C07500000"
+    t = 1_780_000_000_000
+    r = Resp(200, {sym: {"quote": {"bidPrice": 0, "askPrice": 0.05, "lastPrice": 0.10,
+                                   "quoteTime": t}},
+                   "B": {"quote": {"bidPrice": 0, "askPrice": 0, "lastPrice": 0.10, "quoteTime": t}},
+                   "C": {"quote": {"askPrice": 0.05, "lastPrice": 0.10, "quoteTime": t}},
+                   "D": {"quote": {"bidPrice": -1, "askPrice": 0.05, "quoteTime": t}}})
+    out = client(s, FakeHttp(gets=[r])).quotes([sym, "B", "C", "D"])
+    assert list(out) == [sym]
+    assert (out[sym].bid, out[sym].ask) == (0.0, 0.05)
