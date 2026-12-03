@@ -34,6 +34,12 @@ create table if not exists channel_events (
     kind text not null check (kind in ('new', 'edit', 'delete')),
     posted_at text not null, text text not null, read_at text not null
 );
+create table if not exists channel_media (
+    id integer primary key,
+    channel text not null, message_id integer not null, posted_at text not null,
+    read_at text not null, path text not null, sha256 text not null,
+    unique (channel, message_id)
+);
 """
 
 
@@ -115,6 +121,16 @@ class ChannelStore:
                  read_at or datetime.now(timezone.utc).isoformat()))
         return cur.lastrowid
 
+    def save_media(self, channel: str, message_id: int, posted_at: datetime, read_at: str,
+                   path: str, sha256: str) -> bool:
+        """True if new; a photo already stored (same channel and message) is left alone."""
+        with self.conn:
+            cur = self.conn.execute(
+                "insert or ignore into channel_media"
+                " (channel, message_id, posted_at, read_at, path, sha256) values (?, ?, ?, ?, ?, ?)",
+                (channel, message_id, _utc(posted_at).isoformat(), read_at, path, sha256))
+        return cur.rowcount == 1
+
     def all(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute(
             "select * from channel_alerts order by ts, id")]
@@ -140,6 +156,56 @@ async def read_since(client, channels: dict[int, str], start: datetime, store: C
             new += store.save(name, m.id, m.date, m.raw_text)
             out(format_alert(name, m.date, m.raw_text))
     return new
+
+
+def _media_wanted(name: str, media_channels: str) -> bool:
+    keys = {c.strip().lstrip("@").lower() for c in media_channels.split(",") if c.strip()}
+    return name.strip().lstrip("@").lower() in keys
+
+
+async def save_photo(store: ChannelStore, name: str, event, settings) -> None:
+    """Download a followed channel's photo to MEDIA_DIR/<channel>/<message_id>.jpg and record it.
+    Failures are logged without any message content and never raise."""
+    import hashlib
+    import re
+    path = None
+    try:
+        folder = os.path.join(settings.MEDIA_DIR, re.sub(r"[^\w@.-]", "_", name))
+        os.makedirs(settings.MEDIA_DIR, mode=0o700, exist_ok=True)
+        os.chmod(settings.MEDIA_DIR, 0o700)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        path = os.path.join(folder, f"{event.id}.jpg")
+        await event.download_media(file=path)
+        size = os.path.getsize(path)
+        if size > settings.MEDIA_MAX_BYTES:
+            os.remove(path)
+            log.warning("photo %s/%s is %d bytes, over the limit; discarded", name, event.id, size)
+            return
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        store.save_media(name, event.id, event.date, datetime.now(timezone.utc).isoformat(),
+                         path, digest)
+    except Exception as e:  # noqa: BLE001 - keep the listener alive; type only, never text
+        log.warning("photo download failed for %s/%s: %s", name, getattr(event, "id", "?"),
+                    type(e).__name__)
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+async def handle_new(store: ChannelStore, channels: dict[int, str], event, settings) -> None:
+    """NewMessage handler: store non-empty text as before, and save photos from media channels."""
+    from telethon import utils
+    # chat_id is the marked id (-100...); the map is keyed by the bare channel id.
+    name = channels.get(utils.resolve_id(event.chat_id)[0], str(event.chat_id))
+    text = event.raw_text or ""
+    if text.strip():
+        store.save(name, event.id, event.date, text)
+        print(format_alert(name, event.date, text), flush=True)
+    if getattr(event, "photo", None) and _media_wanted(name, settings.MEDIA_CHANNELS):
+        await save_photo(store, name, event, settings)
 
 
 async def handle_edit(store: ChannelStore, channels: dict[int, str], event) -> None:
@@ -222,17 +288,11 @@ async def run(settings, *, auth=False, hours=None, listen=False, client=None) ->
         new = await read_since(client, channels, start, store, entities=entities)
         log.info("%d new alert(s) stored in %s", new, settings.CHANNELS_DB_PATH)
         if listen:
-            from telethon import events, utils
+            from telethon import events
 
             @client.on(events.NewMessage(chats=list(entities.values())))
             async def _on_message(event):
-                text = event.raw_text or ""
-                if not text.strip():
-                    return
-                # chat_id is the marked id (-100...); the map is keyed by the bare channel id.
-                name = channels.get(utils.resolve_id(event.chat_id)[0], str(event.chat_id))
-                store.save(name, event.id, event.date, text)
-                print(format_alert(name, event.date, text), flush=True)
+                await handle_new(store, channels, event, settings)
 
             @client.on(events.MessageEdited(chats=list(entities.values())))
             async def _on_edit(event):

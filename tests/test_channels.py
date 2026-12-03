@@ -216,3 +216,95 @@ def test_same_text_edit_is_dropped(tmp_path):
                                                       raw_text=text)))
     assert [(e["kind"], e["text"]) for e in _events(s)] == [("new", "v1"), ("edit", "v2"),
                                                             ("edit", "v1")]
+
+
+# --- screenshots (channel_media) ---
+
+class _PhotoMsg:
+    def __init__(self, id_=5, chat_id=-1001234567890, text="", payload=b"\xff\xd8synthetic",
+                 fail=False):
+        self.id, self.chat_id, self.raw_text = id_, chat_id, text
+        self.date = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+        self.photo = object()
+        self._payload, self._fail = payload, fail
+
+    async def download_media(self, file=None):
+        if self._fail:
+            raise OSError("boom SECRET-TEXT")
+        with open(file, "wb") as f:
+            f.write(self._payload)
+        return file
+
+
+def _media_settings(tmp_path, **kw):
+    return ChannelSettings(MEDIA_CHANNELS="@alpha,-1009", MEDIA_DIR=str(tmp_path / "media"),
+                           _env_file=None, **kw)
+
+
+def _media_rows(s):
+    return [dict(r) for r in s.conn.execute("select * from channel_media")]
+
+
+def test_media_settings_defaults():
+    s = ChannelSettings(_env_file=None)
+    assert s.MEDIA_CHANNELS == "OptionT1,-1001431432035"
+    assert s.MEDIA_DIR == "data/media" and s.MEDIA_MAX_BYTES == 5_000_000
+
+
+def test_photo_in_media_channel_saved(tmp_path):
+    import hashlib
+    s = ChannelStore(str(tmp_path / "c.db"))
+    cfg = _media_settings(tmp_path)
+    asyncio.run(channels.handle_new(s, {1234567890: "@alpha"}, _PhotoMsg(), cfg))
+    rows = _media_rows(s)
+    assert len(rows) == 1
+    path = tmp_path / "media" / "@alpha" / "5.jpg"
+    assert rows[0]["path"] == str(path) and path.read_bytes() == b"\xff\xd8synthetic"
+    assert rows[0]["sha256"] == hashlib.sha256(b"\xff\xd8synthetic").hexdigest()
+    assert (rows[0]["channel"], rows[0]["message_id"]) == ("@alpha", 5)
+    assert rows[0]["posted_at"] == datetime(2026, 12, 1, 15, 0, tzinfo=UTC).isoformat()
+    assert (tmp_path / "media").stat().st_mode & 0o777 == 0o700
+
+
+def test_photo_without_text_makes_no_event(tmp_path):
+    s = ChannelStore(str(tmp_path / "c.db"))
+    asyncio.run(channels.handle_new(s, {1234567890: "@alpha"}, _PhotoMsg(text=""),
+                                    _media_settings(tmp_path)))
+    assert len(_media_rows(s)) == 1 and _events(s) == [] and s.all() == []
+
+
+def test_photo_with_text_keeps_text_handling(tmp_path):
+    s = ChannelStore(str(tmp_path / "c.db"))
+    asyncio.run(channels.handle_new(s, {1234567890: "@alpha"}, _PhotoMsg(text="caption"),
+                                    _media_settings(tmp_path)))
+    assert len(_media_rows(s)) == 1 and [e["text"] for e in _events(s)] == ["caption"]
+
+
+def test_photo_in_other_channel_ignored(tmp_path):
+    s = ChannelStore(str(tmp_path / "c.db"))
+    asyncio.run(channels.handle_new(s, {1234567890: "@beta"}, _PhotoMsg(), _media_settings(tmp_path)))
+    assert _media_rows(s) == [] and not (tmp_path / "media").exists()
+
+
+def test_download_error_logged_without_text(tmp_path, caplog):
+    s = ChannelStore(str(tmp_path / "c.db"))
+    asyncio.run(channels.handle_new(s, {1234567890: "@alpha"}, _PhotoMsg(text="hello", fail=True),
+                                    _media_settings(tmp_path)))
+    assert _media_rows(s) == []
+    assert "SECRET-TEXT" not in caplog.text and "hello" not in caplog.text
+    assert [e["text"] for e in _events(s)] == ["hello"]  # text still handled
+
+
+def test_oversize_file_deleted_not_recorded(tmp_path):
+    s = ChannelStore(str(tmp_path / "c.db"))
+    cfg = _media_settings(tmp_path, MEDIA_MAX_BYTES=10)
+    asyncio.run(channels.handle_new(s, {1234567890: "@alpha"}, _PhotoMsg(payload=b"x" * 11), cfg))
+    assert _media_rows(s) == [] and not (tmp_path / "media" / "@alpha" / "5.jpg").exists()
+
+
+def test_same_photo_twice_one_row(tmp_path):
+    s = ChannelStore(str(tmp_path / "c.db"))
+    cfg = _media_settings(tmp_path)
+    for _ in range(2):
+        asyncio.run(channels.handle_new(s, {1234567890: "@alpha"}, _PhotoMsg(), cfg))
+    assert len(_media_rows(s)) == 1

@@ -75,6 +75,11 @@ class ChannelSettings(BaseSettings):
     # one auth key used from two places at once gets revoked by Telegram.
     TELEGRAM_SESSION: str = "data/telegram"
     CHANNELS_DB_PATH: str = "data/channels.db"
+    # Photos (screenshots) from these channels are saved for later reading; the comma list is
+    # matched against the stored channel value.
+    MEDIA_CHANNELS: str = "OptionT1,-1001431432035"
+    MEDIA_DIR: str = "data/media"
+    MEDIA_MAX_BYTES: int = 5_000_000
 
     @field_validator("TELEGRAM_CHANNELS", mode="before")
     @classmethod
