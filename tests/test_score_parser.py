@@ -146,3 +146,56 @@ def test_malformed_labels_name_file_and_id_not_text(tmp_path, capsys):
         assert score_parser.main(["--labels-dir", str(d)]) == 2
         err = capsys.readouterr().err
         assert "x_2026-01-01.csv" in err and "77" in err and "SECRET" not in err and bad not in err
+
+
+class _FakeLlm:
+    """Fake Anthropic client: messages.parse returns a canned Extraction per call."""
+
+    def __init__(self, outputs):
+        self.outputs = list(outputs)
+        self.messages = self
+        self.calls = 0
+
+    def parse(self, **kw):
+        from types import SimpleNamespace
+        self.calls += 1
+        usage = SimpleNamespace(input_tokens=1000, output_tokens=100, cache_read_input_tokens=5000,
+                                cache_creation_input_tokens=0)
+        return SimpleNamespace(stop_reason="end_turn", usage=usage, parsed_output=self.outputs.pop(0))
+
+
+def _llm_dir(tmp_path):
+    good = "Sell SPX 6000P today, buy SPX 5990P collect 6.10"
+    _write(tmp_path / "l", [[1, good, "entry:SPX 6000/5990P today 6.10"], [2, "SECRET TEXT", "none"]])
+    return tmp_path / "l", good
+
+
+def test_main_llm_and_agree_with_fake_client(tmp_path, capsys, monkeypatch):
+    from desk.alerts_llm import Extraction, LlmEntry
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-not-a-key")
+    d, _ = _llm_dir(tmp_path)
+    ent = LlmEntry(kind="entry", underlying="SPX", right="P", short=6000, long=5990,
+                   expiry_rule="today", credit=6.10, flags=[])
+    cache = tmp_path / "cache.jsonl"
+    fake = _FakeLlm([Extraction(alerts=[ent]), Extraction(alerts=[ent])])
+    rc = score_parser.main(["--labels-dir", str(d), "--parser", "llm", "--cache", str(cache)], client=fake)
+    out = capsys.readouterr().out
+    assert rc == 1 and fake.calls == 2           # the second row's LLM entry is a false one
+    assert "false entries: 1" in out and "llm_failed: 0" in out
+    assert "tokens: input 2000  output 200  cache read 10000" in out and "estimated cost: $" in out
+    assert "SECRET" not in out and "Sell" not in out
+    # agree mode re-uses the cache: no new calls, the LLM-only entry is not traded
+    fake2 = _FakeLlm([])
+    rc = score_parser.main(["--labels-dir", str(d), "--parser", "agree", "--cache", str(cache)], client=fake2)
+    out = capsys.readouterr().out
+    assert rc == 0 and fake2.calls == 0 and "PASS" in out
+    assert "disagreements: llm_only_entry=1" in out and "cache hits: 2" in out
+
+
+def test_main_llm_needs_key(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    d, _ = _llm_dir(tmp_path)
+    for mode in ("llm", "agree"):
+        assert score_parser.main(["--labels-dir", str(d), "--parser", mode], client=_FakeLlm([])) == 2
+        cap = capsys.readouterr()
+        assert "ANTHROPIC_API_KEY" in cap.err and cap.out == ""

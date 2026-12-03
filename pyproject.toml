@@ -15,6 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 channels = ["telethon>=1.36,<2"]  # python -m desk.channels
+llm = ["anthropic>=2.16"]  # desk.alerts_llm (not needed on the droplet yet)
 backtest = [
   "pandas>=2.2",
   "numpy>=1.26",

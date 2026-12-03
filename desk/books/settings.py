@@ -22,6 +22,7 @@ class BooksSettings(BaseSettings):
     ALPACA_DATA_URL: str = "https://data.alpaca.markets"
     QUOTE_POLL_SECONDS: float = 3.0
     SCHWAB_MAX_REQ_PER_MIN: int = 60
+    ALERTS_LLM_MODEL: str = "claude-haiku-5-5"  # desk.alerts_llm extractor (claude-opus-5-5 to compare)
 
     @classmethod
     def settings_customise_sources(cls, settings_cls, init_settings, env_settings,
