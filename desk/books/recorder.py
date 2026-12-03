@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from desk.alerts_rc import EntryAlert, parse, resolve_expiry
 from desk.books.calendar import early_close, is_session, next_session
-from desk.books.schwab import (SUPPORTED_UNDERLYINGS, SchwabData, index_symbol, occ_schwab,
+from desk.books.schwab import (MAX_SYMBOLS, SUPPORTED_UNDERLYINGS, SchwabData, index_symbol, occ_schwab,
                                option_root)
 from desk.books.settings import BooksSettings
 from desk.books.store import BooksStore
@@ -95,7 +95,9 @@ class Recorder:
         self.channels = list(dict.fromkeys(self.channels))
         self._gap_count, self._gap_logged = 0, None
         self.auth_failures = 0      # consecutive polls that failed on Schwab auth
-        self._chain_next = None     # when the next chain request is due
+        self._chain_next = None     # when the next chain cycle is due
+        self._chain_queue = []      # chunks of the running cycle, one sent per tick
+        self._chain_failed, self._chain_gap_logged = 0, None
 
     def tick(self, now: datetime) -> None:
         for step in (self._read_alerts, self._poll):
@@ -181,42 +183,55 @@ class Recorder:
                 self.store.add_quotes(list(got.values()), "schwab", seen_at=now)
                 if in_session:
                     self._settle(now, today, got)
-                self._poll_chain(now, day, set(watch), got)
+            self._poll_chain(now, day, set(watch), got)
         elif is_session(today):
             self._mark_missed(now, today)
 
-    def _poll_chain(self, now: datetime, day: date, watched: set, got: dict) -> None:
-        """Near-the-money chains, on their own cadence. Never loses the watch quotes (already
-        stored) and never touches the watch table."""
-        if self._chain_next is not None and now < self._chain_next:
+    def _poll_chain(self, now: datetime, day: date, watched: set, got) -> None:
+        """Near-the-money chains: a cycle starts every CHAIN_FAST_S/CHAIN_SLOW_S and sends at most
+        one chunk per tick, so the 3 s loop never blocks on five GETs. Never loses the watch
+        quotes (already stored), never touches the watch table or the auth-failure counter."""
+        try:
+            if not self._chain_queue and got and (self._chain_next is None
+                                                  or now >= self._chain_next):
+                self._start_chain_cycle(now, day, watched, got)
+            if not self._chain_queue:
+                return
+            chunk = self._chain_queue.pop(0)
+            quotes = self.schwab.quotes(chunk)
+            err = getattr(self.schwab, "last_error", None)
+        except Exception as e:
+            log.error("chain poll failed: %s", type(e).__name__)
+            quotes, err = None, type(e).__name__
+        if quotes:
+            try:
+                self.store.add_quotes(list(quotes.values()), "schwab", seen_at=now)
+            except Exception as e:
+                log.error("chain store failed: %s", type(e).__name__)
+            self._chain_failed = 0
             return
+        self._chain_failed += 1
+        if self._chain_gap_logged is None or now - self._chain_gap_logged >= timedelta(seconds=60):
+            self.store.add_event(now, "chain_gap", f"{err} count={self._chain_failed}")
+            self._chain_gap_logged = now
+
+    def _start_chain_cycle(self, now: datetime, day: date, watched: set, got: dict) -> None:
         local = now.astimezone(ET)
         today = local.date()
         fast = (is_session(today) and _at(today, OPEN) <= local <= settle_time("SPX", today))
         self._chain_next = now + timedelta(seconds=CHAIN_FAST_S if fast else CHAIN_SLOW_S)
-        try:
-            symbols = []
-            done = None
-            for u in CHAIN:
-                q = got.get(underlying_symbol(u))
-                if q is None or q.last is None:
-                    if done is None:
-                        done = {e["detail"] for e in self.store.events("chain_no_spot")}
-                    if f"{u} {day}" not in done:
-                        self.store.add_event(now, "chain_no_spot", f"{u} {day}")
-                    continue
-                symbols += [x for x in chain_symbols(u, q.last, day) if x not in watched]
-            symbols = list(dict.fromkeys(symbols))
-            if not symbols:
-                return
-            quotes = self.schwab.quotes(symbols)
-            if quotes:
-                self.store.add_quotes(list(quotes.values()), "schwab", seen_at=now)
-            else:
-                log.warning("chain request returned nothing")
-        except Exception as e:
-            log.error("chain poll failed: %s", type(e).__name__)
-            self.store.add_event(now, "chain_error", type(e).__name__)
+        symbols, done = [], None
+        for u in CHAIN:
+            q = got.get(underlying_symbol(u))     # spot captured now, for the whole cycle
+            if q is None or q.last is None:
+                if done is None:
+                    done = {e["detail"] for e in self.store.events("chain_no_spot")}
+                if f"{u} {day}" not in done:
+                    self.store.add_event(now, "chain_no_spot", f"{u} {day}")
+                continue
+            symbols += [x for x in chain_symbols(u, q.last, day) if x not in watched]
+        symbols = list(dict.fromkeys(symbols))
+        self._chain_queue = [symbols[i:i + MAX_SYMBOLS] for i in range(0, len(symbols), MAX_SYMBOLS)]
 
     def _settling(self, day: date) -> list[str]:
         return sorted(set(self.store.expiring_underlyings(day)) | set(CHAIN))

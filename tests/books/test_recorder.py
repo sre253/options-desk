@@ -312,8 +312,13 @@ class SpotSchwab(FakeSchwab):
         return {s: Quote(s, self.ts, 1.0, 1.2, self.SPOT.get(s, 1.1)) for s in symbols}
 
 
-def chain_calls(sc):
-    return [c for c in sc.calls if any(s.startswith("SPXW  ") and "P0" in s for s in c)]
+def chunks(sc):
+    """Chain requests: every call that is not the watch/underlying request."""
+    return [c for c in sc.calls if "$SPX" not in c]
+
+
+def cycles(sc):
+    return -(-len(chunks(sc)) // 5)     # 982 symbols = 5 chunks of <= 200
 
 
 def test_chain_symbols_spx():
@@ -351,7 +356,10 @@ def test_chain_polled_with_empty_watch_table(tmp_path):
     rec.tick(et(2026, 12, 3, 10, 0))
     assert watched(store) == set()
     assert sorted(sc.calls[0]) == ["$SPX", "$XSP", "SPY"]
-    assert len(sc.calls) == 2 and len(sc.calls[1]) == 610 + 186 + 186
+    assert len(sc.calls) == 2 and len(sc.calls[1]) == 200      # one chunk on the first tick
+    for i in range(1, 6):
+        rec.tick(et(2026, 12, 3, 10, 0, 3 * i))
+    assert [len(c) for c in chunks(sc)] == [200] * 4 + [182]
     n = store.conn.execute("select count(*) from quotes").fetchone()[0]
     assert n == 3 + 982
 
@@ -366,29 +374,27 @@ def test_chain_not_polled_outside_window(tmp_path):
 def test_chain_cadence_fast_in_session(tmp_path):
     rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
     t0 = et(2026, 12, 3, 10, 0)
-    for i in range(0, 125, 3):
+    for i in range(0, 140, 3):
         rec.tick(t0 + timedelta(seconds=i))
-    big = [c for c in sc.calls if len(c) > 100]
-    assert len(big) == 3            # t=0, ~60, ~120: one batch per minute, not per 3 s tick
-    assert len(sc.calls) == len(big) + 42
+    assert len(chunks(sc)) == 15 and cycles(sc) == 3   # t=0, 60, 120: one cycle per minute
+    assert len(sc.calls) == 47 + 15
 
 
 def test_chain_cadence_slow_in_evening(tmp_path):
     rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
     t0 = et(2026, 12, 2, 21, 0)
-    for i in range(0, 601, 3):
+    for i in range(0, 621, 3):
         rec.tick(t0 + timedelta(seconds=i))
-    assert len([c for c in sc.calls if len(c) > 100]) == 3    # 21:00, 21:05, 21:10
+    assert cycles(sc) == 3 and len(chunks(sc)) == 15    # 21:00, 21:05, 21:10
     # the evening chain targets the next session
-    first = [c for c in sc.calls if len(c) > 100][0]
-    assert min(s[6:12] for s in first) == "261203"
+    assert min(s[6:12] for s in chunks(sc)[0]) == "261203"
 
 
 def test_chain_fast_until_settle_time_then_slow(tmp_path):
     rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
     for i in range(0, 120, 3):
         rec.tick(et(2026, 12, 3, 16, 14) + timedelta(seconds=i))   # 16:14 -> 16:16
-    assert len([c for c in sc.calls if len(c) > 100]) == 2   # fast before 16:15, then slow
+    assert cycles(sc) == 2   # fast before 16:15, then slow
 
 
 def test_chain_symbols_not_watched_nor_requested_twice(tmp_path):
@@ -406,14 +412,16 @@ def test_chain_symbols_not_watched_nor_requested_twice(tmp_path):
 def test_chain_failure_keeps_watch_quotes(tmp_path):
     class ChainDown(SpotSchwab):
         def quotes(self, symbols):
-            if len(symbols) > 100:
+            if "$SPX" not in symbols:
                 self.calls.append(list(symbols))
                 raise RuntimeError("x")
             return super().quotes(symbols)
     rec, ch, store, sc = make(tmp_path, schwab=ChainDown())
     rec.tick(et(2026, 12, 3, 10, 0))
     assert store.conn.execute("select count(*) from quotes").fetchone()[0] == 3
-    assert len(store.events("chain_error")) == 1 and not store.events("quote_gap")
+    gaps = store.events("chain_gap")
+    assert len(gaps) == 1 and gaps[0]["detail"] == "RuntimeError count=1"
+    assert not store.events("quote_gap") and rec.auth_failures == 0
 
 
 def test_settlements_for_chain_underlyings_without_watch_rows(tmp_path):
@@ -463,3 +471,54 @@ def test_request_count_under_schwab_limit(tmp_path):
         rec.tick(et(2026, 12, 3, 10, 0) + timedelta(seconds=i))
     reqs = sum(math.ceil(len(c) / MAX_SYMBOLS) for c in sc.calls)
     assert 20 < reqs <= rec.s.SCHWAB_MAX_REQ_PER_MIN
+
+
+def test_chain_one_chunk_per_tick(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=SpotSchwab())
+    t0 = et(2026, 12, 3, 10, 0)
+    for i in range(0, 70, 3):
+        n = len(sc.calls)
+        rec.tick(t0 + timedelta(seconds=i))
+        assert len(sc.calls) - n <= 2       # watch/underlyings + at most one chain chunk
+    assert all(len(c) <= 200 for c in chunks(sc))
+
+
+class FlakyChain(SpotSchwab):
+    def __init__(self, fail_chunks):
+        super().__init__()
+        self.fail_chunks, self.n = set(fail_chunks), 0
+
+    def quotes(self, symbols):
+        if "$SPX" in symbols:
+            return super().quotes(symbols)
+        self.n += 1
+        if self.n in self.fail_chunks:
+            self.calls.append(list(symbols))
+            self.last_error = "RateLimited"
+            return None
+        return super().quotes(symbols)
+
+
+def test_failed_chunk_loses_only_that_chunk(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=FlakyChain({2}))
+    for i in range(0, 18, 3):
+        rec.tick(et(2026, 12, 3, 10, 0, i))
+    assert [len(c) for c in chunks(sc)] == [200] * 4 + [182]
+    n = store.conn.execute("select count(*) from quotes where symbol not in ('$SPX','$XSP','SPY')"
+                           ).fetchone()[0]
+    assert n == 982 - 200
+    [g] = store.events("chain_gap")
+    assert g["detail"] == "RateLimited count=1"
+    assert not store.events("quote_gap") and rec.auth_failures == 0
+
+
+def test_chain_gap_rate_limited_and_counts_reset(tmp_path):
+    rec, ch, store, sc = make(tmp_path, schwab=FlakyChain(set(range(1, 21))))
+    for i in range(0, 130, 3):      # every chunk of ~2 cycles fails
+        rec.tick(et(2026, 12, 3, 10, 0) + timedelta(seconds=i))
+    gaps = store.events("chain_gap")
+    assert len(gaps) == 3 and gaps[0]["detail"] == "RateLimited count=1"
+    assert gaps[1]["detail"] == "RateLimited count=6"       # 60 s later: 5 chunks of cycle 1 + first of cycle 2
+    sc.fail_chunks = set()
+    rec.tick(et(2026, 12, 3, 10, 3))        # next cycle: success resets the count
+    assert rec._chain_failed == 0
