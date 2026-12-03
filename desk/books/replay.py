@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Protocol
 
-from desk.alerts_rc import EntryAlert, OpenRef, link_exit, parse, resolve_expiry
+from desk.alerts_rc import EntryAlert, OpenRef, link_exit, parse, resolve_alert_expiry
 from desk.books.account import DayRecord, EquityPoint, SimAccount
 from desk.books.calendar import early_close, is_session, load_events
 from desk.books.followers import (AlertKey, BookCtx, DecisionRow, Shared, TradeRecord,
@@ -113,14 +113,14 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
                 key = alert_key(ev.channel, ev.message_id, ev.id, n)
                 n += 1
                 try:
-                    expiry = resolve_expiry(a.expiry_rule, ev.read_at)
+                    expiry = resolve_alert_expiry(a.expiry_rule, ev.posted_at, ev.read_at)
                 except ValueError:
                     continue
                 open_refs.append(OpenRef(key, a.underlying, a.right, a.short, a.long, expiry,
                                          ev.read_at))
                 continue
             try:
-                keys, inferred = link_exit(a, open_refs, ev.read_at)
+                keys, inferred = link_exit(a, open_refs, ev.posted_at)
             except ValueError:          # malformed expiry (e.g. "2/30"): books log exit_unlinked
                 keys, inferred = [], False
             links[(ev.id, j)] = (tuple(keys), inferred)

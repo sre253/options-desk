@@ -114,7 +114,11 @@ class Recorder:
             if a.underlying not in SUPPORTED_UNDERLYINGS:     # per entry: the rest still watched
                 self.store.add_event(now, "unsupported_underlying", f"event {eid}")
                 continue
-            expiry = resolve_expiry(a.expiry_rule, posted_at)
+            try:    # the books' rule clock (posted time); None or malformed: skip this entry
+                expiry = resolve_expiry(a.expiry_rule, posted_at)
+            except ValueError:
+                self.store.add_event(now, "unresolvable", f"event {eid}")
+                continue
             root, _ = option_root(a.underlying, expiry)
             roots = [root, "SPXW"] if root == "SPX" else [root]  # 3rd Friday: AM and PM sets
             step = STEP[a.underlying]

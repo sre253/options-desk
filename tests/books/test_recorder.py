@@ -95,8 +95,10 @@ def test_bad_alert_logged_and_next_processed(tmp_path):
                   "Sell SPX 7400C n Buy 7415C n collect $750 for 13/45")
     ch.save_event("OptionT1", 2, "new", et(2026, 12, 2, 16, 26), TEXT)
     rec.tick(et(2026, 12, 2, 16, 27))
-    errs = store.events("alert_error")
-    assert len(errs) == 1 and "ValueError" in errs[0]["detail"] and "7400" not in errs[0]["detail"]
+    # a malformed expiry skips that entry (logged without text), not the whole event
+    errs = store.events("unresolvable")
+    assert len(errs) == 1 and errs[0]["detail"] == "event 1"
+    assert store.events("alert_error") == []
     assert "SPXW  261204C07400000" in watched(store)
     assert store.cursor("OptionT1") == 2
 

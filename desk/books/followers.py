@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
-from desk.alerts_rc import EntryAlert, resolve_expiry
+from desk.alerts_rc import EntryAlert, resolve_alert_expiry
 from desk.books.account import VARIANTS, Limits, SimAccount, parse_occ_schwab
 from desk.books.calendar import early_close
 from desk.books.costs import commission
@@ -252,7 +252,8 @@ class _Book:
             ctx.log(now, key, "unsupported_underlying")
             return []
         try:
-            expiry = resolve_expiry(a.expiry_rule, event.read_at)
+            # the rule is read on the posted time; receipt only rejects an expired contract
+            expiry = resolve_alert_expiry(a.expiry_rule, event.posted_at, event.read_at)
             root, _ = option_root(a.underlying, expiry)
         except (ValueError, KeyError):
             ctx.log(now, key, "unresolvable")

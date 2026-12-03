@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from desk.alerts_rc import EntryAlert, parse, resolve_expiry
+from desk.alerts_rc import EntryAlert, parse, resolve_alert_expiry
 from desk.books.followers import AlertKey, alert_key
 from desk.books.replay import BookResult
 
@@ -110,7 +110,7 @@ def funnel(result: BookResult, events, channel: str | None = None) -> Funnel:
             key = alert_key(ev.channel, ev.message_id, ev.id, n)
             n += 1
             try:
-                resolve_expiry(a.expiry_rule, ev.read_at)
+                resolve_alert_expiry(a.expiry_rule, ev.posted_at, ev.read_at)
             except ValueError:
                 continue
             entries.add(key)
