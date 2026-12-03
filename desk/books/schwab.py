@@ -38,7 +38,9 @@ SUPPORTED_UNDERLYINGS = frozenset(_INDEX) | frozenset(_ETFS)
 
 
 class SchwabAuthError(Exception):
-    pass
+    def __init__(self, msg: str, status: int | None = None):
+        super().__init__(msg)
+        self.status = status
 
 
 def occ_schwab(root: str, expiry: date, right: str, strike: float) -> str:
@@ -135,7 +137,7 @@ class SchwabData:
         r = self.http.post(BASE + "/v1/oauth/token", auth=(self.s.SCHWAB_APP_KEY,
                            self.s.SCHWAB_APP_SECRET), data=data, timeout=TIMEOUT)
         if not 200 <= r.status_code < 300:
-            raise SchwabAuthError(f"token endpoint status {r.status_code}")
+            raise SchwabAuthError(f"token endpoint status {r.status_code}", r.status_code)
         body = r.json()
         if not body.get("access_token"):
             raise SchwabAuthError("no access_token in response")
@@ -175,7 +177,14 @@ class SchwabData:
             return new
         except Exception as e:
             log.warning("schwab refresh failed: %s", type(e).__name__)
-            self.last_error = "AuthFailed"
+            # only a refused refresh is an auth failure (the recorder exits 3 on repeats); a
+            # network error or a token-endpoint 5xx is transient
+            if isinstance(e, SchwabAuthError):
+                st = e.status
+                self.last_error = (f"TokenHTTP{st}" if st is not None and st >= 500
+                                   else "AuthFailed")
+            else:
+                self.last_error = type(e).__name__
             return None
 
     # ---- market data ----
@@ -242,6 +251,10 @@ class SchwabData:
                 self.last_error = self.last_error or "NoQuote"
                 return None
             for sym, item in data.items():
+                # "errors" (invalid symbols) and entries without a quote object: skip quietly
+                if sym == "errors" or not isinstance(item, dict) or not isinstance(
+                        item.get("quote"), dict):
+                    continue
                 try:
                     q = item["quote"]
                     last = q.get("lastPrice")
@@ -257,8 +270,13 @@ class SchwabData:
                     if not ms:
                         continue  # no timestamp: never pass off a stale quote as fresh
                     ts = datetime.fromtimestamp(ms / 1000, timezone.utc)
+                    reg = item.get("regular")
+                    close = reg.get("regularMarketLastPrice") if isinstance(reg, dict) else None
+                    if close is None:
+                        close = q.get("regularMarketLastPrice")
                     out[sym] = Quote(sym, ts, float(bid), float(ask),
-                                     float(last) if last is not None else None)
+                                     float(last) if last is not None else None,
+                                     close=float(close) if close else None)
                 except Exception as e:
                     log.warning("schwab quote parse failed: %s", type(e).__name__)
         return out

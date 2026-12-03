@@ -298,3 +298,83 @@ def test_event_exit_due_when_spot_unknown():
     r = run_replay(inp, [DisciplinedBook("10k", limits=BIG)])["t1_disciplined/10k"]
     [t] = r.trades
     assert t.reason == "event_exit" and t.closed_at >= et(2026, 12, 3, 15, 45)
+
+
+# --- minors: recorder exit 3 on repeated auth failure; ETF close settlement ----------------
+
+def test_recorder_exits_3_after_5_consecutive_auth_failures(tmp_path):
+    from desk.books.recorder import AUTH_FAIL_LIMIT, main
+    from desk.books.settings import BooksSettings
+    from desk.channels import ChannelStore
+    from tests.books.test_recorder import FakeSchwab
+    assert AUTH_FAIL_LIMIT == 5
+    tok = tmp_path / "tok.json"
+    tok.write_text("{}")
+    s = BooksSettings(_env_file=None, SCHWAB_APP_KEY="k", SCHWAB_APP_SECRET="s",
+                      SCHWAB_TOKEN_PATH=str(tok), BOOKS_DB_PATH=str(tmp_path / "b.db"),
+                      CHANNELS_DB_PATH=str(tmp_path / "c.db"))
+    ChannelStore(s.CHANNELS_DB_PATH).save_event(
+        "OptionT1", 1, "new", et(2026, 12, 3, 10, 0),
+        "Sell SPX 7400C n Buy 7415C n collect $750 for Friday")
+    sc = FakeSchwab(None)
+    sc.last_error = "AuthFailed"
+    sleeps = []
+    clock = iter([et(2026, 12, 3, 10, 0, 3 * i) for i in range(20)])
+    assert main(settings=s, schwab=sc, sleep=sleeps.append, clock=lambda: next(clock)) == 3
+    assert len(sc.calls) == 5
+    # a non-auth failure (network) never exits: the gap is recorded and polling continues
+    sc2 = FakeSchwab(None)
+    sc2.last_error = "ConnectionError"
+    clock = iter([et(2026, 12, 3, 10, 0, 3 * i) for i in range(8)])
+
+    def stop(x):
+        if len(sc2.calls) >= 7:
+            raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        main(settings=s, schwab=sc2, sleep=stop, clock=lambda: next(clock))
+
+
+def test_etf_settlement_uses_regular_market_close(tmp_path):
+    from tests.books.test_recorder import FakeSchwab, make
+    class Closing(FakeSchwab):
+        def quotes(self, symbols):
+            self.calls.append(list(symbols))
+            return {x: Quote(x, et(2026, 12, 4, 16, 0, 3), 1.0, 1.2, 601.5,
+                             close=601.0 if x == "SPY" else None) for x in symbols}
+    rec, ch, store, _ = make(tmp_path, schwab=Closing())
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0),
+                  "Sell SPY 600C n Buy 601C n collect $50 for 12/4. "
+                  "Sell QQQ 600C n Buy 601C n collect $50 for 12/4")
+    rec.tick(et(2026, 12, 4, 16, 0, 5))
+    got = {r[0]: r[1] for r in store.conn.execute("select underlying, value from settlements")}
+    assert got == {"SPY": 601.0, "QQQ": 601.5}
+
+
+def test_books_service_is_hardened_and_token_under_data():
+    from pathlib import Path
+    from desk.books.settings import BooksSettings
+    unit = (Path(__file__).parents[2] / "deploy" / "options-desk-books.service").read_text()
+    for line in ("NoNewPrivileges=yes", "ProtectSystem=strict",
+                 "ReadWritePaths=/opt/options-desk/data", "ProtectHome=yes", "PrivateTmp=yes",
+                 "RestartPreventExitStatus=2 3"):
+        assert line in unit.splitlines(), line
+    f = BooksSettings.model_fields
+    for name in ("SCHWAB_TOKEN_PATH", "BOOKS_DB_PATH", "CHANNELS_DB_PATH"):
+        assert f[name].default.startswith("data/"), name
+
+
+def test_report_notes_rulings_placeholder_and_data_quality_counts():
+    from desk.books.report import build_report
+    from tests.books.test_followers import DAY, at, ev, run, spread
+    # quotes stop at 10:02: the open trade is marked stale from then on and left unsettled
+    quotes = spread(7410, 7430, at(10, 0), at(10, 2), 7.20, 7.40)
+    events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $730 for today", at(10, 0))]
+    res = run(events, quotes, [FollowBook("unlimited")])
+    inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {}, {})
+    text = build_report(DAY, inp, res, True)
+    assert "R24" in text and "first_15_min" in text
+    assert "EM_FRACTION" in text and "1% of spot" in text and "not the ATM straddle" in text
+    r = res["t1_follow/unlimited"]
+    stale = sum(1 for p in r.equity if p.stale)
+    assert stale > 300
+    assert f"| t1_follow/unlimited | 1 | {stale} | {len(r.equity)} |" in text

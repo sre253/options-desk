@@ -373,3 +373,43 @@ def test_option_zero_bid_is_real_and_bad_quotes_skipped(tmp_path):
     out = client(s, FakeHttp(gets=[r])).quotes([sym, "B", "C", "D"])
     assert list(out) == [sym]
     assert (out[sym].bid, out[sym].ask) == (0.0, 0.05)
+
+
+def test_error_and_non_dict_entries_skipped_quietly(caplog, tmp_path):
+    s = settings(tmp_path)
+    write_token(s)
+    t = 1_780_000_000_000
+    r = Resp(200, {"SPY": {"quote": {"bidPrice": 1, "askPrice": 2, "quoteTime": t}},
+                   "errors": {"invalidSymbols": ["XYZ"]},
+                   "BAD": "not a dict", "NOQ": {"assetMainType": "OPTION"}})
+    with caplog.at_level(logging.DEBUG):
+        out = client(s, FakeHttp(gets=[r])).quotes(["SPY", "XYZ", "BAD", "NOQ"])
+    assert list(out) == ["SPY"]
+    assert not [x for x in caplog.records if "parse failed" in x.getMessage()]
+
+
+def test_regular_market_close_carried_for_settlement(tmp_path):
+    s = settings(tmp_path)
+    write_token(s)
+    t = 1_780_000_000_000
+    r = Resp(200, {"SPY": {"quote": {"bidPrice": 1, "askPrice": 2, "lastPrice": 680.5,
+                                     "quoteTime": t},
+                           "regular": {"regularMarketLastPrice": 680.25}},
+                   "QQQ": {"quote": {"bidPrice": 1, "askPrice": 2, "lastPrice": 600.0,
+                                     "quoteTime": t}}})
+    out = client(s, FakeHttp(gets=[r])).quotes(["SPY", "QQQ"])
+    assert out["SPY"].close == 680.25 and out["QQQ"].close is None
+
+
+def test_refresh_network_or_server_error_is_not_auth_failed(tmp_path):
+    class Boom:
+        def post(self, url, **kw):
+            raise ConnectionError("down")
+    s = settings(tmp_path)
+    write_token(s, access_exp=NOW - 10)
+    c = client(s, Boom())
+    assert c.quotes(["SPY"]) is None and c.last_error == "ConnectionError"
+    c = client(s, FakeHttp(posts=[Resp(503)]))
+    assert c.quotes(["SPY"]) is None and c.last_error == "TokenHTTP503"
+    c = client(s, FakeHttp(posts=[Resp(400)]))
+    assert c.quotes(["SPY"]) is None and c.last_error == "AuthFailed"

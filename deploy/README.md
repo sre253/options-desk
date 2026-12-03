@@ -197,13 +197,24 @@ trades. It needs `SCHWAB_APP_KEY` and `SCHWAB_APP_SECRET` in `/opt/options-desk/
    sudo -u optionsdesk venv/bin/python -m desk.books.schwab --login
    ```
 2. Check it: `sudo -u optionsdesk venv/bin/python -m desk.books.schwab --check`
-3. Install and run:
+3. Restart the channel reader first, so it runs the deployed code (same-text edits dropped,
+   deletes recorded for every subscribed channel) before the recorder reads its events:
+   ```
+   sudo systemctl restart options-desk-channels
+   ```
+4. Install and run:
    ```
    sudo cp /opt/options-desk/deploy/options-desk-books.service /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl enable --now options-desk-books
    journalctl -u options-desk-books -f
    ```
-4. Repeat step 1 weekly: the Schwab login lasts 7 days. When it lapses the service exits with
+   The unit is sandboxed (`ProtectSystem=strict`, `ProtectHome=yes`): it can write only
+   `/opt/options-desk/data`, so keep `SCHWAB_TOKEN_PATH` and `BOOKS_DB_PATH` under `data/`.
+5. Repeat step 1 weekly: the Schwab login lasts 7 days. When it lapses the service exits with
    status 3 (also if the token lapses while running) and stays stopped (no crash loop); re-login, then
    `sudo systemctl start options-desk-books`. Exit 2 means the Schwab keys are missing.
+   A TradeWise (or any other) Schwab login with the shared app can invalidate this token before the
+   7 days: the recorder then sees auth refused on every poll and also exits 3 after 5 polls in a row
+   (network errors and Schwab 5xx never stop it; they show as `quote_gap` rows in
+   `recorder_events`). Re-login and start it the same way.

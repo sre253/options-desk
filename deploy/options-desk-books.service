@@ -10,8 +10,16 @@ EnvironmentFile=/opt/options-desk/.env
 ExecStart=/opt/options-desk/venv/bin/python -m desk.books.recorder
 Restart=always
 RestartSec=30
-# 2 = bad settings, 3 = not logged in to Schwab: restarting can't fix either.
+# 2 = bad settings, 3 = not logged in to Schwab (or auth refused on 5 polls in a row):
+# restarting can't fix either.
 RestartPreventExitStatus=2 3
+# Hardening: the only writable place is data/ (books.db, and the Schwab token file, which must
+# stay under data/: SCHWAB_TOKEN_PATH defaults to data/schwab_token.json).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/options-desk/data
+ProtectHome=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target

@@ -14,13 +14,22 @@ from datetime import date, timezone
 from pathlib import Path
 
 from desk.books.attribution import attribute, funnel, reconcile
-from desk.books.followers import DisciplinedBook, FollowBook
+from desk.books.followers import EM_FRACTION, DisciplinedBook, FollowBook
 from desk.books.replay import BookResult, load_replay_input, run_replay
 from desk.books.settings import BooksSettings
 
 PAIRS = (("t1_follow/10k", "t1_disciplined/10k"), ("t1_follow/1k", "t1_disciplined/1k"))
 SIGN = ("Sign convention: differences are disciplined minus follower. The follower-only group "
         "is the follower's raw P&L and enters the total as -(follower P&L).")
+NOTES = [
+    "- Ruling R24: alerts received before the open are decided at 09:30 ET, so t1_disciplined "
+    "rejects them with first_15_min (the governor's rule); t1_follow takes them.",
+    f"- Expected move for event exits is a placeholder: EM_FRACTION = {EM_FRACTION:.0%} of spot, "
+    "not the ATM straddle (no implied-move source yet).",
+    "- Unsettled trades expired with no recorded settlement value (or are AM-settled); they are "
+    "reported at their last mark. Stale mark points are minutes whose marks used a quote not "
+    "observed within 5 s.",
+]
 
 
 class _RoStore:
@@ -72,10 +81,17 @@ def build_report(day: date, inp, res: dict[str, BookResult], reproducible: bool)
          f"reproducible: {'yes' if reproducible else 'no'}", "", "## Day records", "",
          "| account | e0 | entry halts | worst marked loss | worst with working | breach |",
          "|---|---|---|---|---|---|"]
+    L[2:2] = ["## Notes", ""] + NOTES + [""]
     for name, r in sorted(res.items()):
         d = r.day
         L.append(f"| {name} | {d.e0:.2f} | {d.entry_halts} | {d.worst_marked_loss:.2f} | "
                  f"{d.worst_with_working:.2f} | {'yes' if d.breach else 'no'} |")
+    L += ["", "## Data quality", "",
+          "| account | unsettled trades | stale mark points | mark points |", "|---|---|---|---|"]
+    for name, r in sorted(res.items()):
+        unsettled = sum(1 for t in r.trades if t.reason == "unsettled")
+        stale = sum(1 for p in r.equity if p.stale)
+        L.append(f"| {name} | {unsettled} | {stale} | {len(r.equity)} |")
     L += ["", "## Coverage funnel", "",
           "| account | received | supported | affordable | filled | closed |",
           "|---|---|---|---|---|---|"]

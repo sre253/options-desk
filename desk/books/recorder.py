@@ -24,6 +24,8 @@ INDEXES = {"SPX", "XSP", "NDX", "RUT"}
 LADDER = 3
 OPEN, CLOSE = time(9, 25), time(16, 20)
 OUTSIDE_SLEEP_S = 60
+AUTH_FAIL_LIMIT = 5         # consecutive polls failing on auth (e.g. token invalidated by another login)
+AUTH_ERRORS = {"AuthFailed", "NoToken"}
 
 
 def _close_time(day: date) -> time:
@@ -64,6 +66,7 @@ class Recorder:
         self.channels = [c for c in (settings.FOLLOW_CHANNEL, settings.RC_CHANNEL) if c]
         self.channels = list(dict.fromkeys(self.channels))
         self._gap_count, self._gap_logged = 0, None
+        self.auth_failures = 0      # consecutive polls that failed on Schwab auth
 
     def tick(self, now: datetime) -> None:
         for step in (self._read_alerts, self._poll):
@@ -156,6 +159,8 @@ class Recorder:
         return _at(day, _close_time(day), 60)
 
     def _track_gap(self, now: datetime, got) -> None:
+        err = getattr(self.schwab, "last_error", None)
+        self.auth_failures = self.auth_failures + 1 if not got and err in AUTH_ERRORS else 0
         if got:
             if self._gap_count:
                 self.store.add_event(now, "quote_ok", f"recovered after {self._gap_count} failed polls")
@@ -176,8 +181,10 @@ class Recorder:
                     or q.ts.astimezone(ET) < _at(today, _close_time(today))):
                 continue  # a quote stamped before the official close is not a settlement
             kind = "pm_close" if u in INDEXES else "close"
-            if self.store.add_settlement(u, today, q.last, kind):
-                self.store.add_event(now, "settlement", f"{u} {today} {q.last}")
+            # ETF: the regular-session close when Schwab sends it, else the last trade
+            value = q.close if kind == "close" and q.close is not None else q.last
+            if self.store.add_settlement(u, today, value, kind):
+                self.store.add_event(now, "settlement", f"{u} {today} {value}")
 
     def _pending(self, today: date) -> list[str]:
         return [u for u in self.store.expiring_underlyings(today)
@@ -206,7 +213,8 @@ def _lapsed(schwab, now: datetime) -> bool:
     return exp is not None and exp < now
 
 
-def main(argv=None, settings=None, schwab=None, sleep=_time.sleep, mono=_time.monotonic) -> int:
+def main(argv=None, settings=None, schwab=None, sleep=_time.sleep, mono=_time.monotonic,
+         clock=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     s = settings or BooksSettings()
     if not (s.SCHWAB_APP_KEY and s.SCHWAB_APP_SECRET):
@@ -216,7 +224,7 @@ def main(argv=None, settings=None, schwab=None, sleep=_time.sleep, mono=_time.mo
         print("No Schwab token: run `python -m desk.books.schwab --login` first", file=sys.stderr)
         return 3
     sc = schwab or SchwabData(s)
-    rec = Recorder(s, BooksStore(s.BOOKS_DB_PATH), s.CHANNELS_DB_PATH, sc)
+    rec = Recorder(s, BooksStore(s.BOOKS_DB_PATH), s.CHANNELS_DB_PATH, sc, clock)
     while True:
         started = mono()
         now = rec.clock()
@@ -228,6 +236,11 @@ def main(argv=None, settings=None, schwab=None, sleep=_time.sleep, mono=_time.mo
             if _lapsed(sc, now):
                 print("Schwab login has lapsed: run `python -m desk.books.schwab --login`, then "
                       "`systemctl start options-desk-books`", file=sys.stderr)
+                return 3
+            if rec.auth_failures >= AUTH_FAIL_LIMIT:
+                print(f"Schwab auth failed on {rec.auth_failures} consecutive polls (another "
+                      "login may have invalidated the token): run `python -m desk.books.schwab "
+                      "--login`, then `systemctl start options-desk-books`", file=sys.stderr)
                 return 3
         except Exception as e:
             log.error("token check failed: %s", type(e).__name__)
