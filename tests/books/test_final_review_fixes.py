@@ -91,3 +91,105 @@ def test_funnel_counts_only_resolvable_entries():
     res = replay(date(2026, 12, 3), evs)
     f = funnel(res["t1_follow/unlimited"], evs)
     assert (f.received, f.supported) == (3, 1)
+
+
+# --- I1: exchange quoteTime kept; observation time (seen_first/seen_last) drives freshness --
+
+def test_store_dedupe_updates_seen_last(tmp_path):
+    from desk.books.store import BooksStore
+    s = BooksStore(tmp_path / "b.db")
+    qt = et(2026, 12, 4, 9, 0)                   # exchange quoteTime: last change
+    q = Quote("SPXW  261204C07430000", qt, 1.00, 1.05)
+    t1, t2 = et(2026, 12, 4, 10, 0), et(2026, 12, 4, 10, 0, 3)
+    assert s.add_quotes([q], "schwab", seen_at=t1) == 1
+    assert s.add_quotes([q], "schwab", seen_at=t2) == 0
+    rows = [dict(r) for r in s.conn.execute("select * from quotes")]
+    assert len(rows) == 1
+    utc = lambda t: t.astimezone(timezone.utc).isoformat()
+    assert (rows[0]["ts"], rows[0]["seen_first"], rows[0]["seen_last"]) == (utc(qt), utc(t1), utc(t2))
+    # a changed quote with the same quoteTime is a new row
+    assert s.add_quotes([Quote(q.symbol, qt, 1.00, 1.10)], "schwab", seen_at=t2) == 1
+    # a null last price still dedupes
+    assert s.add_quotes([q], "schwab", seen_at=et(2026, 12, 4, 10, 0, 6)) == 0
+
+
+def test_store_migrates_old_quotes_table(tmp_path):
+    import sqlite3
+    from desk.books.store import BooksStore
+    p = tmp_path / "old.db"
+    c = sqlite3.connect(p)
+    c.execute("create table quotes (symbol text not null, ts text not null, bid real, ask real,"
+              " last real, source text not null, primary key (symbol, ts))")
+    c.execute("insert into quotes values ('A', '2026-12-04T15:00:00+00:00', 1, 2, null, 'schwab')")
+    c.commit()
+    c.close()
+    s = BooksStore(p)
+    r = dict(s.conn.execute("select * from quotes").fetchone())
+    assert r["seen_first"] == r["seen_last"] == "2026-12-04T15:00:00+00:00"
+    assert s.add_quotes([Quote("A", datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc), 1, 2)],
+                        "schwab", seen_at=datetime(2026, 12, 4, 15, 0, 9, tzinfo=timezone.utc)) == 0
+
+
+def test_quiet_leg_reobserved_every_poll_fills():
+    from tests.books.test_followers import DAY, at, ev, run, sym
+    # the long leg's quote last changed at 09:00 but is seen again on every poll
+    quiet = Quote(sym("C", 7430), at(9, 0), 1.00, 1.05, seen_first=at(9, 30), seen_last=at(10, 1))
+    active = [Quote(sym("C", 7410), at(10, 0, s), 8.20, 8.45) for s in range(60)]
+    res = run([ev(1, "Sell SPX 7410C n Buy 7430C n collect $730 for today", at(10, 0))],
+              active + [quiet], [FollowBook("unlimited")])
+    [t] = res["t1_follow/unlimited"].trades
+    assert t.opened_at == at(10, 0, 2)
+
+
+def test_symbol_not_seen_for_over_5s_is_stale():
+    from desk.books.sim import Leg, Order, mark_to_close, try_fill
+    t0 = et(2026, 12, 3, 10, 0)
+    q = Quote("S", t0 - timedelta(minutes=30), 0.80, 1.20, seen_first=t0, seen_last=t0)
+    legs = [Leg("S", "sell")]
+    assert mark_to_close(legs, {"S": q}, t0 + timedelta(seconds=5)) == (1.20, False)
+    assert mark_to_close(legs, {"S": q}, t0 + timedelta(seconds=6)) == (1.20, True)
+    o = Order("o", "a", legs, 0.80, True, t0 - timedelta(seconds=10), t0 + timedelta(minutes=9),
+              "open", "r")
+    assert try_fill(o, t0 + timedelta(seconds=5), {"S": q}, f=0) == 0.80
+    assert try_fill(o, t0 + timedelta(seconds=6), {"S": q}, f=0) is None
+    # seen only before receipt + 2 s: not eligible even if the quoteTime is fresh
+    o2 = Order("o", "a", legs, 0.80, True, t0, t0 + timedelta(minutes=9), "open", "r")
+    q2 = Quote("S", t0, 0.80, 1.20, seen_first=t0, seen_last=t0 + timedelta(seconds=1))
+    assert try_fill(o2, t0 + timedelta(seconds=3), {"S": q2}, f=0) is None
+    # not yet observed at t: never used
+    from desk.books.replay import ListQuoteSource
+    src = ListQuoteSource([Quote("S", t0 - timedelta(hours=1), 0.8, 1.2, seen_first=t0, seen_last=t0)])
+    assert src.latest(["S"], t0 - timedelta(seconds=1)) == {}
+    assert src.latest(["S"], t0)["S"].bid == 0.8
+
+
+def test_load_replay_input_uses_observation_window(tmp_path):
+    from desk.books.replay import load_replay_input
+    from desk.books.store import BooksStore
+    from desk.channels import ChannelStore
+    from tests.books.test_followers import DAY, at, sym
+    cdb = str(tmp_path / "channels.db")
+    ChannelStore(cdb).conn.close()
+    store = BooksStore(str(tmp_path / "books.db"))
+    s = sym("C", 7430)
+    store.add_quotes([Quote(s, at(9, 0), 1.0, 1.05)], "schwab", seen_at=at(9, 40))
+    store.add_quotes([Quote(s, at(9, 0), 1.0, 1.05)], "schwab", seen_at=at(10, 0))
+    inp = load_replay_input(store, cdb, DAY)
+    q = inp.quotes.latest([s], at(10, 0))[s]
+    assert (q.ts, q.seen_first, q.seen_last) == (at(9, 0), at(9, 40), at(10, 0))
+
+
+def test_recorder_records_poll_time_as_observation(tmp_path):
+    from tests.books.test_recorder import FakeSchwab, make
+    sc = FakeSchwab()
+    sc.ts = et(2026, 12, 3, 9, 0)              # quoteTime long before the polls
+    rec, ch, store, _ = make(tmp_path, schwab=sc)
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0),
+                  "Sell SPX 7400C n Buy 7415C n collect $750 for Friday")
+    rec.tick(et(2026, 12, 3, 10, 0, 5))
+    rec.tick(et(2026, 12, 3, 10, 0, 8))
+    r = dict(store.conn.execute("select * from quotes where symbol = '$SPX'").fetchone())
+    utc = lambda t: t.astimezone(timezone.utc).isoformat()
+    assert (r["ts"], r["seen_first"], r["seen_last"]) == (
+        utc(sc.ts), utc(et(2026, 12, 3, 10, 0, 5)), utc(et(2026, 12, 3, 10, 0, 8)))
+    assert store.conn.execute("select count(*) from quotes where symbol = '$SPX'").fetchone()[0] == 1

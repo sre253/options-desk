@@ -42,19 +42,22 @@ class ChannelEventRow:
 
 
 class QuoteSource(Protocol):
+    """latest(): per symbol, the quote most recently first observed at or before now (its
+    seen_first/seen_last carry the observation times; desk.books.model.is_live decides
+    freshness). times(): observation start times in [start, end]."""
     def latest(self, symbols, now: datetime) -> dict[str, Quote]: ...
     def times(self, start: datetime, end: datetime) -> list[datetime]: ...
 
 
 class ListQuoteSource:
-    """In-memory quotes, bisect-indexed per symbol."""
+    """In-memory quotes, bisect-indexed per symbol on first observation time."""
 
     def __init__(self, quotes: list[Quote]):
         by: dict[str, list[Quote]] = {}
         for q in quotes:
             by.setdefault(q.symbol, []).append(q)
-        self._q = {s: sorted(v, key=lambda q: q.ts) for s, v in by.items()}
-        self._ts = {s: [q.ts for q in v] for s, v in self._q.items()}
+        self._q = {s: sorted(v, key=lambda q: (q.first_seen, q.ts)) for s, v in by.items()}
+        self._ts = {s: [q.first_seen for q in v] for s, v in self._q.items()}
 
     def latest(self, symbols, now: datetime) -> dict[str, Quote]:
         out = {}
@@ -270,16 +273,17 @@ def load_replay_input(store, channels_db: str, day: date,
     q_lo = datetime.combine(day, time(9, 25), ET)
     pad = timedelta(minutes=1)
     quotes = []
+    # selected on OBSERVATION time: a quiet contract's quoteTime may predate the day
     for r in store.conn.execute(
-            "select symbol, ts, bid, ask, last from quotes where ts >= ? and ts <= ?"
-            " order by symbol, ts",
+            "select symbol, ts, bid, ask, last, seen_first, seen_last from quotes"
+            " where seen_last >= ? and seen_first <= ? order by symbol, seen_first, ts",
             ((q_lo - pad).astimezone(timezone.utc).isoformat(),
              (hi + pad).astimezone(timezone.utc).isoformat())):
-        ts = _iso(r["ts"])
-        if r["bid"] is None or r["ask"] is None or not q_lo <= ts <= hi:
+        first, last = _iso(r["seen_first"]), _iso(r["seen_last"])
+        if r["bid"] is None or r["ask"] is None or last < q_lo or first > hi:
             continue
-        quotes.append(Quote(r["symbol"], ts, float(r["bid"]), float(r["ask"]),
-                            None if r["last"] is None else float(r["last"])))
+        quotes.append(Quote(r["symbol"], _iso(r["ts"]), float(r["bid"]), float(r["ask"]),
+                            None if r["last"] is None else float(r["last"]), first, last))
     settlements = {r["underlying"]: float(r["value"]) for r in store.conn.execute(
         "select underlying, value from settlements where day=? order by underlying",
         (day.isoformat(),))}

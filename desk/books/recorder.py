@@ -143,7 +143,8 @@ class Recorder:
             got = self.schwab.quotes(symbols)
             self._track_gap(now, got)
             if got:
-                self.store.add_quotes(list(got.values()), "schwab")
+                # ts stays the exchange quoteTime; this poll's time is the observation (R33)
+                self.store.add_quotes(list(got.values()), "schwab", seen_at=now)
                 self._settle(now, today, got)
         elif is_session(today) and local <= self._cutoff(today):
             self._retry_settlements(now, today)

@@ -15,6 +15,7 @@ from desk.books.account import VARIANTS, Limits, SimAccount, parse_occ_schwab
 from desk.books.calendar import early_close
 from desk.books.costs import commission
 from desk.books.governor import Proposal, check_entry, event_exit_due, underlying
+from desk.books.model import is_live
 from desk.books.schwab import SUPPORTED_UNDERLYINGS, index_symbol, occ_schwab, option_root
 from desk.books.sim import (CLOSE, ET, Leg, Order, combo_quote, entry_deadline,
                             executable_debit)
@@ -147,8 +148,7 @@ class BookCtx:
         """(bid, ask) from quotes no older than MAX_AGE_S, or None."""
         quotes = self.latest([l.symbol for l in legs], now)
         for leg in legs:
-            q = quotes.get(leg.symbol)
-            if q is None or q.ts > now or (now - q.ts).total_seconds() > MAX_AGE_S:
+            if not is_live(quotes.get(leg.symbol), now, MAX_AGE_S):
                 return None
         cq = combo_quote(legs, quotes, credit=credit)
         if cq is None or cq[1] < cq[0]:

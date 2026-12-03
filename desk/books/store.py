@@ -1,5 +1,9 @@
 """books.db: recorded quotes, watched contracts, settlements, alert cursors and recorder events.
-Timestamps are UTC ISO-8601 text; expiry/day are ISO dates."""
+Timestamps are UTC ISO-8601 text; expiry/day are ISO dates.
+
+quotes (Ruling R33): one row per distinct quote (symbol, ts, bid, ask, last), where ts is the
+exchange quoteTime. seen_first/seen_last are the poll times it was first and last observed: a
+repeat poll of an unchanged quote moves seen_last instead of inserting."""
 import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -9,7 +13,9 @@ from desk.books.model import Quote
 SCHEMA = """
 create table if not exists quotes (
     symbol text not null, ts text not null, bid real, ask real, last real, source text not null,
-    primary key (symbol, ts));
+    seen_first text not null, seen_last text not null);
+create unique index if not exists quotes_key on quotes (symbol, ts, bid, ask, ifnull(last, 'null'));
+create index if not exists quotes_seen on quotes (seen_last, seen_first);
 create table if not exists watch (
     symbol text primary key, underlying text not null, expiry text not null,
     added_at text not null, reason text not null);
@@ -34,17 +40,42 @@ class BooksStore:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
+        self._migrate()
         self.conn.executescript(SCHEMA)
 
-    def add_quotes(self, quotes: list[Quote], source: str) -> int:
+    def _migrate(self) -> None:
+        """Pre-R33 quotes table (primary key symbol, ts; no observation columns): rebuild it
+        with seen_first = seen_last = ts for the existing rows."""
+        cols = [r[1] for r in self.conn.execute("pragma table_info(quotes)")]
+        if not cols or "seen_first" in cols:
+            return
+        with self.conn:
+            self.conn.execute("alter table quotes rename to quotes_old")
+            self.conn.executescript(SCHEMA)
+            self.conn.execute(
+                "insert or ignore into quotes (symbol, ts, bid, ask, last, source, seen_first,"
+                " seen_last) select symbol, ts, bid, ask, last, source, ts, ts from quotes_old")
+            self.conn.execute("drop table quotes_old")
+
+    def add_quotes(self, quotes: list[Quote], source: str, seen_at: datetime | None = None) -> int:
+        """Record quotes observed at seen_at (the poll time; default each quote's own
+        observation times, else its ts). Returns how many new rows were inserted."""
         n = 0
         with self.conn:
             for q in quotes:
+                first = _utc_iso(seen_at or q.first_seen)
+                last = _utc_iso(seen_at or q.last_seen)
+                key = (q.symbol, _utc_iso(q.ts), q.bid, q.ask, q.last)
                 cur = self.conn.execute(
-                    "insert or ignore into quotes (symbol, ts, bid, ask, last, source)"
-                    " values (?, ?, ?, ?, ?, ?)",
-                    (q.symbol, _utc_iso(q.ts), q.bid, q.ask, q.last, source))
-                n += cur.rowcount
+                    "update quotes set seen_last = max(seen_last, ?), seen_first = min(seen_first, ?)"
+                    " where symbol = ? and ts = ? and bid is ? and ask is ? and last is ?",
+                    (last, first) + key)
+                if cur.rowcount:
+                    continue
+                self.conn.execute(
+                    "insert into quotes (symbol, ts, bid, ask, last, source, seen_first, seen_last)"
+                    " values (?, ?, ?, ?, ?, ?, ?, ?)", key + (source, first, last))
+                n += 1
         return n
 
     def add_watch(self, symbol: str, underlying: str, expiry: date, added_at: datetime,

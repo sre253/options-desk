@@ -5,7 +5,7 @@ from typing import Callable, Literal
 from zoneinfo import ZoneInfo
 
 from desk.books.calendar import early_close, is_session, next_session
-from desk.books.model import Quote
+from desk.books.model import Quote, is_live
 
 ET = ZoneInfo("America/New_York")
 OPEN = time(9, 30)
@@ -84,7 +84,9 @@ def executable_debit(bid: float, ask: float, f: float = 0.5) -> float:
 def try_fill(order: Order, now: datetime, quotes: dict[str, Quote],
              delay_s: float = 2.0, max_age_s: float = 5.0, f: float = 0.5,
              sessions: Callable = is_session) -> float | None:
-    """Fill price (the limit) or None. `quotes` holds the latest quote per symbol at or before now."""
+    """Fill price (the limit) or None. `quotes` holds the latest observed quote per symbol at now.
+    Every leg's quote must be live at now (observed within max_age_s) and observed at or after
+    submission + delay; the exchange quoteTime may be older (a quiet leg)."""
     _check_f(f)
     if now > order.deadline or not is_regular_hours(now, sessions):
         return None
@@ -93,9 +95,7 @@ def try_fill(order: Order, now: datetime, quotes: dict[str, Quote],
         return None
     for leg in order.legs:
         quote = quotes.get(leg.symbol)
-        if quote is None or quote.ts < earliest or quote.ts > now:
-            return None
-        if (now - quote.ts).total_seconds() > max_age_s:
+        if not is_live(quote, now, max_age_s) or quote.last_seen < earliest:
             return None
     cq = combo_quote(order.legs, quotes, credit=order.is_credit)
     if cq is None:
@@ -119,7 +119,7 @@ def mark_to_close(legs: list[Leg], quotes: dict[str, Quote], now: datetime,
         quote = quotes.get(leg.symbol)
         if quote is None:
             return None, True
-        if (now - quote.ts).total_seconds() > max_age_s:
+        if not is_live(quote, now, max_age_s):
             stale = True
         cost += leg.qty * (quote.ask if leg.side == "sell" else -quote.bid)
     return cost, stale
