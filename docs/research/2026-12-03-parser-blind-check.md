@@ -52,8 +52,50 @@ Parser error patterns, described in my own words:
 - **D.** A close verb followed by a ticker and side words before the strike pair is not recognised. This caused 2 unlinked.
 - **E.** A misspelt gains/profits noun (with a doubled letter) is not recognised. This caused 1 unlinked.
 
+## Round 3: seed 9 (fresh days, fresh labellers, after the final-review fixes), FAIL
+
+The final-review fixes ran between rounds 2 and 3. They changed the parser in these ways:
+- An expiry it does not recognise becomes unresolvable instead of today.
+- An implausible credit is flagged.
+- Patterns A, D and E from round 2 were fixed.
+- Pattern B (entries without sell/buy verbs) was tried and then removed, because it produced false entries from status lines.
+
+Re-scored on the seed-8 labels, which are no longer blind: false 2.0%, missed 10.9%, linked 94.4%.
+
+| | Raw | Parser errors only | Parser errors plus the deliberate gaps |
+|---|---|---|---|
+| messages | 520 | | |
+| labelled entries | 57 | | |
+| parsed entries | 51 | | |
+| matched | 49 | | |
+| false | 2 (3.9%) | 2 (3.9%), FAIL | 2 (3.9%), FAIL |
+| missed | 8 (14.0%) | 3 (5.3%), FAIL | 7 (12.3%), FAIL |
+| exits linked | 92/108 (85.2%) | 97/108 (89.8%), FAIL | 97/108 (89.8%), FAIL |
+| images | 26 | | |
+
+How the 26 mismatches were adjudicated:
+
+| | Parser error | Deliberate gap | Label error | Guide ambiguous |
+|---|---|---|---|---|
+| false | 2 | 0 | 0 | 0 |
+| missed | 3 | 4 | 0 | 1 |
+| unlinked | 11 | 0 | 1 | 4 |
+
+The deliberate gaps are entries written without sell/buy verbs.
+
+New parser error patterns, described in my own words:
+
+- **A.** The "N% on strikes" form is too narrow (it misses "remaining", "%+", a side written before the strikes, and no side at all). 7 unlinked.
+- **B.** Stop-loss wording is not read as an exit. 2 unlinked.
+- **C.** A trim with no percentage, such as "N out of M" or a bare trim. 3 unlinked.
+- **D.** A strike pair written with a hyphen is not read as a pair. 1 unlinked.
+- **E.** A trailing contract count is read as a credit range. 1 false and 1 missed.
+- **F.** A real ticker that is also on the stop-word list is rejected after the sell verb. 1 missed.
+- **G.** The buy leg is joined with "and". 1 missed.
+- **H.** A futures root is dropped and the entry is booked as SPX. 1 false.
+
 ## Outcome
 
-The gate is not passed. The plan allowed one re-score, and that has been used. The parser was not tuned on the seed-8 sample, because that would overfit the gate.
+The gate is not passed after three blind rounds. Every fresh sample turns up phrasings that earlier samples did not contain. The fixes stop false entries, but the long tail of exit and entry wording keeps the missed and linked rates under the bar.
 
-Milestone 1 uses the parser only in paper replay books, and the attribution report shows any mis-parsed alert. Live trading on parsed alerts needs the gate to pass. That means fixing patterns A–D and running a fresh blind check on new days (seed 9).
+Milestone 1 uses the parser only in paper replay books, and the attribution report shows any mis-parsed alert. Live trading on parsed alerts needs the gate to pass. Whether to keep widening the grammar (rounds with new blind samples) or change the approach is the owner's decision.
