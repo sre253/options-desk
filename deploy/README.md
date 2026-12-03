@@ -184,3 +184,26 @@ or sends anything, and runs as its own service so it can't affect the trading bo
    ```
    If the login is ever lost the service exits with status 3 and stays stopped (no crash loop):
    repeat step 3, then `sudo systemctl start options-desk-channels`.
+
+## Books recorder (Schwab quotes, read only)
+
+`python -m desk.books.recorder` follows the alert channels in `data/channels.db`, watches the
+contracts the alerts name, and records Schwab quotes and settlements into `data/books.db`. It never
+trades. It needs `SCHWAB_APP_KEY` and `SCHWAB_APP_SECRET` in `/opt/options-desk/.env`.
+
+1. Log in to Schwab once, interactively (writes its own token file, separate from TradeWise's):
+   ```
+   cd /opt/options-desk
+   sudo -u optionsdesk venv/bin/python -m desk.books.schwab --login
+   ```
+2. Check it: `sudo -u optionsdesk venv/bin/python -m desk.books.schwab --check`
+3. Install and run:
+   ```
+   sudo cp /opt/options-desk/deploy/options-desk-books.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now options-desk-books
+   journalctl -u options-desk-books -f
+   ```
+4. Repeat step 1 weekly: the Schwab login lasts 7 days. When it lapses the service exits with
+   status 3 and stays stopped (no crash loop); re-login, then
+   `sudo systemctl start options-desk-books`. Exit 2 means the Schwab keys are missing.

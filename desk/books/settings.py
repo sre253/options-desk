@@ -11,6 +11,7 @@ class BooksSettings(BaseSettings):
     BOOKS_DB_PATH: str = "data/books.db"
     CHANNELS_DB_PATH: str = "data/channels.db"
     FOLLOW_CHANNEL: str = "OptionT1"
+    RC_CHANNEL: str = "-1001431432035"  # "" disables
     # Shares TradeWise's Schwab app (one app per individual) but keeps its own token file.
     SCHWAB_APP_KEY: str = ""
     SCHWAB_APP_SECRET: str = ""
