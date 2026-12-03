@@ -140,7 +140,7 @@ _POSITION = (rf"(?:(?:the|all|both|our|your|my|of|(?:today|tomorrow|yesterday)['
              rf"|{_SPREAD}|trades?\b|contracts?\b|each\b|it\b|them\b"
              rf"|remaining\b|rest\b|others?\b|here\b|at\s+(?:the\s+)?market\b)")
 _TRIGGER = re.compile(
-    r"\b(?:(?:take|taking|took)\s+(?:all\s+|full\s+|small\s+|partial\s+|some\s+|the\s+)?(?:\d{1,3}%\s+)?"
+    r"\b(?:(?:take|taking)\s+(?:all\s+|full\s+|small\s+|partial\s+|some\s+|the\s+)?(?:\d{1,3}%\s+)?"
     r"(?:gai+ns?|prof+i+ts?|loss(?:es)?)"
     r"|book(?:ing)?\s+(?:all\s+|small\s+|partial\s+|some\s+|the\s+)?(?:gai+ns?|prof+i+ts?)"
     r"|trim(?:ming)?\s+(?:another\s+)?(?:\d{1,3}%|all)"
@@ -149,6 +149,9 @@ _TRIGGER = re.compile(
     rf"|clos(?:e|ing)\s+(?:all|remaining|it|them|the\s+trade|positions?|at\s+break[\s-]*even"
     rf"|(?:the\s+)?(?:{_TICK}\s+)?(?:{_SIDEW}\s+)?\d{{3,5}}(?:\.\d)?\s*[cp]?\s*/)"
     r"|exit\s+(?:all|now|the\s+trade|positions?)"
+    # "took gains on SPX 7410/7425 bear calls": past tense counts only with a strike pair (R38)
+    rf"|took\s+(?:\w+\s+)?(?:gai+ns?|prof+i+ts?)\s+(?:on|with|from|in)\s+(?:the\s+)?"
+    rf"(?:{_TICK}\s+)?(?:{_SIDEW}\s+)?\d{{3,5}}(?:\.\d+)?\s*[cp]?\s*/"
     rf"|roll(?:ing)?\s+over(?=\s+(?:to\s+\w+(?:\s+\w+){{0,2}}\s+)?{_POSITION}))",
     re.I,
 )
@@ -341,72 +344,6 @@ def _entry(und, right, short, long_, seg, pre_text, flag_text) -> EntryAlert:
                       frozenset(flags))
 
 
-# B (narrow): "[take|adding more|add] <TICKER> <K1>/<K2> <bear calls|bull puts>" or
-# "<TICKER> <K1>/<K2><C|P>": no sell/buy verb, explicit side, and a credit phrase in the message
-_TEMPLATE = re.compile(
-    rf"(?:\b(?:take|adding\s+more|add)\s+)?\b({_TICK})\s+({_K})\s*([cp])?\s*/\s*({_K})"
-    rf"(?:\s*([cp])\b|\s+(bear\s+calls?|bull\s+puts?)\b)", re.I)
-_T_CREDIT = re.compile(
-    r"collect\s*(?:(?:around|about|approx(?:imately|\.)?|~)\s*)?\$?\s*(\d+(?:\.\d+)?)"
-    r"|\bcredit\s*:?\s*(?:of\s+)?\$?\s*(\d+(?:\.\d+)?)"
-    r"|\bfor\s+\$?(\d+(?:\.\d+)?)\s*(?:net\s+)?credit", re.I)
-_T_EXIT_VERB = re.compile(
-    r"\b(?:clos(?:e|es|ed|ing)|book(?:s|ed|ing)?|trim(?:s|med|ming)?|roll(?:s|ed|ing)?"
-    r"|t(?:ake|akes|aking|ook)\s+(?:\w+\s+){0,2}?(?:gai+ns?|prof+i+ts?))\b", re.I)
-_SELL_BUY = re.compile(r"\b(?:sell|buy)\b", re.I)
-# a remark about a position already held ("6900/6910 bear calls are 40% green") is not an entry
-_T_STATUS = re.compile(
-    r"\d\s*%|\b(?:green|red|up|down|hold(?:s|ing)?|held|gai+ns?|prof+i+ts?|loss(?:es)?|target"
-    r"|stop(?:ped)?|is|are|was|were)\b", re.I)
-_CLAUSE_END = re.compile(r"[!?;\n]|\.(?!\d)")      # not the point in "3.00"
-
-
-def _t_value(m: re.Match) -> float:
-    g = next(x for x in m.groups() if x is not None)
-    v = float(g)
-    return round(v if ("." in g and v < 50) else v / 100.0, 4)
-
-
-def _sentence(text: str, s: int, e: int) -> str:
-    a = max((x.end() for x in _CLAUSE_END.finditer(text, 0, s)), default=0)
-    b = _CLAUSE_END.search(text, e)
-    return text[a:b.start() if b else len(text)]
-
-
-def _template_entries(text: str, original: str) -> list[tuple[int, int, EntryAlert]]:
-    """Verbless entries; `text` has the sell/buy entries blanked, `original` is the message."""
-    if not _T_CREDIT.search(original):
-        return []
-    out = []
-    matches = list(_TEMPLATE.finditer(text))
-    for i, m in enumerate(matches):
-        tick, k1, c1, k2, c2, side = m.groups()
-        if not _is_ticker(tick) or (c1 and c2 and c1.upper() != c2.upper()):
-            continue
-        sentence = _sentence(original, m.start(), m.end())
-        if (_SELL_BUY.search(sentence) or _T_EXIT_VERB.search(sentence)
-                or _T_STATUS.search(sentence)):
-            continue
-        right = _right(side) if side else (c2 or c1).upper()
-        a, b = float(k1), float(k2)
-        short, long_ = (min(a, b), max(a, b)) if right == "C" else (max(a, b), min(a, b))
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        seg = text[m.end():end]
-        prev_m_end = matches[i - 1].end() if i else 0
-        pre_text = text[max(prev_m_end, m.start() - _PRE_LOOK):m.start()]
-        cm = (_T_CREDIT.search(sentence) or _T_CREDIT.search(seg)
-              or _T_CREDIT.search(original))
-        e = _entry(_norm_symbol(tick), right, short, long_, seg, pre_text, sentence)
-        credit = _t_value(cm)
-        flags = set(e.flags) - {"credit_implausible"}
-        if not _plausible(credit, abs(long_ - short)):
-            credit = None
-            flags.add("credit_implausible")
-        out.append((m.start(), m.end(), EntryAlert(e.underlying, e.right, e.short, e.long,
-                                                   e.expiry_rule, credit, frozenset(flags))))
-    return out
-
-
 def _tickers(tlist: str) -> list[str]:
     toks = _SEP_RX.split(tlist)
     return [_norm_symbol(t) for t in toks if t and _is_ticker(t)]
@@ -571,9 +508,6 @@ def parse(text: str) -> list[EntryAlert | ExitAlert]:
     found: list[tuple[int, EntryAlert | ExitAlert]] = []
     chars = list(text)
     for s, e, a in _entries(text):
-        found.append((s, a))
-        chars[s:e] = " " * (e - s)
-    for s, e, a in _template_entries("".join(chars), text):
         found.append((s, a))
         chars[s:e] = " " * (e - s)
     found.extend(_exits("".join(chars)))

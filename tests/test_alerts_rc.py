@@ -622,34 +622,23 @@ def test_pattern_a_headline_caps_cannot_hijack():
     assert _e(parse("HIGH RISK Bull puts Sell 6900P / Buy 6890P, collect $300"))[0] == "SPX"
 
 
-def test_pattern_b_template_entry_with_credit():
-    assert _e(parse("Take SPX 7410/7425 bear calls, collect $300")) == (
-        "SPX", 7410.0, 7425.0, "C", "today", 3.00)
-    # bull puts: the sold strike is the higher one, whichever order they are written in
-    assert _e(parse("Adding more QQQ 588/590 bull puts for 0.60 credit")) == (
-        "QQQ", 590.0, 588.0, "P", "today", 0.60)
-    assert _e(parse("SPX 7425/7410C credit 3.00 for Friday")) == (
-        "SPX", 7410.0, 7425.0, "C", "friday", 3.00)
-    assert _e(parse("add SPX 6800/6790P here. We collect $250")) == (
-        "SPX", 6800.0, 6790.0, "P", "today", 2.50)
+def test_r36_verbless_strike_mentions_are_never_entries():
+    for t in ("We have SPX 6900/6910 bear calls from yesterday, credit 3.00",
+              "Recap: SPX 7410/7425 bear calls, credit 3.00, now 0.40",
+              "Watching SPX 7410/7425 bear calls for 3.00 credit"):
+        assert not [x for x in parse(t) if isinstance(x, EntryAlert)], t
+    r = parse("Still in SPX 6900/6910 bear calls. Sell SPX 7000C / Buy 7010C collect $300")
+    assert [(e.short, e.long) for e in r if isinstance(e, EntryAlert)] == [(7000.0, 7010.0)]
 
 
-def test_pattern_b_negatives():
-    # an exit verb governs the clause: exit, not entry
+def test_r36_former_template_inputs_time_bounded():
+    for text in ("credit 3 " + "B 1/2C " * 600, "SPX 1/2C " * 440 + "green credit 3"):
+        assert _slowest(text) < 0.05, text[:20]
+
+
+def test_r38_took_only_in_strikes_scope():
     assert parse("took gains on SPX 7410/7425 bear calls") == [X("strikes", "SPX", "C", 7410.0, 7425.0)]
-    r = parse("Took gains on SPX 7410/7425 bear calls, we collect $300 next time")
-    assert not [a for a in r if isinstance(a, EntryAlert)]
-    assert parse("Close SPX 7410/7425 bear calls, collect $300 later") == [
-        X("strikes", "SPX", "C", 7410.0, 7425.0)]
-    # no credit phrase in the message: no entry
-    assert parse("Take SPX 7410/7425 bear calls") == []
-    # no explicit side: no entry
-    assert parse("Take SPX 7410/7425, collect $300") == []
-    # a remark about a held position is not an entry, even with a credit elsewhere
-    r = parse("SPX 6900/6910 bear calls are 40% green. Next: Sell 6950C / Buy 6960C collect $300")
-    assert [(e.short, e.long) for e in r if isinstance(e, EntryAlert)] == [(6950.0, 6960.0)]
-    # a sell/buy entry is not read twice
-    assert len(parse("SPX 7410/7425 bear calls: Sell 7410C / Buy 7425C, collect $300")) == 1
+    assert parse("We took gains yesterday, nice") == []
 
 
 def test_pattern_d_close_with_ticker_and_side_before_pair():
@@ -666,7 +655,6 @@ def test_pattern_e_doubled_letters_in_gains_and_profits():
 
 def test_new_patterns_time_bounded():
     cases = [
-        "Take SPX 7410/7425 bear calls, " * 130 + "collect $300",
         "SPX Bear calls: " * 250 + "Sell 7400C / Buy 7410C, collect $300",
         "Close SPX bear calls " * 190 + "7410/7425",
         "gaiiiiiiiins " * 300 + "take gaiiiiiiins",
