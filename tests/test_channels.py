@@ -123,3 +123,82 @@ def test_run_without_login_exits_instead_of_prompting():
     s = ChannelSettings(_env_file=None, TELEGRAM_CHANNELS=["x"])
     assert asyncio.run(channels.run(s, listen=True, client=c)) == channels.NOT_LOGGED_IN
     assert c.calls == ["connect", "disconnect"]
+
+
+def _events(store):
+    return [dict(r) for r in store.conn.execute("select * from channel_events order by id")]
+
+
+def test_save_new_writes_event(tmp_path):
+    s = ChannelStore(str(tmp_path / "c.db"))
+    ts = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+    assert s.save("ch", 7, ts, "hi") is True
+    ev = _events(s)
+    assert len(ev) == 1
+    assert (ev[0]["channel"], ev[0]["message_id"], ev[0]["kind"], ev[0]["text"]) == ("ch", 7, "new", "hi")
+    assert ev[0]["posted_at"] == ts.isoformat()
+    assert s.save("ch", 7, ts, "hi") is False
+    assert len(_events(s)) == 1
+
+
+def test_edit_is_separate_event(tmp_path):
+    s = ChannelStore(str(tmp_path / "c.db"))
+    ts = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+    s.save("ch", 7, ts, "orig")
+    a = s.save_event("ch", 7, "edit", ts, "v2", read_at="2026-12-01T15:01:00+00:00")
+    b = s.save_event("ch", 7, "edit", ts, "v3")
+    assert b > a
+    ev = _events(s)
+    assert [e["kind"] for e in ev] == ["new", "edit", "edit"]
+    assert ev[1]["read_at"] == "2026-12-01T15:01:00+00:00"
+    assert ev[2]["read_at"]  # defaulted to now
+    assert [r["text"] for r in s.all()] == ["orig"]
+
+
+def test_delete_event(tmp_path):
+    s = ChannelStore(str(tmp_path / "c.db"))
+    ts = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+    s.save_event("ch", 7, "delete", ts, "")
+    ev = _events(s)
+    assert (ev[0]["kind"], ev[0]["text"]) == ("delete", "")
+
+
+def test_event_kind_is_constrained(tmp_path):
+    import sqlite3
+    s = ChannelStore(str(tmp_path / "c.db"))
+    with pytest.raises(sqlite3.IntegrityError):
+        s.save_event("ch", 7, "bogus", datetime(2026, 12, 1, tzinfo=UTC), "")
+
+
+def test_store_opens_old_schema_db(tmp_path):
+    import sqlite3
+    p = str(tmp_path / "old.db")
+    old = sqlite3.connect(p)
+    old.executescript(
+        "create table channel_alerts (id integer primary key autoincrement,"
+        " channel text not null, message_id integer not null, ts text not null,"
+        " text text not null, read_at text not null, unique (channel, message_id));"
+        "insert into channel_alerts (channel, message_id, ts, text, read_at)"
+        " values ('ch', 1, '2026-12-01T15:00:00+00:00', 'old', 'x');")
+    old.commit()
+    old.close()
+    s = ChannelStore(p)
+    assert s.save("ch", 2, datetime(2026, 12, 1, 16, 0, tzinfo=UTC), "new") is True
+    assert [r["text"] for r in s.all()] == ["old", "new"]
+    assert [(e["message_id"], e["kind"]) for e in _events(s)] == [(2, "new")]
+
+
+def test_edit_and_delete_handlers(tmp_path):
+    s = ChannelStore(str(tmp_path / "c.db"))
+    chans = {1234567890: "@alpha"}
+    posted = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+    edit = NS(id=7, chat_id=-1001234567890, date=posted, raw_text="v2")
+    asyncio.run(channels.handle_edit(s, chans, edit))
+    asyncio.run(channels.handle_edit(s, chans, NS(id=8, chat_id=-1001234567890, date=posted, raw_text="  ")))
+    asyncio.run(channels.handle_delete(s, chans, NS(chat_id=-1001234567890, deleted_ids=[7, 9])))
+    asyncio.run(channels.handle_delete(s, chans, NS(chat_id=None, deleted_ids=[1])))
+    asyncio.run(channels.handle_delete(s, chans, NS(chat_id=-1009999999999, deleted_ids=[2])))
+    ev = _events(s)
+    assert [(e["channel"], e["message_id"], e["kind"], e["text"]) for e in ev] == [
+        ("@alpha", 7, "edit", "v2"), ("@alpha", 7, "delete", ""), ("@alpha", 9, "delete", "")]
+    assert ev[0]["posted_at"] == posted.isoformat()

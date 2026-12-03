@@ -28,6 +28,12 @@ create table if not exists channel_alerts (
     channel text not null, message_id integer not null, ts text not null, text text not null,
     read_at text not null, unique (channel, message_id)
 );
+create table if not exists channel_events (
+    id integer primary key autoincrement,
+    channel text not null, message_id integer not null,
+    kind text not null check (kind in ('new', 'edit', 'delete')),
+    posted_at text not null, text text not null, read_at text not null
+);
 """
 
 
@@ -83,13 +89,31 @@ class ChannelStore:
 
     def save(self, channel: str, message_id: int, ts: datetime, text: str) -> bool:
         """True if new; a message already stored (same channel and id) is left alone."""
-        cur = self.conn.execute(
-            "insert or ignore into channel_alerts (channel, message_id, ts, text, read_at)"
-            " values (?, ?, ?, ?, ?)",
-            (channel, message_id, _utc(ts).isoformat(), text,
-             datetime.now(timezone.utc).isoformat()))
-        self.conn.commit()
-        return cur.rowcount == 1
+        read_at = datetime.now(timezone.utc).isoformat()
+        with self.conn:  # one transaction: the alert and its 'new' event land together
+            cur = self.conn.execute(
+                "insert or ignore into channel_alerts (channel, message_id, ts, text, read_at)"
+                " values (?, ?, ?, ?, ?)",
+                (channel, message_id, _utc(ts).isoformat(), text, read_at))
+            inserted = cur.rowcount == 1
+            if inserted:
+                self.conn.execute(
+                    "insert into channel_events (channel, message_id, kind, posted_at, text, read_at)"
+                    " values (?, ?, 'new', ?, ?, ?)",
+                    (channel, message_id, _utc(ts).isoformat(), text, read_at))
+        return inserted
+
+    def save_event(self, channel: str, message_id: int, kind: str, posted_at: datetime,
+                   text: str, *, read_at: str | None = None) -> int:
+        """Append a new/edit/delete event (always inserts; every edit is its own row).
+        posted_at is the message's original post time. Returns the new row id."""
+        with self.conn:
+            cur = self.conn.execute(
+                "insert into channel_events (channel, message_id, kind, posted_at, text, read_at)"
+                " values (?, ?, ?, ?, ?, ?)",
+                (channel, message_id, kind, _utc(posted_at).isoformat(), text,
+                 read_at or datetime.now(timezone.utc).isoformat()))
+        return cur.lastrowid
 
     def all(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute(
@@ -116,6 +140,34 @@ async def read_since(client, channels: dict[int, str], start: datetime, store: C
             new += store.save(name, m.id, m.date, m.raw_text)
             out(format_alert(name, m.date, m.raw_text))
     return new
+
+
+async def handle_edit(store: ChannelStore, channels: dict[int, str], event) -> None:
+    """Record an edited message as an 'edit' event with its new text and original post date."""
+    from telethon import utils
+    text = event.raw_text or ""
+    if not text.strip():
+        return
+    # Same channel value the NewMessage handler passes to save().
+    name = channels.get(utils.resolve_id(event.chat_id)[0], str(event.chat_id))
+    store.save_event(name, event.id, "edit", event.date, text)
+
+
+async def handle_delete(store: ChannelStore, channels: dict[int, str], event) -> None:
+    """Record one 'delete' event per deleted id; skip chats that aren't a subscribed channel."""
+    from telethon import utils
+    chat_id = getattr(event, "chat_id", None)
+    name = channels.get(utils.resolve_id(chat_id)[0]) if chat_id is not None else None
+    if name is None:
+        log.debug("ignoring deletion of %s in unresolved chat %s", event.deleted_ids, chat_id)
+        return
+    now = datetime.now(timezone.utc)
+    for mid in event.deleted_ids:
+        # Deletions carry no post date: use the stored alert's, else the time we saw the delete.
+        row = store.conn.execute(
+            "select ts from channel_alerts where channel = ? and message_id = ?",
+            (name, mid)).fetchone()
+        store.save_event(name, mid, "delete", datetime.fromisoformat(row["ts"]) if row else now, "")
 
 
 NOT_LOGGED_IN = 3  # exit code; the systemd unit doesn't restart on it
@@ -173,6 +225,14 @@ async def run(settings, *, auth=False, hours=None, listen=False, client=None) ->
                 name = channels.get(utils.resolve_id(event.chat_id)[0], str(event.chat_id))
                 store.save(name, event.id, event.date, text)
                 print(format_alert(name, event.date, text), flush=True)
+
+            @client.on(events.MessageEdited(chats=list(entities.values())))
+            async def _on_edit(event):
+                await handle_edit(store, channels, event)
+
+            @client.on(events.MessageDeleted(chats=list(entities.values())))
+            async def _on_delete(event):
+                await handle_delete(store, channels, event)
 
             log.info("listening on %d channel(s); Ctrl-C to stop", len(channels))
             await client.run_until_disconnected()
