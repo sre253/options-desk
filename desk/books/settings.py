@@ -20,7 +20,7 @@ class BooksSettings(BaseSettings):
     ALPACA_API_KEY: str = ""
     ALPACA_API_SECRET: str = ""
     ALPACA_DATA_URL: str = "https://data.alpaca.markets"
-    QUOTE_POLL_SECONDS: float = 5.0
+    QUOTE_POLL_SECONDS: float = 3.0
     SCHWAB_MAX_REQ_PER_MIN: int = 60
 
     @classmethod

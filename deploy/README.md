@@ -205,5 +205,5 @@ trades. It needs `SCHWAB_APP_KEY` and `SCHWAB_APP_SECRET` in `/opt/options-desk/
    journalctl -u options-desk-books -f
    ```
 4. Repeat step 1 weekly: the Schwab login lasts 7 days. When it lapses the service exits with
-   status 3 and stays stopped (no crash loop); re-login, then
+   status 3 (also if the token lapses while running) and stays stopped (no crash loop); re-login, then
    `sudo systemctl start options-desk-books`. Exit 2 means the Schwab keys are missing.

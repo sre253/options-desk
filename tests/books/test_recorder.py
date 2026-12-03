@@ -1,4 +1,5 @@
-from datetime import date, datetime, timezone
+import pytest
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from desk.books.model import Quote
@@ -19,11 +20,12 @@ def et(y, m, d, hh, mm, ss=0):
 class FakeSchwab:
     def __init__(self, result="echo"):
         self.calls, self.result, self.last_error = [], result, "Boom"
+        self.ts = datetime(2026, 12, 4, 21, 15, tzinfo=timezone.utc)
 
     def quotes(self, symbols):
         self.calls.append(list(symbols))
         if self.result == "echo":
-            return {s: Quote(s, datetime(2026, 12, 4, 21, 15, tzinfo=timezone.utc),
+            return {s: Quote(s, self.ts,
                              1.0, 1.2, 7450.0) for s in symbols}
         return self.result
 
@@ -112,7 +114,8 @@ def test_settlement_at_1615(tmp_path):
 
 
 def test_early_close_settlement_time(tmp_path):
-    rec, ch, store, _ = make(tmp_path)
+    rec, ch, store, sc = make(tmp_path)
+    sc.ts = et(2026, 12, 24, 13, 10)
     ch.save_event("OptionT1", 1, "new", et(2026, 12, 23, 10, 0),
                   "Sell SPX 7400C n Buy 7415C n collect $750 for 12/24")
     rec.tick(et(2026, 12, 24, 12, 59))
@@ -142,7 +145,7 @@ def test_schwab_down_records_gap(tmp_path):
         rec.tick(et(2026, 12, 3, 10, 0, 5))
         assert store.conn.execute("select count(*) from quotes").fetchone()[0] == 0
         gaps = store.events("quote_gap")
-        assert len(gaps) == 1 and gaps[0]["detail"] == "Boom"
+        assert len(gaps) == 1 and gaps[0]["detail"] == "Boom count=1"
 
 
 def test_main_exit_codes(tmp_path):
@@ -150,3 +153,105 @@ def test_main_exit_codes(tmp_path):
     base = dict(_env_file=None, SCHWAB_TOKEN_PATH=str(tmp_path / "tok.json"))
     assert main(settings=BooksSettings(**base)) == 2
     assert main(settings=BooksSettings(SCHWAB_APP_KEY="k", SCHWAB_APP_SECRET="s", **base)) == 3
+
+
+def test_gap_throttled_and_recovery(tmp_path):
+    sc = FakeSchwab(None)
+    rec, ch, store, _ = make(tmp_path, schwab=sc)
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0), TEXT)
+    for i in range(0, 130, 5):
+        rec.tick(et(2026, 12, 3, 10, 0, 0) + timedelta(seconds=i))
+    gaps = store.events("quote_gap")
+    assert len(gaps) == 3 and gaps[1]["detail"].endswith("count=13")
+    sc.result = "echo"
+    rec.tick(et(2026, 12, 3, 10, 3))
+    assert len(store.events("quote_ok")) == 1
+
+
+def test_poll_error_label(tmp_path):
+    class Boom(FakeSchwab):
+        def quotes(self, symbols):
+            raise RuntimeError("x")
+    rec, ch, store, _ = make(tmp_path, schwab=Boom())
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0), TEXT)
+    rec.tick(et(2026, 12, 3, 10, 0, 5))
+    assert len(store.events("poll_error")) == 1 and not store.events("alert_error")
+
+
+def test_settlement_kinds(tmp_path):
+    rec, ch, store, _ = make(tmp_path)
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0),
+                  "Sell SPY 600C n Buy 601C n collect $50 for 12/4")
+    rec.tick(et(2026, 12, 4, 16, 0, 5))
+    assert [tuple(r) for r in store.conn.execute("select underlying, kind from settlements")] \
+        == [("SPY", "close")]
+
+
+def test_restart_after_window_still_settles(tmp_path):
+    rec, ch, store, sc = make(tmp_path)
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0), TEXT)
+    rec.tick(et(2026, 12, 4, 16, 30))
+    assert sc.calls == [["$SPX"]]
+    assert store.conn.execute("select value from settlements").fetchone()[0] == 7450.0
+    assert len(store.events("settlement")) == 1
+    rec.tick(et(2026, 12, 4, 16, 31))
+    assert len(sc.calls) == 1
+
+
+def test_stale_quote_not_used_and_missed_once(tmp_path):
+    class Stale(FakeSchwab):
+        def quotes(self, symbols):
+            self.calls.append(list(symbols))
+            return {s: Quote(s, et(2026, 12, 4, 15, 59), 1, 1, 7000.0) for s in symbols}
+    rec, ch, store, sc = make(tmp_path, schwab=Stale())
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 3, 10, 0), TEXT)
+    rec.tick(et(2026, 12, 4, 16, 15, 5))
+    rec.tick(et(2026, 12, 4, 16, 30))
+    assert store.conn.execute("select count(*) from settlements").fetchone()[0] == 0
+    assert not store.events("settlement_missed")
+    rec.tick(et(2026, 12, 4, 17, 0, 1))
+    rec.tick(et(2026, 12, 4, 17, 1))
+    assert len(store.events("settlement_missed")) == 1
+
+
+def test_main_exits_3_when_login_lapses(tmp_path):
+    from desk.books.recorder import main
+    tok = tmp_path / "tok.json"
+    tok.write_text("{}")
+    s = BooksSettings(_env_file=None, SCHWAB_APP_KEY="k", SCHWAB_APP_SECRET="s",
+                      SCHWAB_TOKEN_PATH=str(tok), BOOKS_DB_PATH=str(tmp_path / "b.db"),
+                      CHANNELS_DB_PATH=str(tmp_path / "c.db"))
+    sc = FakeSchwab(None)
+    sc.last_error = "RefreshExpired"
+    assert main(settings=s, schwab=sc, sleep=lambda x: None) == 3
+    sc.last_error = None
+    sc.token_expires_at = lambda: datetime(2020, 1, 1, tzinfo=timezone.utc)
+    assert main(settings=s, schwab=sc, sleep=lambda x: None) == 3
+
+
+def test_main_sleep_is_drift_free(tmp_path):
+    from desk.books.recorder import main
+    tok = tmp_path / "tok.json"
+    tok.write_text("{}")
+    s = BooksSettings(_env_file=None, SCHWAB_APP_KEY="k", SCHWAB_APP_SECRET="s",
+                      SCHWAB_TOKEN_PATH=str(tok), BOOKS_DB_PATH=str(tmp_path / "b.db"),
+                      CHANNELS_DB_PATH=str(tmp_path / "c.db"))
+    t = iter([100.0, 100.8, 200.0, 205.0])  # tick took 0.8 s, then 5 s (> interval)
+    sleeps = []
+
+    def sleep(x):
+        sleeps.append(x)
+        if len(sleeps) == 2:
+            raise KeyboardInterrupt
+
+    import desk.books.recorder as R
+    orig = R.in_quote_window
+    R.in_quote_window = lambda now: True
+    try:
+        try:
+            main(settings=s, schwab=FakeSchwab(), sleep=sleep, mono=lambda: next(t))
+        except KeyboardInterrupt:
+            pass
+    finally:
+        R.in_quote_window = orig
+    assert sleeps == [pytest.approx(2.2), 0.0]

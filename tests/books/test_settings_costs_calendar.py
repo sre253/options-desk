@@ -15,7 +15,7 @@ def test_settings_defaults(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     s = BooksSettings(_env_file=None)
     assert s.BOOKS_DB_PATH == "data/books.db"
-    assert s.QUOTE_POLL_SECONDS == 5.0
+    assert s.QUOTE_POLL_SECONDS == 3.0
 
 
 def test_commission_spxw_two_legs():

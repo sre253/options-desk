@@ -66,6 +66,11 @@ class BooksStore:
             "select distinct underlying from watch where expiry >= ? order by underlying",
             (now.isoformat(),))]
 
+    def expiring_underlyings(self, day: date) -> list[str]:
+        return [r["underlying"] for r in self.conn.execute(
+            "select distinct underlying from watch where expiry = ? order by underlying",
+            (day.isoformat(),))]
+
     def has_settlement(self, underlying: str, day: date) -> bool:
         return self.conn.execute("select 1 from settlements where underlying=? and day=?",
                                  (underlying, day.isoformat())).fetchone() is not None

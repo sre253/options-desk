@@ -62,6 +62,7 @@ class Recorder:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.channels = [c for c in (settings.FOLLOW_CHANNEL, settings.RC_CHANNEL) if c]
         self.channels = list(dict.fromkeys(self.channels))
+        self._gap_count, self._gap_logged = 0, None
 
     def tick(self, now: datetime) -> None:
         for step in (self._read_alerts, self._poll):
@@ -70,7 +71,8 @@ class Recorder:
             except Exception as e:  # the recorder must never stop
                 log.error("recorder step %s failed: %s", step.__name__, type(e).__name__)
                 try:
-                    self.store.add_event(now, "alert_error", f"{step.__name__} {type(e).__name__}")
+                    kind = "alert_error" if step == self._read_alerts else "poll_error"
+                    self.store.add_event(now, kind, f"{step.__name__} {type(e).__name__}")
                 except Exception:
                     pass
 
@@ -123,28 +125,78 @@ class Recorder:
 
     # --- quotes and settlements ---------------------------------------------------------
     def _poll(self, now: datetime) -> None:
-        if not in_quote_window(now):
+        local = now.astimezone(ET)
+        today = local.date()
+        if in_quote_window(now):
+            unders = self.store.active_underlyings(today)
+            if not unders:
+                return
+            symbols = self.store.active_watch(today) + [underlying_symbol(u) for u in unders]
+            got = self.schwab.quotes(symbols)
+            self._track_gap(now, got)
+            if got:
+                self.store.add_quotes(list(got.values()), "schwab")
+                self._settle(now, today, got)
+        elif is_session(today) and local <= self._cutoff(today):
+            self._retry_settlements(now, today)
+        elif is_session(today):
+            self._mark_missed(now, today)
+
+    def _cutoff(self, day: date) -> datetime:
+        return _at(day, _close_time(day), 60)
+
+    def _track_gap(self, now: datetime, got) -> None:
+        if got:
+            if self._gap_count:
+                self.store.add_event(now, "quote_ok", f"recovered after {self._gap_count} failed polls")
+            self._gap_count, self._gap_logged = 0, None
             return
-        today = now.astimezone(ET).date()
-        unders = self.store.active_underlyings(today)
-        if not unders:
-            return
-        symbols = self.store.active_watch(today) + [underlying_symbol(u) for u in unders]
-        got = self.schwab.quotes(symbols)
-        if not got:
-            self.store.add_event(now, "quote_gap", getattr(self.schwab, "last_error", None))
-            return
-        self.store.add_quotes(list(got.values()), "schwab")
-        for u in unders:
+        self._gap_count += 1
+        if self._gap_logged is None or now - self._gap_logged >= timedelta(seconds=60):
+            err = getattr(self.schwab, "last_error", None)
+            self.store.add_event(now, "quote_gap", f"{err} count={self._gap_count}")
+            self._gap_logged = now
+
+    def _settle(self, now: datetime, today: date, got: dict) -> None:
+        local = now.astimezone(ET)
+        for u in self.store.expiring_underlyings(today):
             q = got.get(underlying_symbol(u))
             if (q is None or q.last is None or self.store.has_settlement(u, today)
-                    or now.astimezone(ET) < settle_time(u, today)):
-                continue
-            if self.store.add_settlement(u, today, q.last, "pm_close"):
+                    or local < settle_time(u, today)
+                    or q.ts.astimezone(ET) < _at(today, _close_time(today))):
+                continue  # a quote stamped before the official close is not a settlement
+            kind = "pm_close" if u in INDEXES else "close"
+            if self.store.add_settlement(u, today, q.last, kind):
                 self.store.add_event(now, "settlement", f"{u} {today} {q.last}")
 
+    def _pending(self, today: date) -> list[str]:
+        return [u for u in self.store.expiring_underlyings(today)
+                if not self.store.has_settlement(u, today)]
 
-def main(argv=None, settings=None, schwab=None, sleep=_time.sleep) -> int:
+    def _retry_settlements(self, now: datetime, today: date) -> None:
+        pending = self._pending(today)
+        if not pending or now.astimezone(ET) < settle_time("SPX", today):
+            return
+        got = self.schwab.quotes([underlying_symbol(u) for u in pending])
+        if got:
+            self._settle(now, today, got)
+
+    def _mark_missed(self, now: datetime, today: date) -> None:
+        done = {e["detail"] for e in self.store.events("settlement_missed")}
+        for u in self._pending(today):
+            if f"{u} {today}" not in done:
+                self.store.add_event(now, "settlement_missed", f"{u} {today}")
+
+
+def _lapsed(schwab, now: datetime) -> bool:
+    if getattr(schwab, "last_error", None) == "RefreshExpired":
+        return True
+    f = getattr(schwab, "token_expires_at", None)
+    exp = f() if f else None
+    return exp is not None and exp < now
+
+
+def main(argv=None, settings=None, schwab=None, sleep=_time.sleep, mono=_time.monotonic) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     s = settings or BooksSettings()
     if not (s.SCHWAB_APP_KEY and s.SCHWAB_APP_SECRET):
@@ -153,15 +205,24 @@ def main(argv=None, settings=None, schwab=None, sleep=_time.sleep) -> int:
     if not Path(s.SCHWAB_TOKEN_PATH).exists():
         print("No Schwab token: run `python -m desk.books.schwab --login` first", file=sys.stderr)
         return 3
-    rec = Recorder(s, BooksStore(s.BOOKS_DB_PATH), s.CHANNELS_DB_PATH,
-                   schwab or SchwabData(s))
+    sc = schwab or SchwabData(s)
+    rec = Recorder(s, BooksStore(s.BOOKS_DB_PATH), s.CHANNELS_DB_PATH, sc)
     while True:
+        started = mono()
         now = rec.clock()
         try:
             rec.tick(now)
         except Exception as e:
             log.error("tick failed: %s", type(e).__name__)
-        sleep(s.QUOTE_POLL_SECONDS if in_quote_window(now) else OUTSIDE_SLEEP_S)
+        try:
+            if _lapsed(sc, now):
+                print("Schwab login has lapsed: run `python -m desk.books.schwab --login`, then "
+                      "`systemctl start options-desk-books`", file=sys.stderr)
+                return 3
+        except Exception as e:
+            log.error("token check failed: %s", type(e).__name__)
+        interval = s.QUOTE_POLL_SECONDS if in_quote_window(now) else OUTSIDE_SLEEP_S
+        sleep(max(0.0, interval - (mono() - started)))
 
 
 if __name__ == "__main__":
