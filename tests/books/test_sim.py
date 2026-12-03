@@ -216,3 +216,62 @@ def test_deadline_early_close_day():
 def test_deadline_accepts_utc_input():
     r = datetime(2026, 12, 3, 17, 0, tzinfo=UTC)  # 12:00 ET
     assert entry_deadline(r) == datetime(2026, 12, 3, 12, 10, tzinfo=ET)
+
+
+def _after_hours_order(created_et):
+    created = created_et.astimezone(UTC)
+    return order(0.80, created=created, deadline=entry_deadline(created))
+
+
+def test_after_close_quote_1606_et_does_not_fill():
+    o = _after_hours_order(datetime(2026, 12, 3, 16, 5, tzinfo=ET))
+    now = datetime(2026, 12, 3, 16, 6, tzinfo=ET)
+    assert try_fill(o, now, {"S": q("S", 0.80, 1.20, now)}, f=0) is None
+
+
+def test_gth_quote_2030_et_does_not_fill():
+    o = _after_hours_order(datetime(2026, 12, 3, 16, 5, tzinfo=ET))
+    now = datetime(2026, 12, 3, 20, 30, tzinfo=ET)
+    assert try_fill(o, now, {"S": q("S", 0.80, 1.20, now)}, f=0) is None
+
+
+def test_next_session_open_quote_fills():
+    o = _after_hours_order(datetime(2026, 12, 3, 16, 5, tzinfo=ET))
+    now = datetime(2026, 12, 4, 9, 30, 3, tzinfo=ET)
+    assert try_fill(o, now, {"S": q("S", 0.80, 1.20, now)}, f=0) == 0.80
+
+
+def test_close_order_after_close_does_not_fill():
+    created = datetime(2026, 12, 3, 15, 59, 50, tzinfo=ET).astimezone(UTC)
+    o = order(1.20, is_credit=False, legs=[Leg("S", "buy")], created=created,
+              deadline=created + timedelta(hours=1), purpose="close")
+    now = datetime(2026, 12, 3, 16, 1, tzinfo=ET)
+    assert try_fill(o, now, {"S": q("S", 0.80, 1.20, now)}, f=0) is None
+
+
+def test_early_close_day_blocks_fill_after_1300():
+    created = datetime(2026, 12, 24, 12, 59, tzinfo=ET).astimezone(UTC)
+    o = order(0.80, created=created, deadline=created + timedelta(hours=1))
+    now = datetime(2026, 12, 24, 13, 1, tzinfo=ET)
+    assert try_fill(o, now, {"S": q("S", 0.80, 1.20, now)}, f=0) is None
+
+
+def test_f_out_of_range_raises():
+    for bad in (-0.1, 1.1):
+        with pytest.raises(ValueError):
+            executable_credit(0.8, 1.2, bad)
+        with pytest.raises(ValueError):
+            executable_debit(0.8, 1.2, bad)
+        now = T0 + timedelta(seconds=3)
+        with pytest.raises(ValueError):
+            try_fill(order(0.8), now, {"S": q("S", 0.8, 1.2, now)}, f=bad)
+
+
+def test_crossed_combo_does_not_fill():
+    now = T0 + timedelta(seconds=3)
+    assert try_fill(order(0.5), now, {"S": q("S", 1.20, 0.80, now)}, f=0.5) is None
+
+
+def test_entry_deadline_naive_raises():
+    with pytest.raises(ValueError):
+        entry_deadline(datetime(2026, 12, 3, 12, 0))

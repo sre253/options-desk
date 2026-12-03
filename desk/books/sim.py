@@ -54,18 +54,39 @@ def combo_quote(legs: list[Leg], quotes: dict[str, Quote],
     return bid, ask
 
 
+def _check_f(f: float) -> None:
+    if not 0 <= f <= 1:
+        raise ValueError(f"improvement fraction must be in [0, 1], got {f}")
+
+
+def is_regular_hours(ts: datetime, sessions: Callable = is_session) -> bool:
+    """True if ts falls in 09:30 to 16:00 ET (early close honoured) on a session day."""
+    if ts.tzinfo is None:
+        raise ValueError("timestamp must be timezone-aware")
+    local = ts.astimezone(ET)
+    day = local.date()
+    if not sessions(day):
+        return False
+    close = early_close(day) or CLOSE
+    return OPEN <= local.timetz().replace(tzinfo=None) < close
+
+
 def executable_credit(bid: float, ask: float, f: float = 0.5) -> float:
+    _check_f(f)
     return bid + f * (ask - bid)
 
 
 def executable_debit(bid: float, ask: float, f: float = 0.5) -> float:
+    _check_f(f)
     return ask - f * (ask - bid)
 
 
 def try_fill(order: Order, now: datetime, quotes: dict[str, Quote],
-             delay_s: float = 2.0, max_age_s: float = 5.0, f: float = 0.5) -> float | None:
+             delay_s: float = 2.0, max_age_s: float = 5.0, f: float = 0.5,
+             sessions: Callable = is_session) -> float | None:
     """Fill price (the limit) or None. `quotes` holds the latest quote per symbol at or before now."""
-    if now > order.deadline:
+    _check_f(f)
+    if now > order.deadline or not is_regular_hours(now, sessions):
         return None
     earliest = order.created_at + timedelta(seconds=delay_s)
     if now < earliest:
@@ -80,6 +101,8 @@ def try_fill(order: Order, now: datetime, quotes: dict[str, Quote],
     if cq is None:
         return None
     bid, ask = cq
+    if ask < bid:
+        return None
     if order.is_credit:
         ok = executable_credit(bid, ask, f) >= order.limit - EPS
     else:
@@ -105,15 +128,14 @@ def mark_to_close(legs: list[Leg], quotes: dict[str, Quote], now: datetime,
 def entry_deadline(received_at: datetime, sessions: Callable = is_session,
                    minutes: int = 10) -> datetime:
     """received_at + minutes during regular hours, else next regular open + minutes."""
+    if received_at.tzinfo is None:
+        raise ValueError("received_at must be timezone-aware")
     local = received_at.astimezone(ET)
     day = local.date()
-    if sessions(day):
-        close = early_close(day) or CLOSE
-        t = local.timetz().replace(tzinfo=None)
-        if OPEN <= t < close:
-            return local + timedelta(minutes=minutes)
-        if t < OPEN:
-            return datetime.combine(day, OPEN, tzinfo=ET) + timedelta(minutes=minutes)
+    if is_regular_hours(local, sessions):
+        return local + timedelta(minutes=minutes)
+    if sessions(day) and local.timetz().replace(tzinfo=None) < OPEN:
+        return datetime.combine(day, OPEN, tzinfo=ET) + timedelta(minutes=minutes)
     nxt = day
     while True:
         nxt = next_session(nxt)
