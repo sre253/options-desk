@@ -118,7 +118,10 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
     """Duplicates and channel-level exit links, computed once for every book."""
     seen, dups, links = set(), set(), {}
     open_refs: list[OpenRef] = []
-    close_at, prev_settle = close_time(inp.day), settlement_time(prev_session(inp.day))
+    prev = prev_session(inp.day)
+    close_at, prev_close, prev_settle = close_time(inp.day), close_time(prev), settlement_time(prev)
+    owners: dict[AlertKey, str | None] = {}     # entry key -> None (this day) or the owner code
+    skipped: dict = {}
     for ev in events:
         if ev.kind != "new":
             continue
@@ -131,8 +134,8 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
             if isinstance(a, EntryAlert):
                 key = alert_key(ev.channel, ev.message_id, ev.id, n)
                 n += 1
-                if ev.read_at >= close_at:      # the next session owns it: never opened here
-                    continue
+                owners[key] = ("entry_next_session" if ev.read_at >= close_at else
+                               "entry_prev_session" if ev.read_at < prev_close else None)
                 try:
                     expiry = resolve_alert_expiry(a.expiry_rule, ev.posted_at, ev.read_at)
                 except ValueError:
@@ -140,19 +143,24 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
                 open_refs.append(OpenRef(key, a.underlying, a.right, a.short, a.long, expiry,
                                          ev.read_at))
                 continue
-            if ev.read_at < prev_settle:        # the previous session's exit: not linked here
-                links[(ev.id, j)] = ((), False)
-                j += 1
-                continue
             try:
                 keys, inferred = link_exit(a, open_refs, ev.posted_at)
             except ValueError:          # malformed expiry (e.g. "2/30"): books log exit_unlinked
                 keys, inferred = [], False
-            links[(ev.id, j)] = (tuple(keys), inferred)
             open_refs = [r for r in open_refs if r.key not in keys]
+            # an exit belongs to the replay owning the entry it links to; unlinked and read
+            # before the previous settlement time, it is the previous session's
+            mine = tuple(k for k in keys if owners.get(k) is None)
+            if not mine and keys:
+                skipped[(ev.id, j)] = ("exit_next_session"
+                                       if all(owners.get(k) == "entry_next_session" for k in keys)
+                                       else "exit_prev_session")
+            elif not keys and ev.read_at < prev_settle:
+                skipped[(ev.id, j)] = "exit_prev_session"
+            links[(ev.id, j)] = (mine, inferred)
             j += 1
     return Shared(inp.day, inp.quotes, tuple(inp.calendar), settlement_time(inp.day),
-                  frozenset(dups), links, close_at, prev_settle)
+                  frozenset(dups), links, close_at, prev_close, skipped)
 
 
 def _fill_step(ctx: BookCtx, now: datetime) -> None:

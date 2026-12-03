@@ -331,17 +331,42 @@ def test_entry_read_after_close_fills_only_in_next_session_replay():
     assert decided(n["t1_disciplined/10k"], "T1:1:1:0") == [at(9, 45)]
 
 
-def test_exit_read_before_previous_settlement_stays_in_that_day():
+def _two_days(events, quotes):
+    thu_res = run_replay(ReplayInput(date(2026, 12, 3), events, ListQuoteSource(quotes), {}, {}),
+                         [FollowBook("unlimited")])["t1_follow/unlimited"]
+    # Dec 4's loaded input starts at Dec 3's close
+    fri_events = [e for e in events if e.read_at >= thu(16, 0)]
+    fri_res = run(fri_events, quotes, [FollowBook("unlimited")])["t1_follow/unlimited"]
+    return thu_res, fri_res
+
+
+def test_after_close_entry_and_its_1610_exit_both_belong_to_the_next_session():
     quotes = (spread(7410, 7430, thu(16, 5), thu(16, 7), 7.20, 7.40)
               + spread(7410, 7430, thu(16, 10), thu(16, 12), 4.30, 4.40))
     events = [ev(1, ENTRY_FRI, thu(16, 5)), ev(2, CLOSE_FRI, thu(16, 10))]
-    n = run(events, quotes, [FollowBook("unlimited")])["t1_follow/unlimited"]
+    d, n = _two_days(events, quotes)
+    assert d.trades == []
+    assert ("T1:1:1:0", ("entry_next_session",)) in codes(d)
+    assert ("T1:2:2:0", ("exit_next_session",)) in codes(d)
+    assert not any(c[1] == ("exit_no_position",) for c in codes(d))
     [t] = n.trades
-    assert t.closed_at is None                       # the 16:10 exit belongs to Dec 3
-    assert ("T1:2:2:0", ("exit_prev_session",)) in codes(n)
-    d = run_replay(ReplayInput(date(2026, 12, 3), events, ListQuoteSource(quotes), {}, {}),
-                   [FollowBook("unlimited")])["t1_follow/unlimited"]
-    assert d.trades == [] and ("T1:1:1:0", ("exit_no_position",)) not in codes(d)
+    assert t.opened_at == thu(16, 5, 2) and t.reason == "channel_exit"
+    assert thu(16, 10, 2) <= t.closed_at <= thu(16, 12)
+
+
+def test_day_entry_with_a_1610_exit_closes_in_that_day_only():
+    quotes = (spread(7410, 7430, thu(10, 0), thu(10, 1), 7.20, 7.40)
+              + spread(7410, 7430, thu(16, 10), thu(16, 12), 4.30, 4.40))
+    events = [ev(1, ENTRY_FRI, thu(10, 0)), ev(2, CLOSE_FRI, thu(16, 10))]
+    d, n = _two_days(events, quotes)
+    [t] = d.trades
+    assert t.reason == "channel_exit" and thu(16, 10, 2) <= t.closed_at <= thu(16, 12)
+    assert n.trades == [] and codes(n) == [("T1:2:2:0", ("exit_prev_session",))]
+    # given both events, Dec 4 still leaves the entry and its exit to Dec 3
+    both = run(events, quotes, [FollowBook("unlimited")])["t1_follow/unlimited"]
+    assert both.trades == []
+    assert codes(both) == [("T1:1:1:0", ("entry_prev_session",)),
+                           ("T1:2:2:0", ("exit_prev_session",))]
 
 
 def test_pre_open_marks_stay_out_of_the_day_record_and_ledger():

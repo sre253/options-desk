@@ -93,16 +93,20 @@ class Shared:
     settle_at: datetime
     duplicates: frozenset[int]                  # event ids of duplicate `new` events
     links: dict                                 # (event id, exit index) -> (keys, inferred)
-    close_at: datetime | None = None            # the day's close: entries read from then on belong
-                                                # to the next session (entry_next_session)
-    prev_settle: datetime | None = None         # previous session's settlement time: exits read
-                                                # before it belong to that day (exit_prev_session)
+    # Session ownership: an entry read in [prev_close, close_at) belongs to this day's replay;
+    # an exit belongs to the replay owning the entry it links to. `skipped` holds the exits
+    # (event id, exit index) another day owns -> exit_prev_session / exit_next_session.
+    close_at: datetime | None = None            # this day's close (early close honoured)
+    prev_close: datetime | None = None          # the previous session's close
+    skipped: dict = field(default_factory=dict)
 
-    def next_session_entry(self, read_at: datetime) -> bool:
-        return self.close_at is not None and read_at >= self.close_at
-
-    def prev_session_exit(self, read_at: datetime) -> bool:
-        return self.prev_settle is not None and read_at < self.prev_settle
+    def entry_owner(self, read_at: datetime) -> str | None:
+        """None: this day owns it; else the log code for the day that does."""
+        if self.close_at is not None and read_at >= self.close_at:
+            return "entry_next_session"
+        if self.prev_close is not None and read_at < self.prev_close:
+            return "entry_prev_session"
+        return None
 
 
 @dataclass
@@ -246,9 +250,10 @@ class _Book:
                 n += 1
                 continue
             keys, inferred = ctx.shared.links.get((event.id, j), ((), False))
+            skip = ctx.shared.skipped.get((event.id, j))    # another day's replay owns it
             j += 1
-            if ctx.shared.prev_session_exit(event.read_at):
-                ctx.log(now, ek, "exit_prev_session")
+            if skip:
+                ctx.log(now, ek, skip)
                 continue
             if not keys:
                 ctx.log(now, ek, "exit_unlinked")
@@ -286,9 +291,11 @@ class _Book:
         return out
 
     def _next_session(self, key, event, now, ctx: BookCtx) -> bool:
-        """Read at or after this day's close: the next session's replay owns it."""
-        if ctx.shared.next_session_entry(event.read_at):
-            ctx.log(now, key, "entry_next_session")
+        """Read at or after this day's close (or before the previous close): another day's
+        replay owns it."""
+        code = ctx.shared.entry_owner(event.read_at)
+        if code is not None:
+            ctx.log(now, key, code)
             return True
         return False
 
