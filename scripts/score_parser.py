@@ -1,0 +1,134 @@
+"""Score desk.alerts_rc.parse against hand labels from scripts/label_days.py.
+
+Usage: python scripts/score_parser.py [--labels-dir DIR]
+
+Prints counts and percentages only, never message text. Bar: <=2% false entries,
+<=5% missed entries, >=95% exits linked.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from desk.alerts_rc import EntryAlert, ExitAlert, parse  # noqa: E402
+
+ARCHIVE = Path.home() / "Documents/Personal_Projects/rc-archive"
+_STRIKES = re.compile(r"^(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)([CP])$")
+
+
+def _entry_label(body: str):
+    und, strikes, rule, credit = body.split()[:4]
+    m = _STRIKES.match(strikes)
+    cr = None if credit == "-" else float(credit)
+    return (und.upper(), float(m.group(1)), float(m.group(2)), m.group(3), rule.lower(), cr)
+
+
+def _entry_matches(lab, e: EntryAlert) -> bool:
+    und, short, long_, right, rule, cr = lab
+    if (e.underlying, e.short, e.long, e.right, e.expiry_rule) != (und, short, long_, right, rule):
+        return False
+    if cr is None or e.credit is None:
+        return cr is None and e.credit is None
+    return abs(cr - e.credit) <= 0.005
+
+
+def _exit_label(body: str):
+    parts = body.split()
+    scope, target = parts[0], parts[1:]
+    if scope == "strikes":
+        m = _STRIKES.match(target[0])
+        return (scope, float(m.group(1)), float(m.group(2)), m.group(3))
+    if scope == "underlying_side":
+        return (scope, target[0].upper(), target[1].upper())
+    return (scope,)
+
+
+def _exit_matches(lab, x: ExitAlert) -> bool:
+    if x.scope != lab[0]:
+        return False
+    if lab[0] == "strikes":
+        return (x.short, x.long, x.right) == lab[1:]
+    if lab[0] == "underlying_side":
+        return (x.underlying, x.right) == lab[1:]
+    return True
+
+
+def score(rows, parse_fn=parse) -> dict:
+    r = dict(matched=0, missed=0, false=0, duplicates=0, parsed_entries=0, labelled_entries=0,
+             exits_labelled=0, exits_linked=0, images=0, unlabelled=0)
+    for row in rows:
+        label = (row.get("label") or "").strip()
+        if not label:
+            r["unlabelled"] += 1
+            continue
+        if label == "image":
+            r["images"] += 1
+            continue
+        ent_labs, exit_labs = [], []
+        for part in (p.strip() for p in label.split("|")):
+            kind, _, body = part.partition(":")
+            if kind == "entry":
+                ent_labs.append(_entry_label(body))
+            elif kind == "exit":
+                exit_labs.append(_exit_label(body))
+        parsed = parse_fn(row.get("text") or "")
+        entries = [a for a in parsed if isinstance(a, EntryAlert)]
+        exits = [a for a in parsed if isinstance(a, ExitAlert)]
+        r["parsed_entries"] += len(entries)
+        r["labelled_entries"] += len(ent_labs)
+        left = list(entries)
+        for lab in ent_labs:
+            hit = next((e for e in left if _entry_matches(lab, e)), None)
+            if hit is None:
+                r["missed"] += 1
+            else:
+                left.remove(hit)
+                r["matched"] += 1
+        r["false"] += len(left)
+        if len(entries) > len(ent_labs):
+            r["duplicates"] += 1
+        left_x = list(exits)
+        for lab in exit_labs:
+            r["exits_labelled"] += 1
+            hit = next((x for x in left_x if _exit_matches(lab, x)), None)
+            if hit is not None:
+                left_x.remove(hit)
+                r["exits_linked"] += 1
+    return r
+
+
+def _pct(a, b):
+    return 0.0 if b == 0 else 100.0 * a / b
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--labels-dir", type=Path, default=ARCHIVE / "labels")
+    args = ap.parse_args(argv)
+    rows = []
+    for p in sorted(args.labels_dir.glob("*.csv")):
+        with open(p, newline="") as f:
+            rows.extend(csv.DictReader(f))
+    r = score(rows)
+    false_p = _pct(r["false"], r["parsed_entries"])
+    miss_p = _pct(r["missed"], r["labelled_entries"])
+    exit_p = _pct(r["exits_linked"], r["exits_labelled"])
+    print(f"unlabelled: {r['unlabelled']}")
+    print(f"images: {r['images']}")
+    print(f"entries labelled: {r['labelled_entries']}  parsed: {r['parsed_entries']}  matched: {r['matched']}")
+    print(f"false entries: {r['false']} ({false_p:.1f}% of parsed)")
+    print(f"missed entries: {r['missed']} ({miss_p:.1f}% of labelled)")
+    print(f"duplicate bookings: {r['duplicates']}")
+    print(f"exits linked: {r['exits_linked']}/{r['exits_labelled']} ({exit_p:.1f}%)")
+    ok = false_p <= 2 and miss_p <= 5 and (exit_p >= 95 or r["exits_labelled"] == 0)
+    print("PASS" if ok else "FAIL")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
