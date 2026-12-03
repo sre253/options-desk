@@ -377,3 +377,49 @@ def test_pre_open_marks_stay_out_of_the_day_record_and_ledger():
     f = r["t1_follow/unlimited"]
     assert f.equity[0].ts == at(9, 30)
     assert f.day.worst_marked_loss < 100            # the 08:00 ~$480 mark is not counted
+
+
+# --- Fix round 3: an edit belongs to the replay owning the original message (its posted_at) --
+
+def edit_of(eid, text, posted, read, msg):
+    return ChannelEventRow(eid, CH, msg, "edit", posted.astimezone(timezone.utc), text,
+                           read.astimezone(timezone.utc))
+
+
+def test_after_close_edit_of_a_day_entry_changes_nothing_either_day():
+    quotes = (spread(7410, 7430, thu(10, 0), thu(10, 1), 7.20, 7.40)
+              + spread(7410, 7430, thu(18, 0), thu(18, 1), 7.20, 7.40))
+    # the 16:10 edit is inside Dec 3's replay (to 16:15); the 18:00 one is only in Dec 4's input
+    events = [ev(1, ENTRY_FRI, thu(10, 0), msg=7),
+              edit_of(2, ENTRY_FRI.replace("$730", "$725") + " filled", thu(10, 0), thu(16, 10), 7),
+              edit_of(3, ENTRY_FRI.replace("$730", "$720") + " filled", thu(10, 0), thu(18, 0), 7)]
+    books = lambda: [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)]
+    d = run_replay(ReplayInput(date(2026, 12, 3), events, ListQuoteSource(quotes), {}, {}),
+                   books())
+    for r in d.values():
+        [t] = r.trades
+        assert t.key == "T1:7:1:0" and t.entry == pytest.approx(7.30)
+        assert ("T1:7:2:0", ("edit_after_close",)) in codes(r)
+    n = run_replay(ReplayInput(DAY, events[1:], ListQuoteSource(quotes), {}, {}), books())
+    for r in n.values():
+        assert r.trades == []
+        assert codes(r) == [("T1:7:2:0", ("edit_prev_session",)),
+                            ("T1:7:3:0", ("edit_prev_session",))]
+
+
+def test_edit_of_an_after_close_entry_is_a_normal_edit_in_the_next_session():
+    # live but unfillable at $9.00 until the 16:15 deadline; the edit follows at 16:20
+    quotes = spread(7410, 7430, thu(16, 5), thu(16, 21), 7.20, 7.40)
+    events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $900 for 12/4", thu(16, 5), msg=7),
+              edit_of(2, ENTRY_FRI, thu(16, 5), thu(16, 8), 7),        # still working: ignored
+              edit_of(3, ENTRY_FRI, thu(16, 5), thu(16, 20), 7)]
+    d = run_replay(ReplayInput(date(2026, 12, 3), events, ListQuoteSource(quotes), {}, {}),
+                   [FollowBook("unlimited")])["t1_follow/unlimited"]
+    assert d.trades == []
+    assert ("T1:7:2:0", ("edit_next_session",)) in codes(d)
+    n = run(events, quotes, [FollowBook("unlimited")])["t1_follow/unlimited"]
+    assert ("T1:7:2:0", ("edit_ignored",)) in codes(n)
+    assert ("T1:7:1:0", ("entry_unfilled",)) in codes(n)
+    [t] = n.trades
+    assert t.key == "T1:7:3:0" and t.entry == pytest.approx(7.30)
+    assert t.opened_at == thu(16, 20, 2)

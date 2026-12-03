@@ -238,6 +238,10 @@ class _Book:
             return []
         entries = [a for a in parsed if isinstance(a, EntryAlert)]
         if event.kind == "edit":
+            code = self._edit_owner(event, ctx)
+            if code is not None:
+                ctx.log(now, ek, code)
+                return []
             return self._edit(event, parsed, entries, now, ctx, ek)
         out: list[Order] = []
         n = j = 0
@@ -261,6 +265,19 @@ class _Book:
                 ctx.channel_exited.update((k, ctx.resolve(k)))
                 out += self._linked_exit(ctx.resolve(k), inferred, now, ctx)
         return out
+
+    @staticmethod
+    def _edit_owner(event, ctx: BookCtx) -> str | None:
+        """An edit belongs to the replay owning the original message, judged on the edit's
+        posted_at (the original's post time). None: apply it here."""
+        sh = ctx.shared
+        if sh.prev_close is not None and event.posted_at < sh.prev_close:
+            return "edit_prev_session"
+        if sh.close_at is not None and event.posted_at >= sh.close_at:
+            return "edit_next_session"
+        if sh.close_at is not None and event.read_at >= sh.close_at:
+            return "edit_after_close"   # an after-close edit cannot change this day's position
+        return None
 
     def _edit(self, event, parsed, entries, now, ctx: BookCtx, ek) -> list[Order]:
         for _ in range(len(parsed) - len(entries)):     # exits in an edit are never applied
