@@ -21,6 +21,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
+CHANNELS = ("2k", "rc", "optiont1")
 ARCHIVE = Path.home() / "Documents/Personal_Projects/rc-archive"
 
 
@@ -41,7 +42,8 @@ def main(argv=None) -> int:
 
     hist = json.loads(args.history.read_text())
     days: dict[tuple[str, str], list[dict]] = defaultdict(list)
-    for channel, msgs in hist.items():
+    for channel in CHANNELS:
+        msgs = hist.get(channel, [])
         for m in msgs:
             d = _et_day(m["date"])
             if d.year == 2026:

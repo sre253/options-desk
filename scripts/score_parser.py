@@ -21,8 +21,12 @@ ARCHIVE = Path.home() / "Documents/Personal_Projects/rc-archive"
 _STRIKES = re.compile(r"^(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)([CP])$")
 
 
+class LabelError(ValueError):
+    """Malformed label; message names file and message_id only, never text."""
+
+
 def _entry_label(body: str):
-    und, strikes, rule, credit = body.split()[:4]
+    und, strikes, rule, credit = body.split()  # exactly 4 tokens
     m = _STRIKES.match(strikes)
     cr = None if credit == "-" else float(credit)
     return (und.upper(), float(m.group(1)), float(m.group(2)), m.group(3), rule.lower(), cr)
@@ -40,6 +44,8 @@ def _entry_matches(lab, e: EntryAlert) -> bool:
 def _exit_label(body: str):
     parts = body.split()
     scope, target = parts[0], parts[1:]
+    if scope not in ("strikes", "underlying_side", "generic"):
+        raise ValueError("unknown scope")
     if scope == "strikes":
         m = _STRIKES.match(target[0])
         return (scope, float(m.group(1)), float(m.group(2)), m.group(3))
@@ -72,10 +78,17 @@ def score(rows, parse_fn=parse) -> dict:
         ent_labs, exit_labs = [], []
         for part in (p.strip() for p in label.split("|")):
             kind, _, body = part.partition(":")
-            if kind == "entry":
-                ent_labs.append(_entry_label(body))
-            elif kind == "exit":
-                exit_labs.append(_exit_label(body))
+            try:
+                if kind == "entry":
+                    ent_labs.append(_entry_label(body))
+                elif kind == "exit":
+                    exit_labs.append(_exit_label(body))
+                elif part != "none":
+                    raise ValueError("unknown label kind")
+            except (ValueError, IndexError, AttributeError) as e:
+                raise LabelError(
+                    f"{row.get('_file', '?')} message_id {row.get('message_id', '?')}: "
+                    f"malformed label ({type(e).__name__})") from None
         parsed = parse_fn(row.get("text") or "")
         entries = [a for a in parsed if isinstance(a, EntryAlert)]
         exits = [a for a in parsed if isinstance(a, ExitAlert)]
@@ -113,10 +126,17 @@ def main(argv=None) -> int:
     rows = []
     for p in sorted(args.labels_dir.glob("*.csv")):
         with open(p, newline="") as f:
-            rows.extend(csv.DictReader(f))
-    r = score(rows)
+            for row in csv.DictReader(f):
+                row["_file"] = p.name
+                rows.append(row)
+    try:
+        r = score(rows)
+    except LabelError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
     false_p = _pct(r["false"], r["parsed_entries"])
     miss_p = _pct(r["missed"], r["labelled_entries"])
+    has_exits = r["exits_labelled"] > 0
     exit_p = _pct(r["exits_linked"], r["exits_labelled"])
     print(f"unlabelled: {r['unlabelled']}")
     print(f"images: {r['images']}")
@@ -124,10 +144,16 @@ def main(argv=None) -> int:
     print(f"false entries: {r['false']} ({false_p:.1f}% of parsed)")
     print(f"missed entries: {r['missed']} ({miss_p:.1f}% of labelled)")
     print(f"duplicate bookings: {r['duplicates']}")
-    print(f"exits linked: {r['exits_linked']}/{r['exits_labelled']} ({exit_p:.1f}%)")
-    ok = false_p <= 2 and miss_p <= 5 and (exit_p >= 95 or r["exits_labelled"] == 0)
+    if has_exits:
+        print(f"exits linked: {r['exits_linked']}/{r['exits_labelled']} ({exit_p:.1f}%)")
+    else:
+        print("exits linked: N/A (no exits labelled)")
+    if not rows or r["unlabelled"] > 0 or r["labelled_entries"] == 0:
+        print("INCOMPLETE")
+        return 2
+    ok = false_p <= 2 and miss_p <= 5 and (exit_p >= 95 or not has_exits)
     print("PASS" if ok else "FAIL")
-    return 0
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
