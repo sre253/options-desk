@@ -1,6 +1,8 @@
 """Read saved channel screenshots with Claude (vision, structured output) and store the option
 spreads they show, so a later exit message ("take gains") can be linked to the spread pictured.
 
+A prompt_version or model bump does not re-read existing `ok` rows.
+
 Never logs or prints message text or image content. The anthropic SDK is only needed when a real
 client is built (CLI); tests pass a fake client.
 """
@@ -97,8 +99,22 @@ def spreads_from_json(text: str) -> list[ScreenSpread]:
             for d in json.loads(text or "[]")]
 
 
-def _call(client: Any, model: str, image: bytes) -> Extraction | None:
-    """One vision call. Any exception, refusal, cut-off or unparseable output is None (failed)."""
+def _is_transient(err: BaseException) -> bool:
+    """429, 5xx, connection errors and timeouts: retry on a later run, not a failed attempt."""
+    try:
+        import anthropic
+        if isinstance(err, (anthropic.RateLimitError, anthropic.InternalServerError,
+                            anthropic.APIConnectionError, anthropic.APITimeoutError)):
+            return True
+    except ImportError:
+        pass
+    code = getattr(err, "status_code", None)
+    return isinstance(code, int) and (code == 429 or code >= 500)
+
+
+def _call(client: Any, model: str, image: bytes) -> tuple[Extraction | None, bool]:
+    """One vision call: (extraction, transient). A refusal, cut-off, unparseable output or other
+    exception is (None, False); a transient API error is (None, True)."""
     try:
         resp = client.messages.parse(
             model=model,
@@ -111,13 +127,14 @@ def _call(client: Any, model: str, image: bytes) -> Extraction | None:
             output_format=Extraction,
         )
         if getattr(resp, "stop_reason", None) in ("refusal", "max_tokens"):
-            return None
+            return None, False
         parsed = resp.parsed_output
         if parsed is None:
-            return None
-        return parsed if isinstance(parsed, Extraction) else Extraction.model_validate(parsed)
-    except Exception:           # noqa: BLE001 - every failure is "failed", never a guess
-        return None
+            return None, False
+        return (parsed if isinstance(parsed, Extraction)
+                else Extraction.model_validate(parsed)), False
+    except Exception as err:    # noqa: BLE001 - every failure is "failed", never a guess
+        return None, _is_transient(err)
 
 
 def _et_day_bounds(now: datetime) -> tuple[datetime, datetime]:
@@ -136,7 +153,7 @@ def read_pending(store, channels_db: str, client, model: str, limit: int = 50, *
     counts["missing"]). Stops at daily_max calls today (ET)."""
     now = now or datetime.now(timezone.utc)
     counts = counts if counts is not None else {}
-    for k in ("sent", "ok", "failed", "missing"):
+    for k in ("sent", "ok", "failed", "transient", "cached", "missing"):
         counts.setdefault(k, 0)
     uri = f"file:{Path(channels_db).resolve()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
@@ -150,22 +167,29 @@ def read_pending(store, channels_db: str, client, model: str, limit: int = 50, *
     for channel, message_id, posted_at, path, sha in rows:
         if counts["sent"] >= limit or used >= daily_max:
             break
-        prior = store.screen_read_row(sha)
+        prior = store.screen_read_row(channel, message_id)
         if prior is not None and (prior["status"] == "ok" or prior["attempts"] >= MAX_ATTEMPTS):
+            continue
+        copy = store.screen_ok_copy(sha, model, PROMPT_VERSION)
+        if copy is not None:        # same image already read: no API call
+            store.put_screen_read(channel, message_id, sha, posted_at, model, PROMPT_VERSION,
+                                  "ok", copy, now)
+            counts["cached"] += 1
             continue
         try:
             image = Path(path).read_bytes()
         except OSError:
             counts["missing"] += 1
             continue
-        ex = _call(client, model, image)
-        counts["sent"] += 1
+        store.add_screen_call(now)
         used += 1
+        counts["sent"] += 1
+        ex, transient = _call(client, model, image)
         spreads = _to_spreads(ex) if ex is not None else []
         status = "ok" if ex is not None else "failed"
-        counts[status] += 1
-        store.put_screen_read(sha, channel, message_id, posted_at, model, PROMPT_VERSION, status,
-                              spreads_to_json(spreads), now)
+        counts["transient" if transient else status] += 1
+        store.put_screen_read(channel, message_id, sha, posted_at, model, PROMPT_VERSION, status,
+                              spreads_to_json(spreads), now, counts_attempt=not transient)
     return counts["sent"]
 
 

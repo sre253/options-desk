@@ -29,10 +29,12 @@ create table if not exists daily_bars (
     symbol text not null, day text not null, open real, high real, low real, close real,
     primary key (symbol, day));
 create table if not exists screen_reads (
-    sha256 text primary key, channel text, message_id integer, posted_at text, model text,
-    prompt_version text, status text, spreads_json text, read_at text,
-    attempts integer not null default 1);
-create index if not exists screen_reads_chan on screen_reads (channel, message_id);
+    channel text not null, message_id integer not null, sha256 text not null, posted_at text,
+    model text, prompt_version text, status text, spreads_json text, read_at text,
+    attempts integer not null default 0, primary key (channel, message_id));
+create index if not exists screen_reads_sha on screen_reads (sha256);
+create table if not exists screen_calls (read_at text not null);
+create index if not exists screen_calls_at on screen_calls (read_at);
 """
 
 
@@ -51,7 +53,27 @@ class BooksStore:
         self._migrate()
         self.conn.executescript(SCHEMA)
 
+    def _migrate_screen_reads(self) -> None:
+        """Round-0 screen_reads was keyed by sha256 alone: rebuild keyed by (channel, message_id)."""
+        info = self.conn.execute("pragma table_info(screen_reads)").fetchall()
+        if not any(r["name"] == "sha256" and r["pk"] == 1 for r in info):
+            return
+        with self.conn:
+            self.conn.execute("alter table screen_reads rename to screen_reads_old")
+            self.conn.execute("drop index if exists screen_reads_chan")
+        self.conn.executescript(SCHEMA)
+        with self.conn:
+            self.conn.execute(
+                "insert or ignore into screen_reads (channel, message_id, sha256, posted_at, model,"
+                " prompt_version, status, spreads_json, read_at, attempts) select channel,"
+                " message_id, sha256, posted_at, model, prompt_version, status, spreads_json,"
+                " read_at, attempts from screen_reads_old where channel is not null")
+            self.conn.execute("insert into screen_calls (read_at) select read_at from"
+                              " screen_reads_old where read_at is not null")
+            self.conn.execute("drop table screen_reads_old")
+
     def _migrate(self) -> None:
+        self._migrate_screen_reads()
         """Pre-R33 quotes table (primary key symbol, ts; no observation columns): rebuild it
         with seen_first = seen_last = ts for the existing rows."""
         cols = [r[1] for r in self.conn.execute("pragma table_info(quotes)")]
@@ -168,30 +190,44 @@ class BooksStore:
                 for r in reversed(rows)]
 
     # --- screenshot reads (desk.books.screenshots) -------------------------------------------
-    def screen_read_row(self, sha256: str) -> sqlite3.Row | None:
-        return self.conn.execute("select * from screen_reads where sha256=?", (sha256,)).fetchone()
+    def screen_read_row(self, channel: str, message_id: int) -> sqlite3.Row | None:
+        return self.conn.execute("select * from screen_reads where channel=? and message_id=?",
+                                 (channel, message_id)).fetchone()
 
-    def put_screen_read(self, sha256: str, channel: str, message_id: int, posted_at: str,
+    def screen_ok_copy(self, sha256: str, model: str, prompt_version: str) -> str | None:
+        """spreads_json of an ok read of the same image by the same model and prompt, if any."""
+        r = self.conn.execute(
+            "select spreads_json from screen_reads where sha256=? and model=? and"
+            " prompt_version=? and status='ok' limit 1", (sha256, model, prompt_version)).fetchone()
+        return r[0] if r else None
+
+    def add_screen_call(self, at: datetime) -> None:
+        with self.conn:
+            self.conn.execute("insert into screen_calls (read_at) values (?)", (_utc_iso(at),))
+
+    def put_screen_read(self, channel: str, message_id: int, sha256: str, posted_at: str,
                         model: str, prompt_version: str, status: str, spreads_json: str,
-                        read_at: datetime) -> None:
-        """Insert or replace the read of one image; attempts counts the calls made for it."""
+                        read_at: datetime, counts_attempt: bool = True) -> None:
+        """Insert or replace the read of one message's image. attempts counts counted failures
+        and successes of real calls (a transient error passes counts_attempt=False)."""
+        inc = 1 if counts_attempt else 0
         with self.conn:
             self.conn.execute(
-                "insert into screen_reads (sha256, channel, message_id, posted_at, model,"
+                "insert into screen_reads (channel, message_id, sha256, posted_at, model,"
                 " prompt_version, status, spreads_json, read_at, attempts)"
-                " values (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)"
-                " on conflict (sha256) do update set channel=excluded.channel,"
-                " message_id=excluded.message_id, posted_at=excluded.posted_at,"
-                " model=excluded.model, prompt_version=excluded.prompt_version,"
-                " status=excluded.status, spreads_json=excluded.spreads_json,"
-                " read_at=excluded.read_at, attempts=screen_reads.attempts + 1",
-                (sha256, channel, message_id, posted_at, model, prompt_version, status,
-                 spreads_json, _utc_iso(read_at)))
+                " values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " on conflict (channel, message_id) do update set sha256=excluded.sha256,"
+                " posted_at=excluded.posted_at, model=excluded.model,"
+                " prompt_version=excluded.prompt_version, status=excluded.status,"
+                " spreads_json=excluded.spreads_json, read_at=excluded.read_at,"
+                " attempts=screen_reads.attempts + ?",
+                (channel, message_id, sha256, posted_at, model, prompt_version, status,
+                 spreads_json, _utc_iso(read_at), inc, inc))
 
     def screen_calls_between(self, start: datetime, end: datetime) -> int:
-        """Model calls made in [start, end) (one per screen_reads row, by its last read_at)."""
+        """API calls made in [start, end)."""
         return self.conn.execute(
-            "select count(*) from screen_reads where read_at >= ? and read_at < ?",
+            "select count(*) from screen_calls where read_at >= ? and read_at < ?",
             (_utc_iso(start), _utc_iso(end))).fetchone()[0]
 
     def screen_reads(self, channel: str) -> dict:

@@ -117,6 +117,84 @@ def test_chart_gives_no_spreads(tmp_path):
     assert store.screen_reads("T1") == {100: (NOW, [])}
 
 
+class _Err(Exception):
+    def __init__(self, code):
+        self.status_code = code
+
+
+def test_transient_errors_do_not_burn_attempts(tmp_path):
+    store, db = _setup(tmp_path)
+    for err in (_Err(429), _Err(503), _Err(500)):
+        _run(store, db, FakeClient(raises=err))
+    _run(store, db, FakeClient(raises=_Err(529)))
+    row = store.screen_read_row("T1", 100)
+    assert row["attempts"] == 0 and row["status"] == "failed"
+    assert store.screen_calls_between(*screenshots._et_day_bounds(NOW)) == 4   # still counted
+    c = FakeClient(Extraction(kind="positions", spreads=[_sp()]))
+    assert _run(store, db, c) == 1 and 100 in store.screen_reads("T1")
+
+
+def test_sdk_transient_classes(tmp_path):
+    import pytest
+    anthropic = pytest.importorskip("anthropic")
+    httpx = pytest.importorskip("httpx")
+    store, db = _setup(tmp_path)
+    for _ in range(4):
+        _run(store, db, FakeClient(raises=anthropic.APIConnectionError(
+            request=httpx.Request("POST", "http://x"))))
+    assert store.screen_read_row("T1", 100)["attempts"] == 0
+
+
+def test_non_transient_errors_count(tmp_path):
+    store, db = _setup(tmp_path)
+    _run(store, db, FakeClient(raises=_Err(400)))
+    _run(store, db, FakeClient(raises=_Err(401)))
+    assert store.screen_read_row("T1", 100)["attempts"] == 2
+
+
+def test_repost_across_channels_one_call_two_rows(tmp_path):
+    chans = ChannelStore(tmp_path / "ch.db")
+    p = tmp_path / "a.jpg"
+    p.write_bytes(b"\xff\xd8same-bytes")
+    sha = hashlib.sha256(p.read_bytes()).hexdigest()
+    chans.save_media("RC", 10, NOW, NOW.isoformat(), str(p), sha)
+    chans.save_media("T1", 20, NOW, NOW.isoformat(), str(p), sha)
+    chans.conn.close()
+    store = BooksStore(tmp_path / "b.db")
+    c = FakeClient(Extraction(kind="positions", spreads=[_sp()]))
+    assert _run(store, str(tmp_path / "ch.db"), c) == 1 and len(c.calls) == 1
+    want = [ScreenSpread("SPX", "C", 7410.0, 7425.0, date(2026, 12, 4))]
+    assert store.screen_reads("RC") == {10: (NOW, want)}
+    assert store.screen_reads("T1") == {20: (NOW, want)}
+    assert store.conn.execute("select count(*) from screen_reads").fetchone()[0] == 2
+
+
+def test_cap_holds_across_retries(tmp_path):
+    store, db = _setup(tmp_path, 199)           # message 100 fails three times
+    for i in range(3):
+        _run(store, db, FakeClient(raises=RuntimeError("x")), limit=1, daily_max=200)
+    assert store.screen_read_row("T1", 100)["attempts"] == 3
+    c = FakeClient()
+    _run(store, db, c, limit=1000, daily_max=200)
+    assert len(c.calls) == 197
+    assert store.screen_calls_between(*screenshots._et_day_bounds(NOW)) == 200
+    assert _run(store, db, c, limit=1000, daily_max=200) == 0
+
+
+def test_old_sha_keyed_table_migrates(tmp_path):
+    conn = sqlite3.connect(tmp_path / "b.db")
+    conn.execute("create table screen_reads (sha256 text primary key, channel text, message_id"
+                 " integer, posted_at text, model text, prompt_version text, status text,"
+                 " spreads_json text, read_at text, attempts integer not null default 1)")
+    conn.execute("insert into screen_reads values ('h','T1',5,?, 'm','ss-v1','ok','[]',?,1)",
+                 (NOW.isoformat(), NOW.isoformat()))
+    conn.commit()
+    conn.close()
+    store = BooksStore(tmp_path / "b.db")
+    assert store.screen_reads("T1") == {5: (NOW, [])}
+    assert store.screen_calls_between(*screenshots._et_day_bounds(NOW)) == 1
+
+
 def test_missing_file_skipped(tmp_path):
     store, db = _setup(tmp_path)
     (tmp_path / "0.jpg").unlink()
