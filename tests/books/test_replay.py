@@ -1,0 +1,130 @@
+from datetime import date, datetime, timezone
+
+import pytest
+
+from desk.books.followers import DisciplinedBook, FollowBook
+from desk.books.model import Quote
+from desk.books.replay import (ListQuoteSource, ReplayInput, load_replay_input, run_replay,
+                               settlement_time)
+from desk.books.store import BooksStore
+from desk.channels import ChannelStore
+from tests.books.test_followers import (BIG, DAY, ENTRY_A, ENTRY_B, at, codes, ev, run, spread,
+                                        sym)
+
+
+def test_duplicate_alert_event_creates_one_position():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    events = [ev(1, ENTRY_A, at(10, 0), msg=50), ev(2, ENTRY_A, at(10, 0, 5), msg=50)]
+    res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    for name in ("t1_follow/unlimited", "t1_disciplined/10k"):
+        assert len(res[name].trades) == 1
+        assert ("T1:50:2:0", ("duplicate_ignored",)) in codes(res[name])
+
+
+def test_later_edit_cannot_improve_original_fill():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 6.00, 6.20)
+    events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $610 for today", at(10, 0), msg=7),
+              ev(2, "Sell SPX 7410C n Buy 7430C n collect $700 for today", at(10, 30),
+                 kind="edit", msg=7)]
+    res = run(events, quotes, [FollowBook("unlimited")])
+    follow = res["t1_follow/unlimited"]
+    [t] = follow.trades
+    assert t.key == "T1:7:1:0" and t.entry == pytest.approx(6.10)
+    assert ("T1:7:2:0", ("edit_ignored",)) in codes(follow)
+
+
+def test_edit_of_expired_unfilled_entry_becomes_new_entry():
+    quotes = spread(7410, 7430, at(10, 30), at(10, 31), 7.20, 7.40)
+    events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $900 for today", at(10, 0), msg=7),
+              ev(2, ENTRY_A, at(10, 30), kind="edit", msg=7)]
+    res = run(events, quotes, [FollowBook("unlimited")])
+    follow = res["t1_follow/unlimited"]
+    [t] = follow.trades
+    assert t.key == "T1:7:2:0" and t.entry == pytest.approx(7.30)
+    assert ("T1:7:1:0", ("entry_unfilled",)) in codes(follow)
+
+
+def test_no_credit_alert_fills_at_mid_on_first_fresh_quotes():
+    quotes = spread(7410, 7430, at(10, 0, 5), at(10, 1), 2.00, 2.20)
+    res = run([ev(1, "Sell SPX 7410C n Buy 7430C for today", at(10, 0))], quotes,
+              [FollowBook("unlimited")])
+    [t] = res["t1_follow/unlimited"].trades
+    assert t.entry == pytest.approx(2.10)
+    assert t.opened_at == at(10, 0, 5)
+
+
+def test_unfilled_entry_cancelled_at_deadline():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 20), 7.20, 7.40)
+    res = run([ev(1, "Sell SPX 7410C n Buy 7430C n collect $900 for today", at(10, 0))],
+              quotes, [FollowBook("unlimited")])
+    follow = res["t1_follow/unlimited"]
+    assert follow.trades == []
+    unfilled = [d for d in follow.decisions if d.reasons == ("entry_unfilled",)]
+    assert [(d.ts, d.key) for d in unfilled] == [(at(10, 10, 1), "T1:1:1:0")]
+
+
+def test_follow_unaffordable_only_with_a_balance():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [FollowBook("1k"), FollowBook("unlimited")])
+    assert codes(res["t1_follow/1k"]) == [("T1:1:1:0", ("unaffordable",))]
+    assert len(res["t1_follow/unlimited"].trades) == 1
+
+
+def _scenario():
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 2), 7.20, 7.40)
+              + [Quote(sym("C", 7425), at(10, 0, s), 2.0, 2.1) for s in range(60)]
+              + spread(7410, 7430, at(11, 0), at(11, 1), 4.30, 4.40))
+    events = [ev(1, ENTRY_A, at(10, 0)), ev(2, ENTRY_B, at(10, 0, 10)),
+              ev(3, ENTRY_A, at(10, 0, 20), msg=1),
+              ev(4, "Close 7410/7430 bear calls", at(11, 0)),
+              ev(5, "x", at(11, 30), kind="delete", msg=2)]
+    inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {"SPX": 7401.0}, {})
+
+    def books():
+        return [FollowBook("unlimited"), FollowBook("10k"),
+                DisciplinedBook("10k", limits=BIG), DisciplinedBook("1k")]
+    return inp, books
+
+
+def test_reverse_book_order_identical():
+    inp, books = _scenario()
+    forward = run_replay(inp, books())
+    backward = run_replay(inp, list(reversed(books())))
+    assert sorted(forward) == sorted(backward)
+    for name in forward:
+        assert forward[name] == backward[name]
+    assert len(forward["t1_follow/unlimited"].trades) == 2
+
+
+def test_replay_is_reproducible():
+    inp, books = _scenario()
+    same = books()
+    assert run_replay(inp, same) == run_replay(inp, same)
+
+
+def test_settlement_time_honours_early_close():
+    assert settlement_time(DAY) == at(16, 15)
+    assert settlement_time(date(2026, 11, 27)).astimezone(at(0, 0).tzinfo).time().hour == 13
+
+
+def test_load_replay_input_reads_day_window(tmp_path):
+    cdb = str(tmp_path / "channels.db")
+    cs = ChannelStore(cdb)
+    prev_evening = datetime(2026, 12, 3, 21, 30, tzinfo=timezone.utc)   # 16:30 ET Dec 3
+    too_old = datetime(2026, 12, 3, 20, 0, tzinfo=timezone.utc)         # 15:00 ET Dec 3
+    in_day = at(10, 0).astimezone(timezone.utc)
+    cs.save_event("OptionT1", 1, "new", too_old, "a", read_at=too_old.isoformat())
+    cs.save_event("OptionT1", 2, "new", prev_evening, "b", read_at=prev_evening.isoformat())
+    cs.save_event("OptionT1", 3, "new", in_day, "c", read_at=in_day.isoformat())
+    cs.save_event("other", 4, "new", in_day, "d", read_at=in_day.isoformat())
+    cs.conn.close()
+    store = BooksStore(str(tmp_path / "books.db"))
+    store.add_quotes([Quote(sym("C", 7410), at(9, 20), 1, 2),
+                      Quote(sym("C", 7410), at(10, 0), 1, 2)], "schwab")
+    store.add_settlement("SPX", DAY, 7401.0, "pm")
+    inp = load_replay_input(store, cdb, DAY)
+    assert [e.message_id for e in inp.events] == [2, 3]
+    assert inp.events[1].read_at == in_day
+    assert inp.settlements == {"SPX": 7401.0}
+    assert sorted(inp.quotes.times(at(9, 0), at(17, 0))) == [at(10, 0)]
+    assert inp.quotes.latest([sym("C", 7410)], at(10, 5))[sym("C", 7410)].ts == at(10, 0)

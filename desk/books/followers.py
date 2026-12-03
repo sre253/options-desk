@@ -1,0 +1,430 @@
+"""t1_follow and t1_disciplined paper books. Pure logic, no I/O, no wall clock.
+
+A book sees only its own account (through a BookCtx) and the shared read-only replay inputs.
+Position refs are AlertKeys: "{channel}:{message_id}:{event_id}:{n}", n = the entry's index
+among the entries of its message.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta
+
+from desk.alerts_rc import EntryAlert, resolve_expiry
+from desk.books.account import VARIANTS, Limits, SimAccount, parse_occ_schwab
+from desk.books.calendar import early_close
+from desk.books.costs import commission
+from desk.books.governor import Proposal, check_entry, event_exit_due, underlying
+from desk.books.schwab import index_symbol, occ_schwab, option_root
+from desk.books.sim import (CLOSE, ET, Leg, Order, combo_quote, entry_deadline,
+                            executable_debit)
+
+AlertKey = str
+
+EPS = 1e-9
+MAX_AGE_S = 5.0
+EM_FRACTION = 0.01          # placeholder expected move (fraction of spot) until an implied-move source exists
+TP_FRACTION = 0.60
+STOP_MULTIPLE = 2.0
+TP_WAIT = timedelta(seconds=60)
+URGENT_REPRICE = timedelta(seconds=10)
+FOLLOW_STEP = 0.05
+FOLLOW_REPRICE = timedelta(seconds=60)
+FOLLOW_EXIT_DEADLINE = timedelta(minutes=15)
+ETFS = {"SPY", "QQQ", "IWM"}
+
+
+def alert_key(channel: str, message_id: int, event_id: int, n: int) -> AlertKey:
+    return f"{channel}:{message_id}:{event_id}:{n}"
+
+
+@dataclass(frozen=True)
+class TradeRecord:
+    key: AlertKey
+    opened_at: datetime
+    entry: float
+    closed_at: datetime | None
+    exit: float | None
+    reason: str
+    pnl: float | None
+    inferred_link: bool
+
+
+@dataclass(frozen=True)
+class DecisionRow:
+    ts: datetime
+    key: AlertKey
+    accepted: bool
+    reasons: tuple[str, ...]
+
+
+@dataclass
+class _Trade:
+    key: AlertKey
+    opened_at: datetime
+    entry: float
+    open_commission: float
+    side: tuple[str, str]           # (underlying, right) for losses_today
+    closed_at: datetime | None = None
+    exit: float | None = None
+    reason: str | None = None
+    pnl: float | None = None
+    inferred: bool = False
+
+
+@dataclass
+class _Meta:
+    key: AlertKey
+    reason: str             # "entry" or the close reason
+    priced_at: datetime
+    mid_pending: bool = False
+
+
+@dataclass(frozen=True)
+class Shared:
+    """Read-only inputs every book sees identically."""
+    day: date
+    quotes: object                              # QuoteSource
+    calendar: tuple
+    settle_at: datetime
+    duplicates: frozenset[int]                  # event ids of duplicate `new` events
+    links: dict                                 # (event id, exit index) -> (keys, inferred)
+
+
+@dataclass
+class BookCtx:
+    account: SimAccount
+    shared: Shared
+    trades: dict[AlertKey, _Trade] = field(default_factory=dict)
+    decisions: list[DecisionRow] = field(default_factory=list)
+    meta: dict[str, _Meta] = field(default_factory=dict)
+    slots: dict[tuple, AlertKey] = field(default_factory=dict)     # (channel, msg, n) -> latest key
+    alias: dict[AlertKey, AlertKey] = field(default_factory=dict)  # replaced key -> edit key
+    pending_urgent: dict[AlertKey, str] = field(default_factory=dict)
+    seq: int = 0
+
+    def latest(self, symbols, now: datetime) -> dict:
+        return self.shared.quotes.latest(sorted(set(symbols)), now)
+
+    def log(self, ts: datetime, key: AlertKey, code: str) -> None:
+        self.decisions.append(DecisionRow(ts, key, False, (code,)))
+
+    def resolve(self, key: AlertKey) -> AlertKey:
+        while key in self.alias:
+            key = self.alias[key]
+        return key
+
+    def place(self, order: Order, meta: _Meta, max_loss: float = 0.0,
+              collateral: float = 0.0) -> Order:
+        self.account.submit(order, max_loss, collateral)
+        self.meta[order.id] = meta
+        return order
+
+    def new_order(self, key: AlertKey, legs: list[Leg], limit: float, is_credit: bool,
+                  now: datetime, deadline: datetime, purpose: str) -> Order:
+        self.seq += 1
+        return Order(f"{self.account.name}:{key}:{purpose}:{self.seq}", self.account.name,
+                     legs, limit, is_credit, now, deadline, purpose, key)
+
+    def reprice(self, order: Order, limit: float, now: datetime) -> Order:
+        """Cancel-replace at a new limit; the deadline is kept."""
+        meta = self.meta[order.id]
+        self.account.cancel(order.id)
+        self.seq += 1
+        new = replace(order, id=f"{self.account.name}:{order.ref}:{order.purpose}:{self.seq}",
+                      limit=limit, created_at=now)
+        return self.place(new, replace(meta, priced_at=now))
+
+    def working_for(self, key: AlertKey, purpose: str) -> Order | None:
+        for oid in sorted(self.account.working):
+            o = self.account.working[oid].order
+            if o.ref == key and o.purpose == purpose:
+                return o
+        return None
+
+    def fresh_combo(self, legs: list[Leg], now: datetime, credit: bool):
+        """(bid, ask) from quotes no older than MAX_AGE_S, or None."""
+        quotes = self.latest([l.symbol for l in legs], now)
+        for leg in legs:
+            q = quotes.get(leg.symbol)
+            if q is None or q.ts > now or (now - q.ts).total_seconds() > MAX_AGE_S:
+                return None
+        cq = combo_quote(legs, quotes, credit=credit)
+        if cq is None or cq[1] < cq[0]:
+            return None
+        return cq
+
+    def apply_fill(self, order: Order, price: float, now: datetime) -> None:
+        meta = self.meta[order.id]
+        if order.purpose == "open":
+            pos = self.account.open(order, price, now)
+            right = parse_occ_schwab(order.legs[0].symbol)[2]
+            self.trades[order.ref] = _Trade(order.ref, now, price,
+                                            commission(pos.root, pos.qty, 2),
+                                            (underlying(pos.root), right))
+            return
+        pnl = self.account.close(order.ref, price, now, meta.reason)
+        t = self.trades[order.ref]
+        t.closed_at, t.exit, t.reason, t.pnl = now, price, meta.reason, pnl - t.open_commission
+        self.pending_urgent.pop(order.ref, None)
+
+    def losses_today(self) -> dict[tuple[str, str], int]:
+        out: dict[tuple[str, str], int] = {}
+        for t in self.trades.values():
+            if t.closed_at is not None and t.pnl is not None and t.pnl < 0:
+                out[t.side] = out.get(t.side, 0) + 1
+        return out
+
+
+def close_legs(legs: list[Leg]) -> list[Leg]:
+    return [Leg(l.symbol, "buy" if l.side == "sell" else "sell", l.qty) for l in legs]
+
+
+def _ceil_cent(x: float) -> float:
+    return math.ceil(round(x * 100, 6)) / 100
+
+
+class _Book:
+    NAME = ""
+
+    def __init__(self, variant: str, *, name: str | None = None, limits: Limits | None = None):
+        self.variant = variant
+        self.name = name or self.NAME
+        self.limits = limits if limits is not None else VARIANTS[variant]
+
+    @property
+    def account_name(self) -> str:
+        return f"{self.name}/{self.variant}"
+
+    # --- alerts --------------------------------------------------------
+    def on_alert(self, event, parsed, now: datetime, ctx: BookCtx) -> list[Order]:
+        ek = alert_key(event.channel, event.message_id, event.id, 0)
+        if event.kind == "delete":
+            ctx.log(now, ek, "delete_logged")
+            return []
+        if event.kind == "new" and event.id in ctx.shared.duplicates:
+            ctx.log(now, ek, "duplicate_ignored")
+            return []
+        entries = [a for a in parsed if isinstance(a, EntryAlert)]
+        if event.kind == "edit":
+            return self._edit(event, entries, now, ctx, ek)
+        out: list[Order] = []
+        n = j = 0
+        for a in parsed:
+            if isinstance(a, EntryAlert):
+                key = alert_key(event.channel, event.message_id, event.id, n)
+                ctx.slots[(event.channel, event.message_id, n)] = key
+                out += self._enter(key, a, event, now, ctx)
+                n += 1
+                continue
+            keys, inferred = ctx.shared.links.get((event.id, j), ((), False))
+            j += 1
+            if not keys:
+                ctx.log(now, ek, "exit_unlinked")
+            for k in keys:
+                out += self._linked_exit(ctx.resolve(k), inferred, now, ctx)
+        return out
+
+    def _edit(self, event, entries, now, ctx: BookCtx, ek) -> list[Order]:
+        if not entries:
+            ctx.log(now, ek, "edit_ignored")
+            return []
+        out: list[Order] = []
+        for n, a in enumerate(entries):
+            key = alert_key(event.channel, event.message_id, event.id, n)
+            slot = (event.channel, event.message_id, n)
+            prev = ctx.slots.get(slot)
+            if prev is None or prev in ctx.trades or ctx.working_for(prev, "open"):
+                ctx.log(now, key, "edit_ignored")
+                continue
+            ctx.slots[slot] = key
+            ctx.alias[prev] = key
+            out += self._enter(key, a, event, now, ctx)
+        return out
+
+    def _enter(self, key, a: EntryAlert, event, now, ctx: BookCtx) -> list[Order]:
+        try:
+            expiry = resolve_expiry(a.expiry_rule, event.read_at)
+            root, _ = option_root(a.underlying, expiry)
+        except (ValueError, KeyError):
+            ctx.log(now, key, "unresolvable")
+            return []
+        legs = [Leg(occ_schwab(root, expiry, a.right, a.short), "sell"),
+                Leg(occ_schwab(root, expiry, a.right, a.long), "buy")]
+        width = abs(a.long - a.short)
+        if a.credit is not None:
+            est = a.credit
+        else:   # risk estimated at the current mid (else zero credit) until the limit is set
+            cq = combo_quote(legs, ctx.latest([l.symbol for l in legs], now), credit=True)
+            est = (cq[0] + cq[1]) / 2 if cq else 0.0
+        est = min(max(est, 0.0), width)
+        collateral = (width - est) * 100
+        max_loss = collateral + 2 * commission(root, 1, 2)
+        prop = Proposal(key, a.underlying, a.right, a.short, a.long, expiry, legs, max_loss,
+                        collateral, expiry == now.astimezone(ET).date())
+        reasons = self.gate(prop, now, ctx)
+        ctx.decisions.append(DecisionRow(now, key, not reasons, reasons))
+        if reasons:
+            return []
+        order = ctx.new_order(key, legs, a.credit if a.credit is not None else 0.0, True, now,
+                              entry_deadline(event.read_at), "open")
+        return [ctx.place(order, _Meta(key, "entry", now, a.credit is None), max_loss, collateral)]
+
+    def gate(self, prop: Proposal, now, ctx: BookCtx) -> tuple[str, ...]:
+        raise NotImplementedError
+
+    def _linked_exit(self, key, inferred, now, ctx: BookCtx) -> list[Order]:
+        if key in ctx.account.positions:
+            ctx.trades[key].inferred = inferred
+            return self.channel_close(key, now, ctx)
+        if key in ctx.trades:
+            ctx.log(now, key, "exit_after_close_ignored")
+            return []
+        working = ctx.working_for(key, "open")
+        if working is not None:
+            ctx.account.cancel(working.id)
+        ctx.log(now, key, "exit_no_position")
+        return []
+
+    def channel_close(self, key, now, ctx: BookCtx) -> list[Order]:
+        raise NotImplementedError
+
+    # --- ticks ---------------------------------------------------------
+    def on_tick(self, now: datetime, ctx: BookCtx) -> list[Order]:
+        for oid in sorted(ctx.account.working):
+            o = ctx.account.working[oid].order
+            if o.purpose == "open" and now > o.deadline:
+                ctx.account.cancel(oid)
+                ctx.log(now, o.ref, "entry_unfilled")
+        return self.manage(now, ctx)
+
+    def manage(self, now: datetime, ctx: BookCtx) -> list[Order]:
+        return []
+
+
+class FollowBook(_Book):
+    """Copies every alert literally: 1 contract, no governor, no cap, exits only on the channel."""
+    NAME = "t1_follow"
+
+    def gate(self, prop, now, ctx):
+        if self.limits.balance is not None and not ctx.account.can_afford(prop.collateral):
+            return ("unaffordable",)
+        return ()
+
+    def channel_close(self, key, now, ctx):
+        legs = close_legs(ctx.account.positions[key].legs)
+        cq = ctx.fresh_combo(legs, now, credit=False)
+        limit = (cq[0] + cq[1]) / 2 if cq else 0.0
+        order = ctx.new_order(key, legs, limit, False, now, now + FOLLOW_EXIT_DEADLINE, "close")
+        return [ctx.place(order, _Meta(key, "channel_exit", now, cq is None))]
+
+    def manage(self, now, ctx):
+        out = []
+        for oid in sorted(ctx.account.working):
+            o = ctx.account.working[oid].order
+            if o.purpose != "close":
+                continue
+            meta = ctx.meta[oid]
+            if now > o.deadline:
+                ctx.account.cancel(oid)
+                ctx.log(now, o.ref, "exit_unfilled")
+                continue
+            if meta.mid_pending or now - meta.priced_at < FOLLOW_REPRICE:
+                continue
+            cq = ctx.fresh_combo(o.legs, now, credit=False)
+            if cq is None:
+                continue
+            limit = min(round(o.limit + FOLLOW_STEP, 6), cq[1])
+            if limit > o.limit + EPS:
+                out.append(ctx.reprice(o, limit, now))
+            else:
+                meta.priced_at = now
+        return out
+
+
+class DisciplinedBook(_Book):
+    """Same alerts through the governor, plus desk exits: 60% take profit, 2x stop, time and
+    event exits, and channel exits at the natural price."""
+    NAME = "t1_disciplined"
+
+    def gate(self, prop, now, ctx):
+        acct = ctx.account
+        syms = [l.symbol for p in acct.positions.values() for l in p.legs]
+        decision = check_entry(acct, prop, now, ctx.latest(syms, now), list(ctx.shared.calendar),
+                               ctx.losses_today())
+        return decision.reasons
+
+    def channel_close(self, key, now, ctx):
+        tp = ctx.working_for(key, "close")
+        if tp is not None and ctx.meta[tp.id].reason != "take_profit":
+            ctx.log(now, key, "exit_already_working")
+            return []
+        if tp is not None:
+            ctx.account.cancel(tp.id)
+        ctx.pending_urgent[key] = "channel_exit"
+        return self._urgent(key, "channel_exit", now, ctx)
+
+    def _urgent(self, key, reason, now, ctx) -> list[Order]:
+        legs = close_legs(ctx.account.positions[key].legs)
+        cq = ctx.fresh_combo(legs, now, credit=False)
+        if cq is None:
+            return []           # placed at the first tick with fresh quotes
+        order = ctx.new_order(key, legs, cq[1], False, now, ctx.shared.settle_at, "close")
+        return [ctx.place(order, _Meta(key, reason, now))]
+
+    def _cutoff(self, pos) -> datetime:
+        close = datetime.combine(pos.expiry, early_close(pos.expiry) or CLOSE, ET)
+        return close - timedelta(minutes=30 if underlying(pos.root) in ETFS else 15)
+
+    def _spot(self, pos, now, ctx) -> float:
+        und = underlying(pos.root)
+        s = und if und in ETFS else index_symbol(und)
+        q = ctx.latest([s], now).get(s)
+        return q.last if q is not None and q.last is not None else math.nan
+
+    def manage(self, now, ctx):
+        out = []
+        for key in sorted(ctx.account.positions):
+            pos = ctx.account.positions[key]
+            wc = ctx.working_for(key, "close")
+            tp = None
+            if wc is not None:
+                meta = ctx.meta[wc.id]
+                if meta.reason == "take_profit":
+                    if now - wc.created_at < TP_WAIT:
+                        tp = wc             # an urgent exit may still replace it
+                    else:
+                        ctx.account.cancel(wc.id)   # unfilled after 60 s: re-evaluate
+                else:
+                    if now - meta.priced_at >= URGENT_REPRICE:
+                        cq = ctx.fresh_combo(wc.legs, now, credit=False)
+                        if cq is not None and abs(cq[1] - wc.limit) > EPS:
+                            out.append(ctx.reprice(wc, cq[1], now))
+                        elif cq is not None:
+                            meta.priced_at = now
+                    continue
+            legs = close_legs(pos.legs)
+            cq = ctx.fresh_combo(legs, now, credit=False)
+            if cq is None:
+                continue
+            exe = executable_debit(cq[0], cq[1], 0.5)
+            reason = ctx.pending_urgent.get(key)
+            if reason is None:
+                if exe >= STOP_MULTIPLE * pos.entry_credit - EPS:
+                    reason = "stop"
+                elif pos.expiry == now.astimezone(ET).date() and now >= self._cutoff(pos):
+                    reason = "time_exit"
+                else:
+                    spot = self._spot(pos, now, ctx)
+                    if event_exit_due(pos, now, list(ctx.shared.calendar), spot * EM_FRACTION,
+                                      spot):
+                        reason = "event_exit"
+            if reason is not None:
+                if tp is not None:
+                    ctx.account.cancel(tp.id)
+                out += self._urgent(key, reason, now, ctx)
+            elif tp is None and exe <= TP_FRACTION * pos.entry_credit + EPS:
+                order = ctx.new_order(key, legs, _ceil_cent(exe), False, now, now + TP_WAIT,
+                                      "close")
+                out.append(ctx.place(order, _Meta(key, "take_profit", now)))
+        return out

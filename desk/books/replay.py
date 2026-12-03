@@ -1,0 +1,271 @@
+"""Deterministic one-day replay of a channel's alerts through paper books.
+
+Pure logic except load_replay_input (reads books.db and channels.db, the latter read-only).
+Clock: whole seconds from 09:30 ET to the settlement time (close + 15 min). Alerts are applied at
+their read_at (pre-open alerts at 09:30), before that second's tick. Each tick: (1) try_fill every
+working order, (2) each book's on_tick, (3) settlement at the settlement time, (4) a mark on
+whole minutes. Every book gets its own fresh account; books share only read-only inputs.
+"""
+from __future__ import annotations
+
+import sqlite3
+from bisect import bisect_right
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Protocol
+
+from desk.alerts_rc import EntryAlert, OpenRef, link_exit, parse, resolve_expiry
+from desk.books.account import DayRecord, EquityPoint, SimAccount
+from desk.books.calendar import early_close, is_session, load_events
+from desk.books.followers import (AlertKey, BookCtx, DecisionRow, Shared, TradeRecord,
+                                  alert_key)
+from desk.books.governor import underlying
+from desk.books.model import Quote
+from desk.books.sim import CLOSE, ET, OPEN, combo_quote, try_fill
+
+__all__ = ["AlertKey", "BookResult", "ChannelEventRow", "DecisionRow", "ListQuoteSource",
+           "QuoteSource", "ReplayInput", "TradeRecord", "load_replay_input", "run_replay",
+           "settlement_time"]
+
+PROBE = 1e18     # limit that passes any price check: used to test only freshness and hours
+
+
+@dataclass(frozen=True)
+class ChannelEventRow:
+    id: int
+    channel: str
+    message_id: int
+    kind: str               # new | edit | delete
+    posted_at: datetime     # aware UTC
+    text: str
+    read_at: datetime       # aware UTC
+
+
+class QuoteSource(Protocol):
+    def latest(self, symbols, now: datetime) -> dict[str, Quote]: ...
+    def times(self, start: datetime, end: datetime) -> list[datetime]: ...
+
+
+class ListQuoteSource:
+    """In-memory quotes, bisect-indexed per symbol."""
+
+    def __init__(self, quotes: list[Quote]):
+        by: dict[str, list[Quote]] = {}
+        for q in quotes:
+            by.setdefault(q.symbol, []).append(q)
+        self._q = {s: sorted(v, key=lambda q: q.ts) for s, v in by.items()}
+        self._ts = {s: [q.ts for q in v] for s, v in self._q.items()}
+
+    def latest(self, symbols, now: datetime) -> dict[str, Quote]:
+        out = {}
+        for s in symbols:
+            ts = self._ts.get(s)
+            if not ts:
+                continue
+            i = bisect_right(ts, now)
+            if i:
+                out[s] = self._q[s][i - 1]
+        return out
+
+    def times(self, start: datetime, end: datetime) -> list[datetime]:
+        return sorted({t for ts in self._ts.values() for t in ts if start <= t <= end})
+
+
+@dataclass(frozen=True)
+class ReplayInput:
+    day: date
+    events: list[ChannelEventRow]
+    quotes: QuoteSource
+    settlements: dict           # underlying -> settlement value
+    prev_close: dict[str, float]    # account name -> previous close equity
+    calendar: tuple = ()        # economic events (desk.books.calendar.Event)
+
+
+@dataclass(frozen=True)
+class BookResult:
+    account: str
+    trades: list[TradeRecord]
+    equity: list[EquityPoint]
+    decisions: list[DecisionRow]
+    day: DayRecord
+
+
+def settlement_time(day: date) -> datetime:
+    return datetime.combine(day, early_close(day) or CLOSE, ET) + timedelta(minutes=15)
+
+
+def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Shared:
+    """Duplicates and channel-level exit links, computed once for every book."""
+    seen, dups, links = set(), set(), {}
+    open_refs: list[OpenRef] = []
+    for ev in events:
+        if ev.kind != "new":
+            continue
+        if (ev.channel, ev.message_id) in seen:
+            dups.add(ev.id)
+            continue
+        seen.add((ev.channel, ev.message_id))
+        n = j = 0
+        for a in parsed[ev.id]:
+            if isinstance(a, EntryAlert):
+                key = alert_key(ev.channel, ev.message_id, ev.id, n)
+                n += 1
+                try:
+                    expiry = resolve_expiry(a.expiry_rule, ev.read_at)
+                except ValueError:
+                    continue
+                open_refs.append(OpenRef(key, a.underlying, a.right, a.short, a.long, expiry,
+                                         ev.read_at))
+                continue
+            keys, inferred = link_exit(a, open_refs, ev.read_at)
+            links[(ev.id, j)] = (tuple(keys), inferred)
+            open_refs = [r for r in open_refs if r.key not in keys]
+            j += 1
+    return Shared(inp.day, inp.quotes, tuple(inp.calendar), settlement_time(inp.day),
+                  frozenset(dups), links)
+
+
+def _fill_step(ctx: BookCtx, now: datetime) -> None:
+    acct = ctx.account
+    for oid in sorted(acct.working):
+        if oid not in acct.working:
+            continue
+        order = acct.working[oid].order
+        quotes = ctx.latest([l.symbol for l in order.legs], now)
+        meta = ctx.meta[oid]
+        if meta.mid_pending:
+            probe = replace(order, limit=-PROBE if order.is_credit else PROBE)
+            if try_fill(probe, now, quotes) is None:
+                continue
+            bid, ask = combo_quote(order.legs, quotes, credit=order.is_credit)
+            acct.cancel(oid)
+            order = replace(order, limit=(bid + ask) / 2)
+            ctx.meta[order.id] = replace(meta, mid_pending=False)
+            ctx.apply_fill(order, order.limit, now)
+            continue
+        price = try_fill(order, now, quotes)
+        if price is not None:
+            ctx.apply_fill(order, price, now)
+
+
+def _settle(ctx: BookCtx, now: datetime, settlements: dict, day: date) -> None:
+    acct = ctx.account
+    for key in sorted(acct.positions):
+        pos = acct.positions[key]
+        if pos.expiry != day:
+            continue
+        value = settlements.get(underlying(pos.root))
+        t = ctx.trades[key]
+        if value is None:
+            t.reason = "unsettled"
+            continue
+        pnl = acct.settle(key, value, now)
+        t.closed_at, t.reason, t.pnl = now, "settled", pnl - t.open_commission
+        t.exit = round(pos.entry_credit - pnl / (100 * pos.qty), 6)
+
+
+def _mark(ctx: BookCtx, now: datetime) -> None:
+    syms = [l.symbol for p in ctx.account.positions.values() for l in p.legs]
+    ctx.account.mark(now, ctx.latest(syms, now))
+
+
+def _result(ctx: BookCtx, day: date) -> BookResult:
+    acct = ctx.account
+    trades = []
+    for t in sorted(ctx.trades.values(), key=lambda t: (t.opened_at, t.key)):
+        if t.closed_at is None:          # still open: report at the last mark
+            pos = acct.positions[t.key]
+            cost = pos.last_cost if pos.last_cost is not None else pos.entry_credit
+            pnl = (pos.entry_credit - cost) * 100 * pos.qty - t.open_commission
+            trades.append(TradeRecord(t.key, t.opened_at, t.entry, None, cost,
+                                      t.reason or "open", pnl, t.inferred))
+        else:
+            trades.append(TradeRecord(t.key, t.opened_at, t.entry, t.closed_at, t.exit,
+                                      t.reason, t.pnl, t.inferred))
+    return BookResult(acct.name, trades, list(acct.equity_ledger), list(ctx.decisions),
+                      acct.day_record(day))
+
+
+def run_replay(inp: ReplayInput, books: list) -> dict[str, BookResult]:
+    start = datetime.combine(inp.day, OPEN, ET)
+    end = settlement_time(inp.day)
+    events = sorted((e for e in inp.events if e.read_at <= end), key=lambda e: (e.read_at, e.id))
+    parsed = {e.id: (parse(e.text) if e.kind != "delete" else []) for e in events}
+    shared = _shared(inp, events, parsed)
+
+    runs = []
+    names = [b.account_name for b in books]
+    if len(set(names)) != len(names):
+        raise ValueError(f"duplicate account names: {names}")
+    for book in books:
+        acct = SimAccount(book.account_name, book.limits)
+        acct.start_day(inp.prev_close.get(acct.name, float(book.limits.balance or 0.0)))
+        runs.append((book, BookCtx(acct, shared)))
+
+    i, now = 0, start
+    while now <= end:
+        while i < len(events) and max(events[i].read_at, start) <= now:
+            ev = events[i]
+            at = max(ev.read_at, start).astimezone(ET)
+            for book, ctx in runs:
+                book.on_alert(ev, parsed[ev.id], at, ctx)
+            i += 1
+        for _, ctx in runs:
+            _fill_step(ctx, now)
+        for book, ctx in runs:
+            book.on_tick(now, ctx)
+        if now == end:
+            for _, ctx in runs:
+                _settle(ctx, now, inp.settlements, inp.day)
+        if now.second == 0:
+            for _, ctx in runs:
+                _mark(ctx, now)
+        now += timedelta(seconds=1)
+    return {ctx.account.name: _result(ctx, inp.day) for _, ctx in runs}
+
+
+# --- loading (the only I/O) ---------------------------------------------------------------
+def _iso(s: str) -> datetime:
+    d = datetime.fromisoformat(s)
+    return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d.astimezone(timezone.utc)
+
+
+def load_replay_input(store, channels_db: str, day: date,
+                      channel: str | None = None) -> ReplayInput:
+    if channel is None:
+        from desk.books.settings import BooksSettings
+        channel = BooksSettings.model_fields["FOLLOW_CHANNEL"].default
+    prev = day - timedelta(days=1)
+    while not is_session(prev):
+        prev -= timedelta(days=1)
+    lo = datetime.combine(prev, time(16, 0), ET)
+    hi = settlement_time(day)
+
+    conn = sqlite3.connect(f"file:{channels_db}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            "select id, channel, message_id, kind, posted_at, text, read_at from channel_events"
+            " where channel=? order by id", (channel,)).fetchall()
+    finally:
+        conn.close()
+    events = [ChannelEventRow(r[0], r[1], r[2], r[3], _iso(r[4]), r[5], _iso(r[6])) for r in rows]
+    events = sorted((e for e in events if lo <= e.read_at <= hi), key=lambda e: (e.read_at, e.id))
+
+    q_lo = datetime.combine(day, time(9, 25), ET)
+    pad = timedelta(minutes=1)
+    quotes = []
+    for r in store.conn.execute(
+            "select symbol, ts, bid, ask, last from quotes where ts >= ? and ts <= ?"
+            " order by symbol, ts",
+            ((q_lo - pad).astimezone(timezone.utc).isoformat(),
+             (hi + pad).astimezone(timezone.utc).isoformat())):
+        ts = _iso(r["ts"])
+        if r["bid"] is None or r["ask"] is None or not q_lo <= ts <= hi:
+            continue
+        quotes.append(Quote(r["symbol"], ts, float(r["bid"]), float(r["ask"]),
+                            None if r["last"] is None else float(r["last"])))
+    settlements = {r["underlying"]: float(r["value"]) for r in store.conn.execute(
+        "select underlying, value from settlements where day=? order by underlying",
+        (day.isoformat(),))}
+    return ReplayInput(day, events, ListQuoteSource(quotes), settlements, {},
+                       tuple(load_events()))

@@ -1,0 +1,165 @@
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
+from desk.books.account import Limits
+from desk.books.followers import DisciplinedBook, FollowBook
+from desk.books.model import Quote
+from desk.books.replay import ChannelEventRow, ListQuoteSource, ReplayInput, run_replay
+from desk.books.schwab import occ_schwab
+from desk.books.sim import ET
+
+DAY = date(2026, 12, 4)                    # Friday, not the third Friday: SPXW PM root
+BIG = Limits(100000, 5000, 5000, 20000)    # test-only limits so a 20-wide SPX spread passes
+CH = "T1"
+LONG_BID, LONG_ASK = 1.00, 1.05
+
+
+def at(h, m, s=0):
+    return datetime(2026, 12, 4, h, m, s, tzinfo=ET)
+
+
+def sym(right, strike):
+    return occ_schwab("SPXW", DAY, right, strike)
+
+
+def ev(eid, text, t, kind="new", msg=None):
+    utc = t.astimezone(timezone.utc)
+    return ChannelEventRow(eid, CH, eid if msg is None else msg, kind, utc, text, utc)
+
+
+def spread(short, long, t0, t1, bid, ask, right="C", step=1):
+    """Leg quotes every `step` seconds over [t0, t1] whose spread combo is (bid, ask) in both
+    the credit (open) and debit (close) orientation."""
+    out, t = [], t0
+    while t <= t1:
+        out.append(Quote(sym(right, short), t, bid + LONG_ASK, ask + LONG_BID))
+        out.append(Quote(sym(right, long), t, LONG_BID, LONG_ASK))
+        t += timedelta(seconds=step)
+    return out
+
+
+def run(events, quotes, books, settlements=None):
+    inp = ReplayInput(DAY, events, ListQuoteSource(quotes), settlements or {}, {})
+    return run_replay(inp, books)
+
+
+def codes(result):
+    return [(d.key, d.reasons) for d in result.decisions if not d.accepted]
+
+
+ENTRY_A = "Sell SPX 7410C n Buy 7430C n collect $730 for today"
+ENTRY_B = "Sell SPX 7410C n Buy 7425C n collect $500 for today"
+
+
+def test_follow_takes_overlap_literally():
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+              + [Quote(sym("C", 7425), at(10, 0, s), 2.0, 2.1) for s in range(60)])
+    # 7410/7425 combo credit: (8.25 - 2.1, 8.40 - 2.0) = (6.15, 6.40) -> 5.00 fills
+    events = [ev(1, ENTRY_A, at(10, 0, 0)), ev(2, ENTRY_B, at(10, 0, 10))]
+    res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    follow = res["t1_follow/unlimited"]
+    assert [t.key for t in follow.trades] == ["T1:1:1:0", "T1:2:2:0"]
+    disc = res["t1_disciplined/10k"]
+    assert [t.key for t in disc.trades] == ["T1:1:1:0"]
+    assert ("T1:2:2:0", ("overlap_short_strike",)) in codes(disc)
+
+
+def test_disciplined_10k_rejects_20_wide_spx_with_per_trade_cap():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [DisciplinedBook("10k")])
+    disc = res["t1_disciplined/10k"]
+    assert disc.trades == []
+    [row] = disc.decisions
+    assert row.accepted is False and "per_trade_cap" in row.reasons
+
+
+def test_follow_holds_to_settlement_without_exit():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [FollowBook("unlimited")],
+              settlements={"SPX": 7401.0})
+    [t] = res["t1_follow/unlimited"].trades
+    assert t.entry == pytest.approx(7.30)
+    assert t.reason == "settled"
+    assert t.closed_at == at(16, 15)
+    assert t.pnl == pytest.approx(730 - 2.50)       # open commission 2 legs x 1.25
+
+
+def test_missing_settlement_leaves_trade_unsettled():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [FollowBook("unlimited")])
+    [t] = res["t1_follow/unlimited"].trades
+    assert t.reason == "unsettled"
+    assert t.closed_at is None
+
+
+def test_disciplined_take_profit_at_60pct():
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+              + spread(7410, 7430, at(10, 5), at(10, 5, 30), 5.00, 5.10)
+              + spread(7410, 7430, at(10, 5, 31), at(10, 6), 4.30, 4.40))
+    res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [DisciplinedBook("10k", limits=BIG)])
+    [t] = res["t1_disciplined/10k"].trades
+    assert t.reason == "take_profit"
+    assert t.exit == pytest.approx(4.35)               # limit = exec 4.35 <= 0.60 x 7.30
+    assert t.closed_at == at(10, 5, 33)                 # placed 10:05:31, fills after 2 s delay
+
+
+def test_disciplined_stop_2x():
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+              + spread(7410, 7430, at(10, 5), at(10, 5, 10), 14.50, 14.70))
+    res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [DisciplinedBook("10k", limits=BIG)])
+    [t] = res["t1_disciplined/10k"].trades
+    assert t.reason == "stop"
+    assert t.exit == pytest.approx(14.70)               # natural ask
+    assert t.pnl < 0
+
+
+def test_disciplined_time_exit_at_1545():
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+              + spread(7410, 7430, at(15, 44), at(15, 46), 5.00, 5.10))
+    res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [DisciplinedBook("10k", limits=BIG)],
+              settlements={"SPX": 7401.0})
+    [t] = res["t1_disciplined/10k"].trades
+    assert t.reason == "time_exit"
+    assert t.exit == pytest.approx(5.10)
+    assert t.closed_at == at(15, 45, 2)
+
+
+def test_channel_exit_after_own_take_profit_is_ignored():
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+              + spread(7410, 7430, at(10, 5), at(10, 6), 4.30, 4.40)
+              + spread(7410, 7430, at(11, 0), at(11, 1), 4.30, 4.40))
+    events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Close 7410/7430 bear calls", at(11, 0))]
+    res = run(events, quotes, [DisciplinedBook("10k", limits=BIG), FollowBook("unlimited")])
+    disc = res["t1_disciplined/10k"]
+    [t] = disc.trades
+    assert t.reason == "take_profit"
+    assert ("T1:1:1:0", ("exit_after_close_ignored",)) in codes(disc)
+    [f] = res["t1_follow/unlimited"].trades
+    assert f.reason == "channel_exit" and f.exit == pytest.approx(4.35)
+
+
+def test_generic_exit_links_identically_for_both_books():
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+              + spread(7410, 7430, at(11, 0), at(11, 1), 5.00, 5.10))
+    events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Pl book gains", at(11, 0))]
+    res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    [f] = res["t1_follow/unlimited"].trades
+    [d] = res["t1_disciplined/10k"].trades
+    assert (f.key, f.reason, f.inferred_link) == ("T1:1:1:0", "channel_exit", True)
+    assert (d.key, d.reason, d.inferred_link) == ("T1:1:1:0", "channel_exit", True)
+    assert f.exit == pytest.approx(5.05)                # follow: mid
+    assert d.exit == pytest.approx(5.10)                # disciplined: natural
+
+
+def test_follow_exit_reprices_by_5c_every_60s_capped_at_natural():
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+              + spread(7410, 7430, at(11, 0), at(11, 0, 1), 2.00, 2.20)
+              + spread(7410, 7430, at(11, 0, 2), at(11, 3), 2.16, 2.16))
+    events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Close 7410/7430 bear calls", at(11, 0, 1))]
+    res = run(events, quotes, [FollowBook("unlimited")])
+    [t] = res["t1_follow/unlimited"].trades
+    # limit 2.10 at 11:00:01, 2.15 at 11:01:01, then capped at natural 2.16 at 11:02:01
+    assert t.reason == "channel_exit"
+    assert t.exit == pytest.approx(2.16)
+    assert t.closed_at == at(11, 2, 3)
