@@ -194,6 +194,8 @@ everything ──► journal (books.db) ──► scorecard (daily / weekly)
 - **Quote recording:** from day one, the desk records the option quotes of every alerted or candidate contract
   minute by minute. There is no SPX option history to replay otherwise, so these recorded quotes are what the first
   milestone and every later replay run on.
+  The recorder polls from 20:00 ET the evening before a session day through 17:00 ET on it (close + 60 min, which
+  keeps the settlement retries), so `t1_follow`'s out-of-hours fills have quotes (ruling R44 of 2026-12-03).
 
 ### 6.2 Books (v1)
 
@@ -246,6 +248,11 @@ none is fitted further on 2026 data, which is development data (section 7).
     reader's `read_at`), not the message's posted minute. A fill needs a quote observed after receipt plus the
     modelled submission delay. The limit is the alert's quoted credit if given, else mid at that moment. An unfilled
     limit expires after 10 minutes and is recorded as unfilled.
+  - **Any hour (owner decision 2026-12-03, ruling R43):** `t1_follow` does what the owner does, blindly, so it is not
+    limited to regular hours. Its entries and channel exits fill pre-market, after-market or overnight whenever every
+    leg has a live quote (seen within 5 s, observed at least 2 s after submission); the entry deadline is receipt +
+    10 minutes. If no leg-complete live quote exists at all in that window (that contract's market is shut), the
+    entry gets a second window at the next regular open + 10 minutes. The log records which window filled it.
   - **Settlement:** index options settle at their official settlement value (AM or PM per contract, cash). ETF options
     settle at intrinsic value from the 16:00 close, with assignment of an in-the-money short assumed.
   - **Capital:** each variant has its own balance. An alert whose collateral doesn't fit the remaining cash is recorded
@@ -259,6 +266,10 @@ none is fitted further on 2026 data, which is development data (section 7).
 - **Variants:** `/10k` and `/1k`, matching `t1_follow`'s funded variants.
 - **Entries:** the governor's checks apply in full (time rules, events, whole-position and overlap check, daily cap,
   no multipliers). Every rejection is logged with its reason.
+- **Entries received before 09:45 ET (owner decision 2026-12-03, ruling R42):** an alert received pre-open, in the
+  first 15 minutes, overnight or over a weekend is not rejected with `first_15_min`; it is held and decided by the
+  governor at 09:45:00 ET of its session (that is the governor's clock), with a 09:55:00 deadline. A channel exit
+  before 09:45 cancels the held entry (`exited_before_decision`). `t1_disciplined` still fills only in regular hours.
 - **Exits:** whichever comes first of:
   - take profit when the cost to close ≤ 60% of the entry credit (that is, 40% of the credit kept)
   - stop when the cost to close ≥ 2× the entry credit
@@ -314,7 +325,8 @@ none is fitted further on 2026 data, which is development data (section 7).
 
 - **`sim`:** the one fill model for every paper book and product.
   - **When an order can fill:** only after the decision time plus a modelled submission delay (default 2 s), on fresh
-    quotes for **all** legs (no leg quote older than 5 s), and only at a price that satisfies its limit.
+    quotes for **all** legs (no leg quote older than 5 s), and only at a price that satisfies its limit. Regular hours
+    only, except `t1_follow` orders, which fill at any hour (ruling R43 of 2026-12-03, section 6.2).
   - **What it costs:** for a combo quoted at bid B / ask A (width W = A − B), with an improvement fraction f
     (starting at 0.5, set by calibration):
     - **Selling for a credit** (entries): executable credit = B + f × W. A sell limit fills if executable credit ≥
@@ -351,7 +363,8 @@ none is fitted further on 2026 data, which is development data (section 7).
 - **Whole-position check:** before any order, compute the combined position per underlying and expiry. Reject if
   it widens a spread, removes a protecting leg, overlaps a strike already short, or pushes max loss over the cap.
 - **Time rules:**
-  - no entries in the first 15 min of regular hours
+  - no entries in the first 15 min of regular hours (for `t1_disciplined`, alerts received before 09:45 are held and
+    decided at 09:45 instead, ruling R42 of 2026-12-03)
   - no entries from 10 min before to 15 min after a scheduled event: FOMC, CPI, NFP, PCE and GDP, from a dated
     calendar file kept in the repo and refreshed weekly
   - no new 0DTE entries after 15:00 ET

@@ -22,8 +22,13 @@ PAIRS = (("t1_follow/10k", "t1_disciplined/10k"), ("t1_follow/1k", "t1_disciplin
 SIGN = ("Sign convention: differences are disciplined minus follower. The follower-only group "
         "is the follower's raw P&L and enters the total as -(follower P&L).")
 NOTES = [
-    "- Ruling R24: alerts received before the open are decided at 09:30 ET, so t1_disciplined "
-    "rejects them with first_15_min (the governor's rule); t1_follow takes them.",
+    "- Ruling R43 (owner, 2026-12-03): t1_follow acts on every alert as it is received, pre- and "
+    "after-market included, filling within 10 minutes on live quotes for every leg; if none "
+    "existed (that market was shut), it gets a second window at the next open + 10 minutes.",
+    "- Ruling R42 (owner, 2026-12-03): t1_disciplined holds entries received before 09:45 ET "
+    "(pre-open, the first 15 minutes, overnight) and decides them at 09:45 ET with a 09:55 "
+    "deadline, so they are no longer rejected with first_15_min; a channel exit before then "
+    "cancels the held entry (exited_before_decision). It fills in regular hours only.",
     f"- Expected move for event exits is a placeholder: EM_FRACTION = {EM_FRACTION:.0%} of spot, "
     "not the ATM straddle (no implied-move source yet).",
     "- Unsettled trades expired with no recorded settlement value (or are AM-settled); they are "
