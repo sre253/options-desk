@@ -295,6 +295,16 @@ none is fitted further on 2026 data, which is development data (section 7).
     only create a new, later decision.
 - **Until Dec 17,** `rc_follow` follows RC Premium the same way, for information.
 
+### 6.2a Owner rulings for milestone 2 (2026-12-03)
+
+- **R50 (2026-12-03):** `t1_follow`/`rc_follow` sell at the market. The entry limit is the natural credit (combo bid) of the first leg-complete live quote observed at least 2 s after receipt. The alert's own credit is kept for reporting as `alert_price`.
+- **R51 (2026-12-03):** a generic exit ("take gains" with no strikes or side) links only to the spreads named in a screenshot from the same channel, posted within ±120 s. Otherwise it is `exit_unlinked`. The latest-trade inference is removed.
+- **R52 (2026-12-03):** a conditional exit ("when/if/once you see … in gains, book …") is not an exit.
+- **R53 (2026-12-03):** `rc_fade` trades XSP. An SPX 5-wide at-the-money spread exceeds the $200 per-trade cap. Width 2 on 10k, 1 on 1k.
+- **R54 (2026-12-03):** `premium` trades XSP and SPY, width 2 on 10k and 1 on 1k. It is evaluated every 30 min from 10:00 to 15:00 ET.
+- **R55 (2026-12-03):** the paper runner re-runs today's replay to "now" every 60 s, rather than keeping a long-lived incremental engine.
+- **R56 (2026-12-03):** the pre-registered tuning variants listed in Tasks 7 and 8 of the milestone 2 plan (`docs/superpowers/plans/2026-12-04-books-milestone-2.md`): `rc_fade` (0.40, 2.0, 60), `rc_fade_tp30` (0.30, 2.0, 60), `rc_fade_hold` (0.40, 2.0, None), and `premium` (1.2), `premium_iv11` (1.1), each in 10k and 1k.
+
 ### 6.3 Products, sizing and schedules
 
 | Product | Where | Strikes / width | Paper sizing ($10k reference) | Live ($1k) |
@@ -326,7 +336,7 @@ none is fitted further on 2026 data, which is development data (section 7).
 - **`sim`:** the one fill model for every paper book and product.
   - **When an order can fill:** only after the decision time plus a modelled submission delay (default 2 s), on fresh
     quotes for **all** legs (no leg quote older than 5 s), and only at a price that satisfies its limit. Regular hours
-    only, except `t1_follow` orders, which fill at any hour (ruling R43 of 2026-12-03, section 6.2).
+    only, except `t1_follow` orders, which fill at any hour (ruling R43 of 2026-12-03, section 6.2). `t1_follow`/`rc_follow` entry limits follow R50 (section 6.2a).
   - **What it costs:** for a combo quoted at bid B / ask A (width W = A − B), with an improvement fraction f
     (starting at 0.5, set by calibration):
     - **Selling for a credit** (entries): executable credit = B + f × W. A sell limit fills if executable credit ≥
@@ -542,7 +552,7 @@ Every book gets the same report:
 |---|---|
 | Dec 3–7 | Event journal, alert parser (with the blind-labelled check), quote recorder, `sim` fill model, governor, `t1_follow` and `t1_disciplined`. Tests first. Quote recording starts as soon as a quote source is up |
 | First recorded full day (target Dec 8–10) | **Milestone 1:** that day replayed end to end through `t1_follow` and `t1_disciplined`, with two reproducible equity curves and every dollar of difference explained. Acceptance tests: the credit/debit fill fixtures (6.4), and the three-group attribution summing exactly to the equity difference at the cutoff mark |
-| After milestone 1 | `rc_fade`, `premium`, `rc_follow` added; paper runs daily; alerts to the books Telegram group |
+| Dec 4–8 (milestone 2) | Own books (`rc_fade`, `premium`) on paper; own books start their forward sessions on Dec 8. After milestone 1: `rc_follow` added; paper runs daily; alerts to the books Telegram group |
 | After the login isolation test passes (weekend Dec 5–6) | Index books start on `sim` with Schwab quotes; `schwab_live` is built and dry-run |
 | Dec 17 | Final RC archive export; `rc_follow` ends |
 | Dec 18–22 | Live executor + Telegram confirmation tested with a paper dry run |
