@@ -113,24 +113,34 @@ class SimAccount:
         cash = self.available_cash()
         return True if cash is None else collateral <= cash + EPS
 
+    @staticmethod
+    def _aware(ts: datetime) -> datetime:
+        if ts.tzinfo is None:
+            raise ValueError("timestamp must be timezone-aware")
+        return ts
+
     def _day(self, ts: datetime) -> _Day:
+        self._aware(ts)
         d = ts.astimezone(ET).date()
         if d not in self._days:
             self._days[d] = _Day(e0=self._e0)
         return self._days[d]
 
     def _evaluate(self, now: datetime, quotes: dict[str, Quote]):
-        """(equity, stale, {ref: marked loss}, {ref: fresh cost}) without side effects."""
+        """(equity, stale, {ref: marked loss}, {ref: priced cost}) without side effects."""
+        self._aware(now)
         equity = (self.limits.balance or 0.0) + self.adjustments + self.realised
         stale = False
-        losses, costs = {}, {}   # costs holds fresh costs only
+        losses, costs = {}, {}   # costs holds priced costs only
         for ref, pos in self.positions.items():
             cost, is_stale = mark_to_close(pos.legs, quotes, now)
-            if cost is None or is_stale:
+            if cost is None:
                 stale = True
                 cost = pos.last_cost if pos.last_cost is not None else pos.entry_credit
             else:
-                costs[ref] = cost
+                cost /= pos.qty         # per-spread price; legs carry the position qty
+                costs[ref] = cost       # priced, even if stale, is the newest information
+                stale = stale or is_stale
             equity += (pos.entry_credit - cost) * 100 * pos.qty
             losses[ref] = max(0.0, (cost - pos.entry_credit) * 100 * pos.qty)
         return equity, stale, losses, costs
@@ -152,10 +162,15 @@ class SimAccount:
     def submit(self, order: Order, max_loss: float, collateral: float) -> None:
         self.working[order.id] = _Working(order, max_loss, collateral)
 
+    def _drop_working(self, ref: str) -> None:
+        for oid in [i for i, w in self.working.items() if w.order.ref == ref]:
+            del self.working[oid]
+
     def cancel(self, order_id: str) -> None:
         self.working.pop(order_id, None)
 
     def open(self, order: Order, fill_price: float, ts: datetime) -> Position:
+        self._aware(ts)
         self.working.pop(order.id, None)
         parsed = [parse_occ_schwab(leg.symbol) for leg in order.legs]
         strikes = sorted({p[3] for p in parsed})
@@ -170,22 +185,26 @@ class SimAccount:
         return pos
 
     def close(self, ref: str, price: float, ts: datetime, reason: str) -> float:
+        self._aware(ts)
         pos = self.positions.pop(ref)       # KeyError if unknown
         pnl = ((pos.entry_credit - price) * 100 * pos.qty
                - commission(pos.root, pos.qty, 2))
         self.realised += pnl
+        self._drop_working(ref)
         self.closed.append((ref, pnl, ts, reason))
         return pnl
 
     def settle(self, ref: str, value: float, ts: datetime) -> float:
+        self._aware(ts)
         pos = self.positions.pop(ref)       # KeyError if unknown
         cost = 0.0
         for leg in pos.legs:
             _, _, right, strike = parse_occ_schwab(leg.symbol)
             intrinsic = max(0.0, value - strike) if right == "C" else max(0.0, strike - value)
             cost += leg.qty * intrinsic * (1 if leg.side == "sell" else -1)
-        pnl = (pos.entry_credit - cost) * 100 * pos.qty
+        pnl = (pos.entry_credit - cost / pos.qty) * 100 * pos.qty
         self.realised += pnl
+        self._drop_working(ref)
         self.closed.append((ref, pnl, ts, "settle"))
         return pnl
 
@@ -210,5 +229,7 @@ class SimAccount:
         self._e0 = prev_close_equity + deposits
 
     def day_record(self, day: date) -> DayRecord:
+        if not isinstance(day, date) or isinstance(day, datetime):
+            raise ValueError("day must be a date")
         d = self._days.get(day) or _Day(e0=self._e0)
         return DayRecord(day, d.e0, d.halts, d.worst, d.worst_w, d.breach)

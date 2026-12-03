@@ -152,18 +152,23 @@ def test_can_afford_1k():
     assert a.can_afford(1000.01) is False
 
 
-def test_stale_mark_reuses_last_cost_and_flags():
+def test_stale_but_priced_uses_that_cost_and_flags():
     a = acct()
     a.start_day(1000)
     a.open(put_spread("p1"), 0.50, NOW)
     fresh = a.mark(NOW, put_quotes(0.80))
     assert fresh.stale is False
-    later = NOW.replace(minute=5)
-    old = put_quotes(2.0, ts=NOW)                # 5 minutes old
-    pt = a.mark(later, old)
+    pt = a.mark(NOW.replace(minute=5), put_quotes(2.0, ts=NOW))   # 5 minutes old
     assert pt.stale is True
-    assert pt.equity == pytest.approx(fresh.equity)
-    missing = a.mark(later.replace(minute=6), {})
+    assert pt.equity == pytest.approx(1000 - 1.3 - 150.0)
+
+
+def test_missing_quotes_reuse_last_cost_and_flag():
+    a = acct()
+    a.start_day(1000)
+    a.open(put_spread("p1"), 0.50, NOW)
+    fresh = a.mark(NOW, put_quotes(0.80))
+    missing = a.mark(NOW.replace(minute=6), {})
     assert missing.stale is True
     assert missing.equity == pytest.approx(fresh.equity)
 
@@ -215,3 +220,54 @@ def test_settle_spx_bear_call_itm():
     a.open(o, 7.50, NOW)
     a.settle("c1", 7410.0, NOW)
     assert a.realised == pytest.approx((7.50 - 10.00) * 100 - 2.5)
+
+
+def order2(oid):
+    return order(oid, [Leg(SP, "sell", 2), Leg(LP, "buy", 2)])
+
+
+def test_qty2_mark_equity_not_squared():
+    a = acct("10k")
+    a.open(order2("p1"), 0.60, NOW)
+    pt = a.mark(NOW, put_quotes(0.60))   # per-spread cost 0.60 -> 2 x 0.60 package
+    assert pt.equity == pytest.approx(10000 - 2.6)
+
+
+def test_qty2_settle_per_spread():
+    a = acct("10k")
+    a.open(order2("p1"), 0.60, NOW)
+    a.settle("p1", 99.5, NOW)
+    assert a.realised == pytest.approx(20.0 - 2.6)
+
+
+def test_qty2_reserve_ok():
+    a = acct()
+    a.start_day(1000)
+    a.open(order2("p1"), 0.60, NOW)           # collateral 80, max loss 85.2, loss 2.6
+    q = put_quotes(0.60)
+    assert a.positions["p1"].max_loss == pytest.approx(85.2)
+    assert a.reserve_ok(10, NOW, q) is True   # 2.6 + 85.2 + 10
+    assert a.reserve_ok(20, NOW, q) is False
+
+
+def test_close_and_settle_drop_matching_working_orders():
+    a = acct()
+    a.open(put_spread("p1"), 0.60, NOW)
+    a.submit(order("x1", [Leg(SP, "buy"), Leg(LP, "sell")], "p1", False, "close"), 0.0, 0.0)
+    a.close("p1", 0.2, NOW, "tp")
+    assert not a.working
+    a.open(put_spread("p2"), 0.60, NOW)
+    a.submit(order("x2", [Leg(SP, "buy"), Leg(LP, "sell")], "p2", False, "close"), 0.0, 0.0)
+    a.settle("p2", 105.0, NOW)
+    assert not a.working
+
+
+def test_naive_datetime_raises():
+    a = acct()
+    naive = datetime(2026, 12, 4, 10, 0)
+    with pytest.raises(ValueError):
+        a.mark(naive, {})
+    with pytest.raises(ValueError):
+        a.reserve_ok(1, naive, {})
+    with pytest.raises(ValueError):
+        a.open(put_spread("p1"), 0.6, naive)
