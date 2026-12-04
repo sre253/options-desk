@@ -31,3 +31,14 @@ def test_delta():
 def test_year_fraction():
     now = datetime(2026, 12, 3, 21, 0, tzinfo=timezone.utc)  # 16:00 ET
     assert abs(year_fraction(now, date(2026, 12, 4), "SPY") - 1 / 365) < 1e-9
+
+
+def test_iv_none_for_tiny_or_nonpositive_price():
+    assert implied_vol(0.0, "C", 100, 100, 1, 0.04) is None
+    assert implied_vol(0.001, "C", 150, 100, 1e-5, 0.04) is None
+    assert implied_vol(0.001, "P", 100, 50, 0.5, 0.04) is None
+
+
+def test_year_fraction_clamped():
+    late = datetime(2026, 12, 5, 21, 0, tzinfo=timezone.utc)
+    assert year_fraction(late, date(2026, 12, 4), "SPY") == 0.0

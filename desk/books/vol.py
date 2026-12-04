@@ -40,7 +40,12 @@ def delta(right: str, S: float, K: float, T: float, r: float, sigma: float) -> f
 
 def implied_vol(price: float, right: str, S: float, K: float, T: float, r: float) -> float | None:
     lo, hi = 0.01, 5.0
-    if T <= 0 or price < bs_price(right, S, K, T, r, lo) or price > bs_price(right, S, K, T, r, hi):
+    if T <= 0 or price <= 0:
+        return None
+    intrinsic = max((S - K) if right == "C" else (K - S), 0.0)
+    if price < intrinsic + 0.005:   # a sub-half-cent time value carries no vol information
+        return None
+    if price < bs_price(right, S, K, T, r, lo) or price > bs_price(right, S, K, T, r, hi):
         return None
     while hi - lo > 1e-4:
         mid = (lo + hi) / 2
@@ -52,4 +57,5 @@ def implied_vol(price: float, right: str, S: float, K: float, T: float, r: float
 
 
 def year_fraction(now: datetime, expiry: date, underlying: str) -> float:
-    return (settle_time(underlying, expiry) - now).total_seconds() / (365 * 86400)
+    """Years to settlement; 0.0 means expired (callers must skip), never negative."""
+    return max((settle_time(underlying, expiry) - now).total_seconds() / (365 * 86400), 0.0)

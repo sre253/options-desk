@@ -5,6 +5,7 @@ import math
 import statistics
 from datetime import date, datetime, time
 
+from desk.books.calendar import early_close
 from desk.books.model import DailyBar, Quote, is_live
 from desk.books.schwab import ET, occ_schwab
 from desk.strategy.credit_spread import trend
@@ -33,20 +34,31 @@ def trend_of(closes: list[float]):
 
 
 class DayTracker:
-    """Open (first price at/after 09:30:00 ET), high and low with their times."""
+    """Regular-session open (first price at/after 09:30:00 ET), high and low with their times.
+    Prints outside the session are ignored; a print on a new ET date resets the tracker."""
 
     def __init__(self) -> None:
+        self._reset(None)
+
+    def _reset(self, day: date | None) -> None:
+        self.day = day
         self.open: float | None = None
+        self.open_at: datetime | None = None
         self.high: float | None = None
         self.low: float | None = None
         self.high_at: datetime | None = None
         self.low_at: datetime | None = None
 
     def update(self, ts: datetime, price: float) -> None:
-        if ts.astimezone(ET).time() < OPEN:
+        if ts.tzinfo is None:
+            raise ValueError("DayTracker.update needs a timezone-aware ts")
+        local = ts.astimezone(ET)
+        if local.date() != self.day:
+            self._reset(local.date())
+        if local.time() < OPEN or local.time() > (early_close(local.date()) or time(16, 0)):
             return
         if self.open is None:
-            self.open = price
+            self.open, self.open_at = price, ts
         if self.high is None or price > self.high:
             self.high, self.high_at = price, ts
         if self.low is None or price < self.low:
@@ -59,7 +71,10 @@ def expected_move(quotes: dict[str, Quote], spot: float, root: str, expiry: date
     mids = []
     for right in ("C", "P"):
         q = quotes.get(occ_schwab(root, expiry, right, strike))
-        if not is_live(q, now):
+        if not is_live(q, now) or q.ask < q.bid:
             return None
-        mids.append((q.bid + q.ask) / 2)
+        mid = (q.bid + q.ask) / 2
+        if mid <= 0:
+            return None
+        mids.append(mid)
     return sum(mids)

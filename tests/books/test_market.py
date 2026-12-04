@@ -44,3 +44,32 @@ def test_expected_move():
     qs[p] = _q(p, old, 1.8, 2.0)
     assert expected_move(qs, 600.3, "SPY", exp, 1, now) is None
     assert expected_move({}, 600.3, "SPY", exp, 1, now) is None
+
+
+def test_day_tracker_after_hours_ignored():
+    t = DayTracker()
+    t.update(datetime(2026, 12, 3, 10, 0, tzinfo=ET), 100)
+    t.update(datetime(2026, 12, 3, 16, 30, tzinfo=ET), 150)
+    assert t.high == 100
+
+
+def test_day_tracker_new_day_reset_and_open_at():
+    t = DayTracker()
+    t.update(datetime(2026, 12, 3, 10, 0, tzinfo=ET), 100)
+    ts = datetime(2026, 12, 4, 9, 31, tzinfo=ET)
+    t.update(ts, 90)
+    assert (t.open, t.high, t.low, t.open_at) == (90, 90, 90, ts)
+
+
+def test_day_tracker_naive_raises():
+    import pytest
+    with pytest.raises(ValueError):
+        DayTracker().update(datetime(2026, 12, 3, 10, 0), 100)
+
+
+def test_expected_move_crossed_or_zero_mid():
+    now = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
+    exp = date(2026, 12, 4)
+    c, p = occ_schwab("SPY", exp, "C", 600), occ_schwab("SPY", exp, "P", 600)
+    assert expected_move({c: _q(c, now, 2.2, 2.0), p: _q(p, now, 1.8, 2.0)}, 600, "SPY", exp, 1, now) is None
+    assert expected_move({c: _q(c, now, 0, 0), p: _q(p, now, 1.8, 2.0)}, 600, "SPY", exp, 1, now) is None
