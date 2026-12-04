@@ -468,14 +468,17 @@ def _watch_own(store, sections, now: datetime, day: date) -> int:
     return max(cur.rowcount, 0)
 
 
-def _expire_outboxes(store, before: date, now: datetime, own_on: bool) -> None:
-    """An outbox of an earlier day not fully sent: log once (retries stopped at 23:59 ET)."""
+def _expire_outboxes(store, before: date, now: datetime) -> None:
+    """An outbox of an earlier day not fully sent: log once (retries stopped at 23:59 ET). A
+    finished day is skipped by its markers, without reading its outbox."""
     for d in store.outbox_days():
         if d >= before:
             continue
         p = d.isoformat()
-        if not store.was_sent(f"{p}|undelivered") and _lacking(store, d, own_on):
-            _undelivered(store, d, now, own_on)
+        if store.was_sent(f"{p}|undelivered") or store.was_sent(f"{p}|outbox_checked"):
+            continue
+        if _lacking(store, d, now):
+            _undelivered(store, d, now)
 
 
 def _check_prev_day(store, day: date, now: datetime) -> None:
@@ -496,22 +499,33 @@ def _scorecard_key(day: date, chat: str) -> str:
     return f"{day.isoformat()}|scorecard" if chat == MAIN else f"{day.isoformat()}|{chat}|scorecard"
 
 
-def _own_routed(store, day: date, own_on: bool) -> bool:
-    """Own routing is on, or the day's outbox was saved with the own scorecard."""
-    return own_on or any(k.split("|")[1:2] == [OWN_CHAT] for k, _ in store.outbox(day))
+def _own_routed(store, day: date) -> bool:
+    """The day's outbox was saved with the own scorecard: its rows are addressed by account
+    (own-book rows to the own chat), whatever the setting is now."""
+    return any(k.split("|")[1:2] == [OWN_CHAT] for k, _ in store.outbox(day))
 
 
-def _lacking(store, day: date, own_on: bool) -> list[str]:
-    """The chats (main, own) whose scorecard of `day` is not marked delivered."""
-    return [c for c in ((MAIN, OWN_CHAT) if _own_routed(store, day, own_on) else (MAIN,))
-            if not store.was_sent(_scorecard_key(day, c))]
+def _lacking(store, day: date, now: datetime | None = None) -> list[str]:
+    """The chats (main, own) whose scorecard of `day` is not marked delivered; own counts only
+    when the day's saved outbox has own rows. A day with the main scorecard delivered and no
+    own rows is settled ("{day}|outbox_checked"), so later runs do not read its outbox."""
+    d = day.isoformat()
+    main_done = store.was_sent(_scorecard_key(day, MAIN))
+    if main_done and (store.was_sent(_scorecard_key(day, OWN_CHAT))
+                      or store.was_sent(f"{d}|outbox_checked")):
+        return []
+    chats = (MAIN, OWN_CHAT) if _own_routed(store, day) else (MAIN,)
+    lacking = [c for c in chats if not store.was_sent(_scorecard_key(day, c))]
+    if not lacking and now is not None:
+        store.mark_sent(f"{d}|outbox_checked", now, status="marker")
+    return lacking
 
 
-def _undelivered(store, day: date, now: datetime, own_on: bool = False) -> None:
+def _undelivered(store, day: date, now: datetime) -> None:
     sent = store.sent_keys(f"{day.isoformat()}|", statuses=("sent",))
     box = store.outbox(day)
-    routed = _own_routed(store, day, own_on)
-    for chat in _lacking(store, day, own_on) or [MAIN]:
+    routed = _own_routed(store, day)
+    for chat in _lacking(store, day) or [MAIN]:
         left = sum(1 for k, _ in box if k not in sent and chat_of(k, routed) == chat)
         log.warning("scorecard %s not delivered: %d final messages unsent (%s chat)",
                     day.isoformat(), left, chat)
@@ -612,23 +626,25 @@ def _final_step(now, et, day: date, settings, store, channels_db: str, telegram,
                 budget: int, sleep, t0: float, own_telegram=None) -> int:
     d = day.isoformat()
     own_on, channels = _channels(telegram, own_telegram)
-    if store.was_sent(f"{d}|undelivered") or not _lacking(store, day, own_on):
+    if store.was_sent(f"{d}|undelivered") or not _lacking(store, day, now):
         return 0
     if not store.was_sent(f"{d}|final"):
         _final(now, day, settings, store, channels_db, accounts, own_on)
     if not channels:
         return 0
     sent = store.sent_keys(f"{d}|")
+    routed = _own_routed(store, day)    # the saved rows decide, not today's setting
     todo = [(k, t) for k, t in store.outbox(day) if k not in sent]
     if et.time() >= LAST_SEND:
-        _undelivered(store, day, now, own_on)
+        _undelivered(store, day, now)
         return 0
-    n, _ = _send_routed([(chat_of(k, own_on), k, t) for k, t in todo], store, channels, now,
+    n, _ = _send_routed([(chat_of(k, routed), k, t) for k, t in todo], store, channels, now,
                         budget, sleep)
     delivered = store.sent_keys(f"{d}|", statuses=("sent",))
     for chat in channels:
-        if all(k in delivered for k, _ in store.outbox(day) if chat_of(k, own_on) == chat):
+        if all(k in delivered for k, _ in store.outbox(day) if chat_of(k, routed) == chat):
             store.mark_sent(_scorecard_key(day, chat), now)
+    _lacking(store, day, now)           # settles a day with nothing more to deliver
     # else: a row ended failed (or more are pending): the 23:59 line reports it
     _log_run(et, len(todo), n, 0, True, t0)
     return n
@@ -640,8 +656,7 @@ def run_once(now: datetime, settings, store, channels_db: str, telegram, client,
     books' chat (None or unconfigured: everything goes to `telegram`)."""
     et = now.astimezone(ET)
     day = et.date()
-    own_on = _channels(telegram, own_telegram)[0]
-    _expire_outboxes(store, day, now, own_on)
+    _expire_outboxes(store, day, now)
     n = login_reminder(et, now, settings, store, telegram, MAX_PER_RUN, sleep)
     accounts = alert_accounts(settings)
     t0 = _time.monotonic()
@@ -743,6 +758,9 @@ def main(argv=None, settings=None, store=None, telegram=None, client=_NO_CLIENT,
     own_on = own_telegram.configured
     log.info("own-book alerts routing: %s", "on (own group)" if own_on else
              "off (all alerts to the main group)")
+    if own_on and not telegram.configured:
+        log.warning("BOOKS_TELEGRAM_CHAT_ID not set but BOOKS_TELEGRAM_OWN_CHAT_ID is: "
+                    "follow-book alerts and the main scorecard are not sent")
     warn_unknown_accounts(settings)
     if client is _NO_CLIENT:
         client = make_client()

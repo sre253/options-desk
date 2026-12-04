@@ -929,3 +929,59 @@ def test_undelivered_at_2359_names_the_chat(desk, caplog):
     msgs = [r.getMessage() for r in caplog.records if "not delivered" in r.getMessage()]
     assert len(msgs) == 1 and msgs[0].endswith("(own chat)") and "main" not in msgs[0]
     assert store.was_sent("2026-12-04|undelivered")
+
+
+# --- fix round 1: outbox bookkeeping follows the saved rows -------------------------------
+def test_is_own_account_covers_every_own_book_and_no_follow_book():
+    from desk.books.report import is_own_account, make_own_books
+    names = {b.account_name for b in make_own_books()}
+    assert len(names) == 10 and all(is_own_account(n) for n in names)
+    assert not any(is_own_account(a) for a in
+                   ("t1_follow/10k", "rc_follow/1k", "t1_disciplined/10k", "scorecard", "own"))
+
+
+def next_day(cfg, store, tg, own, t):
+    return go2(cfg, store, tg, own, t)
+
+
+def test_i1_a_past_day_without_own_rows_is_not_reported_when_own_is_turned_on(desk, caplog):
+    cfg, store = desk
+    tg = FakeTelegram()
+    finish(cfg, store, tg, None)                      # delivered with own routing off
+    assert store.was_sent("2026-12-04|scorecard")
+    own = FakeTelegram()
+    with caplog.at_level(logging.WARNING):
+        go2(cfg, store, tg, own, at(10, 0, day=date(2026, 12, 7)))
+    assert "not delivered" not in caplog.text and own.sent == []
+    assert not store.was_sent("2026-12-04|undelivered")
+
+
+def test_i2_a_finished_past_day_does_not_read_its_outbox_again(desk, monkeypatch):
+    cfg, store = desk
+    tg = FakeTelegram()
+    finish(cfg, store, tg, None)
+    go2(cfg, store, tg, None, at(10, 0, day=date(2026, 12, 7)))     # settles the day
+    reads = []
+    real = store.outbox
+    monkeypatch.setattr(store, "outbox", lambda d: reads.append(d) or real(d))
+    go2(cfg, store, tg, None, at(10, 1, day=date(2026, 12, 7)))
+    go2(cfg, store, tg, FakeTelegram(), at(10, 2, day=date(2026, 12, 7)))
+    assert DAY not in reads
+
+
+def test_i3_own_rows_stay_addressed_to_own_when_routing_is_turned_off(desk, caplog):
+    cfg, store = desk
+    tg, own = FakeTelegram(), FakeTelegram()
+    own.refuse_all = "fault"
+    go2(cfg, store, tg, own, at(16, 20))                  # saves the outbox with own rows
+    sent_main = list(tg.sent)
+    tg2 = FakeTelegram()
+    with caplog.at_level(logging.WARNING):
+        for m in range(21, 26):
+            go2(cfg, store, tg2, None, at(16, m))         # own routing now off
+        go2(cfg, store, tg2, None, at(23, 59))
+    assert not any(is_own_msg(m) or "|own|" in m for m in tg2.sent)
+    assert not any(is_own_msg(m) for m in sent_main)
+    assert store.was_sent("2026-12-04|scorecard") and not store.was_sent("2026-12-04|own|scorecard")
+    msgs = [r.getMessage() for r in caplog.records if "not delivered" in r.getMessage()]
+    assert len(msgs) == 1 and msgs[0].endswith("(own chat)")
