@@ -99,7 +99,7 @@ def write_csvs(res: dict[str, BookResult], base: Path) -> list[Path]:
     return paths
 
 
-def _section(label: str, inp, res: dict[str, BookResult], reproducible: bool, h: str) -> list:
+def _section(label: str, events, res: dict[str, BookResult], reproducible: bool, h: str) -> list:
     L = [f"reproducible: {'yes' if reproducible else 'no'}", "", f"{h} Day records", "",
          "| account | e0 | entry halts | worst marked loss | worst with working | breach |",
          "|---|---|---|---|---|---|"]
@@ -108,16 +108,19 @@ def _section(label: str, inp, res: dict[str, BookResult], reproducible: bool, h:
         L.append(f"| {name} | {d.e0:.2f} | {d.entry_halts} | {d.worst_marked_loss:.2f} | "
                  f"{d.worst_with_working:.2f} | {'yes' if d.breach else 'no'} |")
     L += ["", f"{h} Data quality", "",
-          "| account | unsettled trades | stale mark points | mark points |", "|---|---|---|---|"]
+          "| account | unsettled trades | stale mark points | mark points | non-positive entries |",
+          "|---|---|---|---|---|"]
     for name, r in sorted(res.items()):
         unsettled = sum(1 for t in r.trades if t.reason == "unsettled")
         stale = sum(1 for p in r.equity if p.stale)
-        L.append(f"| {name} | {unsettled} | {stale} | {len(r.equity)} |")
+        # R50: a follow entry fills at the combo bid even when that natural credit is <= 0
+        free = sum(1 for t in r.trades if t.entry <= 0) if f"{label}_follow/" in name else 0
+        L.append(f"| {name} | {unsettled} | {stale} | {len(r.equity)} | {free} |")
     L += ["", f"{h} Coverage funnel", "",
           "| account | received | supported | affordable | filled | closed |",
           "|---|---|---|---|---|---|"]
     for name, r in sorted(res.items()):
-        f = funnel(r, inp.events)
+        f = funnel(r, events)
         L.append(f"| {name} | {f.received} | {f.supported} | {f.affordable} | {f.filled} | "
                  f"{f.closed} |")
     L += ["", f"{h} Slippage vs alert price (R50)", "",
@@ -154,17 +157,17 @@ def _section(label: str, inp, res: dict[str, BookResult], reproducible: bool, h:
 
 
 def render(day: date, sections: list[tuple]) -> str:
-    """sections: (label, ReplayInput, results, reproducible) per channel, in order."""
+    """sections: (label, events, results, reproducible) per channel, in order."""
     L = [f"# Books report {day.isoformat()}", "", "## Notes", ""] + NOTES + ["", SIGN, ""]
-    for label, inp, res, reproducible in sections:
-        L += [f"## Channel {label}", ""] + _section(label, inp, res, reproducible, "###") + [""]
+    for label, events, res, reproducible in sections:
+        L += [f"## Channel {label}", ""] + _section(label, events, res, reproducible, "###") + [""]
     return "\n".join(L).rstrip("\n") + "\n"
 
 
 def build_report(day: date, inp, res: dict[str, BookResult], reproducible: bool,
                  label: str = "t1") -> str:
     """One channel's report."""
-    return render(day, [(label, inp, res, reproducible)])
+    return render(day, [(label, inp.events, res, reproducible)])
 
 
 def main(argv=None) -> int:
@@ -198,7 +201,10 @@ def main(argv=None) -> int:
             first = run_replay(inp, make_books(label))
             reproducible = first == run_replay(inp, make_books(label))
             write_csvs(first, out)
-            sections.append((label, inp, first, reproducible))
+            # keep only the events and results: the quote source and its cache are released
+            # before the next channel's replay (one channel's quotes resident at a time)
+            sections.append((label, inp.events, first, reproducible))
+            del inp
     finally:
         store.conn.close()
     out.write_text(render(day, sections))

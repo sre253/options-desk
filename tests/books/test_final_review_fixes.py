@@ -395,7 +395,7 @@ def test_report_notes_rulings_placeholder_and_data_quality_counts():
     r = res["t1_follow/unlimited"]
     stale = sum(1 for p in r.equity if p.stale)
     assert stale > 300
-    assert f"| t1_follow/unlimited | 1 | {stale} | {len(r.equity)} |" in text
+    assert f"| t1_follow/unlimited | 1 | {stale} | {len(r.equity)} | 0 |" in text
 
 
 def test_store_migration_is_atomic(tmp_path, monkeypatch):

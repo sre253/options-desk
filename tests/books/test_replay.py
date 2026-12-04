@@ -372,12 +372,10 @@ def test_sqlite_source_index_rows_read_last_as_bid_and_ask(tmp_path):
     assert (q.bid, q.ask, q.last) == (680.25, 680.25, 680.25)
 
 
-def test_store_indexes_quotes_by_symbol_and_observation(tmp_path):
-    store = BooksStore(str(tmp_path / "books.db"))
-    names = {r[1] for r in store.conn.execute("pragma index_list(quotes)")}
-    assert "quotes_sym_seen" in names
-    cols = [r[2] for r in store.conn.execute("pragma index_info(quotes_sym_seen)")]
-    assert cols == ["symbol", "seen_first"]
+def test_naive_until_is_rejected():
+    inp, books = _scenario()
+    with pytest.raises(ValueError, match="timezone-aware"):
+        run_replay(inp, books(), until=datetime(2026, 12, 4, 10, 0))
 
 
 def test_until_replay_equals_the_full_replay_up_to_until():

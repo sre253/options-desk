@@ -70,3 +70,41 @@ def test_report_channels_option_selects_channels(tmp_path, monkeypatch):
     text = out.read_text()
     assert "## Channel rc" in text and "## Channel t1" not in text
     assert not (tmp_path / "rep" / "b-t1_follow-unlimited-trades.csv").exists()
+
+
+def test_report_releases_each_channels_quote_source_before_the_next(tmp_path, monkeypatch):
+    import gc
+    import weakref
+    import desk.books.report as report
+    cdb, bdb = _dbs(tmp_path, monkeypatch)
+    refs, alive_at_load = [], []
+    real = report.load_replay_input
+
+    def spy(*a, **k):
+        gc.collect()
+        alive_at_load.append([r() is not None for r in refs])
+        inp = real(*a, **k)
+        refs.append(weakref.ref(inp.quotes))
+        return inp
+    monkeypatch.setattr(report, "load_replay_input", spy)
+    assert main(["--day", "2026-12-04", "--books-db", bdb, "--channels-db", cdb,
+                 "--out", str(tmp_path / "b.md")]) == 0
+    assert alive_at_load == [[], [False]]       # the t1 source is gone before rc loads
+
+
+def test_report_counts_follow_fills_at_a_non_positive_credit(tmp_path, monkeypatch):
+    from desk.books.followers import FollowBook
+    from desk.books.replay import ListQuoteSource, ReplayInput
+    from desk.books.report import build_report
+    from tests.books.test_followers import DAY, ev, run
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), -0.05, 0.10)
+    events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $10 for today", at(10, 0))]
+    res = run(events, quotes, [FollowBook("unlimited")])
+    [t] = res["t1_follow/unlimited"].trades
+    assert t.entry == pytest.approx(-0.05)
+    inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {}, {})
+    text = build_report(DAY, inp, res, True)
+    assert "non-positive entries" in text
+    r = res["t1_follow/unlimited"]
+    stale = sum(1 for p in r.equity if p.stale)
+    assert f"| t1_follow/unlimited | 1 | {stale} | {len(r.equity)} | 1 |" in text

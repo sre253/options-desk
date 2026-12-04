@@ -472,20 +472,37 @@ def test_follow_market_entry_second_window_sells_at_the_open_bid():
     assert ("T1:1:1:0", ("filled_open_window",)) in codes(f)
 
 
-def test_follow_affordability_uses_the_alert_credit_not_the_market():
-    # 15 wide on 1k: affordable iff the estimated credit >= 5.00
+def test_follow_market_fill_that_no_longer_fits_the_cash_is_unaffordable_at_fill():
+    # 15 wide on 1k: the alert's 5.00 reserves $1,000 (fits); at the 4.00 market bid the
+    # position would need $1,100 + fees: no fill, and the cash never goes negative
     quotes = spread(7410, 7425, at(10, 0), at(10, 1), 4.00, 4.20)
+    res = run([ev(1, "Sell SPX 7410C n Buy 7425C n collect $500 for today", at(10, 0))],
+              quotes, [FollowBook("1k"), FollowBook("10k"), FollowBook("unlimited")])
+    small = res["t1_follow/1k"]
+    assert small.trades == []
+    assert codes(small) == [("T1:1:1:0", ("unaffordable_at_fill",))]
+    assert all(p.equity >= 0 for p in small.equity)
+    for name in ("t1_follow/10k", "t1_follow/unlimited"):     # fits / no balance: fills
+        [t] = res[name].trades
+        assert t.entry == pytest.approx(4.00) and t.alert_price == pytest.approx(5.00)
+        assert ("T1:1:1:0", ("unaffordable_at_fill",)) not in codes(res[name])
+
+
+def test_follow_market_fill_reservation_counts_only_other_orders():
+    # the alert's 5.00 reserves all $1,000 on 1k; the fill check excludes that reservation,
+    # so the 5.20 fill ($980 collateral + $2.50 fees) fits
+    quotes = spread(7410, 7425, at(10, 0), at(10, 1), 5.20, 5.40)
     res = run([ev(1, "Sell SPX 7410C n Buy 7425C n collect $500 for today", at(10, 0))],
               quotes, [FollowBook("1k")])
     [t] = res["t1_follow/1k"].trades
-    assert t.entry == pytest.approx(4.00) and t.alert_price == pytest.approx(5.00)
+    assert t.entry == pytest.approx(5.20)       # $980 + $2.50 fees fits $1,000
 
 
 def test_follow_affordability_without_credit_uses_the_mid():
-    ok = spread(7410, 7425, at(10, 0), at(10, 1), 5.00, 5.20)        # mid 5.10: affordable
+    ok = spread(7410, 7425, at(10, 0), at(10, 1), 5.10, 5.20)        # mid 5.15: affordable
     res = run([ev(1, "Sell SPX 7410C n Buy 7425C for today", at(10, 0))], ok, [FollowBook("1k")])
     [t] = res["t1_follow/1k"].trades
-    assert t.entry == pytest.approx(5.00) and t.alert_price is None
+    assert t.entry == pytest.approx(5.10) and t.alert_price is None   # $990 + fees fits
     low = spread(7410, 7425, at(10, 0), at(10, 1), 4.80, 5.00)       # mid 4.90: 1010 > 1000
     res = run([ev(1, "Sell SPX 7410C n Buy 7425C for today", at(10, 0))], low, [FollowBook("1k")])
     assert codes(res["t1_follow/1k"]) == [("T1:1:1:0", ("unaffordable",))]

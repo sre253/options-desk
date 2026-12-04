@@ -51,3 +51,10 @@ def test_screen_reads_skip_rows_without_posted_at(tmp_path):
         s.conn.execute("update screen_reads set posted_at=null where message_id=3")
     s.put_screen_read("T1", 4, "h4", "garbage", "m", "v", "ok", "[]", T)
     assert s.screen_reads("T1") == {1: (T, [], T)}
+
+
+def test_store_adds_no_quotes_index_beyond_the_key_and_seen(tmp_path):
+    # a new index would be built under an exclusive lock on the live db: none is added
+    s = BooksStore(tmp_path / "b.db")
+    names = {r[1] for r in s.conn.execute("pragma index_list(quotes)")}
+    assert names == {"quotes_key", "quotes_seen"}

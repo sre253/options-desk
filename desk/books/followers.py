@@ -182,6 +182,19 @@ class BookCtx:
             return None
         return cq
 
+    def fits_at(self, order: Order, price: float) -> bool:
+        """Ruling (Task 5 fix I-2): an R50 entry about to fill at `price` must fit the cash at
+        that price: collateral (width - price) x 100 plus its open fees, against the available
+        cash excluding the order's own reservation (cancel it first). No balance: always."""
+        cash = self.account.available_cash()
+        if cash is None:
+            return True
+        parsed = [parse_occ_schwab(l.symbol) for l in order.legs]
+        strikes = [p[3] for p in parsed]
+        qty = order.legs[0].qty
+        need = ((max(strikes) - min(strikes)) - price) * 100 * qty + commission(parsed[0][0], qty, 2)
+        return need <= cash + EPS
+
     def apply_fill(self, order: Order, price: float, now: datetime) -> None:
         meta = self.meta[order.id]
         if order.purpose == "open":

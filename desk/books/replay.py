@@ -297,7 +297,10 @@ def _fill_step(ctx: BookCtx, now: datetime) -> None:
             if try_fill(probe, now, quotes) is None:
                 continue
             bid, ask = combo_quote(order.legs, quotes, credit=order.is_credit)
-            acct.cancel(oid)
+            acct.cancel(oid)        # from here on the cash excludes this order's reservation
+            if meta.market and not ctx.fits_at(order, bid):
+                ctx.log(now, order.ref, "unaffordable_at_fill")
+                continue
             order = replace(order, limit=bid if meta.market else (bid + ask) / 2)
             ctx.meta[order.id] = replace(meta, mid_pending=False, market=False)
             ctx.apply_fill(order, order.limit, now)
@@ -369,6 +372,8 @@ def run_replay(inp: ReplayInput, books: list,
     """until: stop after the tick at `until` (R55's live re-run to now). Every decision, fill,
     deferred exit and mark is then the full replay's up to `until`; open trades report at the
     last mark. Links and screenshots are computed as in the full replay, from the inputs given."""
+    if until is not None and until.utcoffset() is None:
+        raise ValueError(f"until must be timezone-aware, got naive {until.isoformat()}")
     open_ = datetime.combine(inp.day, OPEN, ET)
     end = settlement_time(inp.day)
     stop = end if until is None else min(end, until)
