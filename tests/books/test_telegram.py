@@ -100,12 +100,18 @@ def test_test_sends_the_test_message(capsys):
 
 
 def test_deliver_tells_permanent_4xx_from_retryable_failures():
-    from desk.books.telegram import OK, PERMANENT, RETRY
+    from desk.books.telegram import FAULT, OK, PERMANENT, RETRY
     def d(resp=None, exc=None, tok=TOKEN):
         return BooksTelegram(tok, "-100", FakeHttp(resp, exc)).deliver("x")
     assert d(FakeResp(200)) == OK
-    assert d(FakeResp(400, {"ok": False, "error_code": 400})) == PERMANENT
-    assert d(FakeResp(403)) == PERMANENT
+    assert d(FakeResp(400, {"ok": False, "error_code": 400,
+                            "description": "Bad Request: message is too long"})) == PERMANENT
+    for code in (401, 403, 404):
+        assert d(FakeResp(code, {"ok": False})) == FAULT
+    assert d(FakeResp(400, {"ok": False, "description": "Bad Request: chat not found"})) == FAULT
+    assert d(FakeResp(400, {"ok": False, "description": "Bad Request: group chat was upgraded "
+                            "to a supergroup chat", "parameters": {"migrate_to_chat_id": -1}})) \
+        == FAULT
     assert d(FakeResp(429)) == RETRY
     assert d(FakeResp(502)) == RETRY
     assert d(exc=requests.Timeout("t")) == RETRY

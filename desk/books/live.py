@@ -51,12 +51,12 @@ from desk.books.account import parse_occ_schwab
 from desk.books.calendar import is_session
 from desk.books.followers import _ceil_cent
 from desk.books.governor import underlying
-from desk.books.replay import close_time, settlement_time
+from desk.books.replay import close_time, prev_session, settlement_time
 from desk.books.report import OWN, make_own_books, render, replay_sections, write_csvs
 from desk.books.scorecard import money
 from desk.books.sim import ET, OPEN
 from desk.books.store import BooksStore
-from desk.books.telegram import OK, PERMANENT, BooksTelegram, split
+from desk.books.telegram import FAULT, OK, PERMANENT, BooksTelegram, split
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +67,7 @@ SETTLE_LAG = timedelta(seconds=15)
 MAX_PER_RUN = 18
 SEND_GAP = 1.1          # s between sends (Telegram: about 20 a minute in a group)
 SCREEN_READS_PER_RUN = 10
+SCREEN_BUDGET_S = 90.0  # no new screenshot read starts after this much of the run
 DB_TIMEOUT = 30.0
 DEFAULT_ALERT_ACCOUNTS = "rc_fade/1k,premium/1k,t1_follow/10k,rc_follow/10k"
 LABELS = ("t1", "rc", OWN)
@@ -289,44 +290,89 @@ def _deliver(telegram, text: str) -> str:
     return OK if telegram.send(text) else "retry"
 
 
+def _channel_fault(store, now: datetime, code) -> None:
+    """One ERROR per ET day: the channel itself refuses messages; nothing is marked."""
+    key = f"{now.astimezone(ET).date().isoformat()}|channel_fault"
+    if store.was_sent(key):
+        return
+    log.error("telegram channel fault (http %s): check BOOKS_TELEGRAM_CHAT_ID (a migrated group "
+              "gets a new -100... id) and that the bot is still a member of the group; nothing "
+              "is marked, the backlog is kept and retried every run", code)
+    store.mark_sent(key, now, status="marker")
+
+
 def _send_all(items, store, telegram, now: datetime, budget: int, sleep) -> tuple[int, bool]:
-    """Send (key, text) in order, SEND_GAP s apart, marking each; a permanent refusal is marked
-    failed and skipped; stop at a retryable failure or after `budget` attempts.
-    (sent, all_done)."""
+    """Send (key, text) in order, SEND_GAP s apart, marking each sent.
+    - RETRY: stop the run (nothing more marked).
+    - FAULT, or a second PERMANENT in a row: a channel fault; stop, mark nothing (the previous
+      PERMANENT included), log one ERROR per ET day.
+    - an isolated PERMANENT: marked failed once the next attempt succeeds or the run ends.
+    At most `budget` attempts. Returns (sent, all_done)."""
     n = tries = 0
+    held = None             # a PERMANENT not yet known to be isolated
     for key, text in items:
         if tries >= budget:
-            return n, False
+            break
         if tries:
             sleep(SEND_GAP)
         tries += 1
         status = _deliver(telegram, text)
+        code = getattr(telegram, "last_code", None)
+        if status == FAULT or (status == PERMANENT and held is not None):
+            _channel_fault(store, now, code)
+            return n, False
+        if held is not None:
+            if status != OK:            # RETRY after a PERMANENT: unproven, keep both unmarked
+                return n, False
+            _mark_failed(store, held, now)
+            held = None
         if status == OK:
             store.mark_sent(key, now)
             n += 1
         elif status == PERMANENT:
-            store.mark_sent(key, now, status="failed")
-            log.warning("telegram refused a message permanently: marked failed, skipped")
+            held = key
         else:
             return n, False
-    return n, True
+    else:
+        if held is not None:
+            _mark_failed(store, held, now)
+        return n, True
+    if held is not None:
+        _mark_failed(store, held, now)
+    return n, False
+
+
+def _mark_failed(store, key: str, now: datetime) -> None:
+    store.mark_sent(key, now, status="failed")
+    log.warning("telegram refused a message permanently: marked failed, skipped")
 
 
 # --- one run ---------------------------------------------------------------------------------
-def _read_screens(store, channels_db: str, client, settings, now: datetime) -> None:
+def _read_screens(store, channels_db: str, client, settings, now: datetime,
+                  t0: float) -> None:
+    """Up to SCREEN_READS_PER_RUN reads, one call at a time; no new read starts once
+    SCREEN_BUDGET_S of the run (started at monotonic t0) have passed."""
     from desk.books.screenshots import read_pending
-    counts: dict = {}
+    total: dict = {}
     try:
-        read_pending(store, channels_db, client, settings.SCREENSHOT_MODEL,
-                     limit=SCREEN_READS_PER_RUN, daily_max=settings.SCREENSHOT_DAILY_MAX,
-                     now=now, counts=counts)
+        for _ in range(SCREEN_READS_PER_RUN):
+            if _time.monotonic() - t0 >= SCREEN_BUDGET_S:
+                total["budget_stop"] = 1
+                break
+            counts: dict = {}
+            made = read_pending(store, channels_db, client, settings.SCREENSHOT_MODEL, limit=1,
+                                daily_max=settings.SCREENSHOT_DAILY_MAX, now=now, counts=counts)
+            for k, v in counts.items():
+                total[k] = total.get(k, 0) + v
+            if not made:
+                break
     except sqlite3.OperationalError:
         raise
     except Exception as e:      # noqa: BLE001 - screenshots never stop the alerts
         log.warning("screenshots failed: %s", type(e).__name__)
         return
-    if counts.get("sent") or counts.get("cached"):
-        log.info("screenshots: %s", " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    if total.get("sent") or total.get("cached"):
+        log.info("screenshots: %s", " ".join(f"{k}={v}" for k, v in sorted(total.items())))
 
 
 def _watch_own(store, sections, now: datetime, day: date) -> int:
@@ -351,21 +397,35 @@ def _watch_own(store, sections, now: datetime, day: date) -> int:
     return max(cur.rowcount, 0)
 
 
-def _expire_outboxes(store, before: date) -> None:
+def _expire_outboxes(store, before: date, now: datetime) -> None:
     """An outbox of an earlier day not fully sent: log once (retries stopped at 23:59 ET)."""
     for d in store.outbox_days():
         if d >= before:
             continue
         p = d.isoformat()
         if not store.was_sent(f"{p}|scorecard") and not store.was_sent(f"{p}|undelivered"):
-            _undelivered(store, d, datetime.now(timezone.utc))
+            _undelivered(store, d, now)
+
+
+def _check_prev_day(store, day: date, now: datetime) -> None:
+    """Once per session day: warn when the previous session day has no book_days rows (the
+    16:20 final step never ran, e.g. the service was down from 16:20 to midnight)."""
+    key = f"{day.isoformat()}|prev_day_checked"
+    if store.was_sent(key):
+        return
+    prev = prev_session(day)
+    if not store.conn.execute("select 1 from book_days where day=? limit 1",
+                              (prev.isoformat(),)).fetchone():
+        log.warning("no book_days rows for %s: its final step never ran (report and "
+                    "scorecard missing; run desk.books.report for it)", prev.isoformat())
+    store.mark_sent(key, now, status="marker")
 
 
 def _undelivered(store, day: date, now: datetime) -> None:
-    sent = store.sent_keys(f"{day.isoformat()}|")
+    sent = store.sent_keys(f"{day.isoformat()}|", statuses=("sent",))
     left = sum(1 for k, _ in store.outbox(day) if k not in sent)
     log.warning("scorecard %s not delivered: %d final messages unsent", day.isoformat(), left)
-    store.mark_sent(f"{day.isoformat()}|undelivered", now)
+    store.mark_sent(f"{day.isoformat()}|undelivered", now, status="marker")
 
 
 def _final(now, day: date, settings, store, channels_db: str, accounts) -> None:
@@ -390,10 +450,11 @@ def run_once(now: datetime, settings, store, channels_db: str, telegram, client,
     """One pass at `now` (aware); returns the number of messages sent."""
     et = now.astimezone(ET)
     day = et.date()
-    _expire_outboxes(store, day)
+    _expire_outboxes(store, day, now)
     if not is_session(day):
         return 0
     d = day.isoformat()
+    _check_prev_day(store, day, now)
     if et < datetime.combine(day, PREOPEN, ET):
         return 0
     if et < datetime.combine(day, OPEN, ET):
@@ -421,8 +482,10 @@ def run_once(now: datetime, settings, store, channels_db: str, telegram, client,
             _undelivered(store, day, now)
             return 0
         n, done = _send_all(todo, store, telegram, now, MAX_PER_RUN, sleep)
-        if done:
+        delivered = store.sent_keys(f"{d}|", statuses=("sent",))
+        if done and all(k in delivered for k, _ in store.outbox(day)):
             store.mark_sent(f"{d}|scorecard", now)
+        # else: a row ended failed (or more are pending): the 23:59 line reports it
         _log_run(et, len(todo), n, 0, True, t0)
         return n
 
@@ -435,7 +498,7 @@ def run_once(now: datetime, settings, store, channels_db: str, telegram, client,
     if telegram.configured:
         n, _ = _send_all(pending, store, telegram, now, MAX_PER_RUN, sleep)
     if client is not None:
-        _read_screens(store, channels_db, client, settings, now)
+        _read_screens(store, channels_db, client, settings, now, t0)
     _log_run(et, len(pending), n, watched, False, t0)
     return n
 
@@ -449,6 +512,20 @@ def _log_run(et, pending: int, sent: int, watched: int, final: bool, t0: float) 
 
 
 # --- service -------------------------------------------------------------------------------
+def all_accounts() -> set[str]:
+    from desk.books.report import make_books
+    return ({b.account_name for label in ("t1", "rc") for b in make_books(label)}
+            | {b.account_name for b in make_own_books()})
+
+
+def warn_unknown_accounts(settings) -> list[str]:
+    """Warn once per PAPER_ALERT_ACCOUNTS name that matches no account (a typo sends nothing)."""
+    unknown = sorted(alert_accounts(settings) - all_accounts())
+    for name in unknown:
+        log.warning("PAPER_ALERT_ACCOUNTS: %r matches no account", name)
+    return unknown
+
+
 def make_client():
     """An Anthropic client for the screenshot reader (60 s timeout, 1 retry), or None (logged)
     without a key or SDK."""
@@ -488,6 +565,7 @@ def main(argv=None, settings=None, store=None, telegram=None, client=_NO_CLIENT,
                                          settings.BOOKS_TELEGRAM_CHAT_ID)
     if not telegram.configured:
         log.warning("BOOKS_TELEGRAM_BOT_TOKEN / BOOKS_TELEGRAM_CHAT_ID not set: not sending")
+    warn_unknown_accounts(settings)
     if client is _NO_CLIENT:
         client = make_client()
     period = float(settings.PAPER_RUN_SECONDS)

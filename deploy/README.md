@@ -257,7 +257,10 @@ and does not send (it still replays, watches own-book legs and writes the report
    ```
    sudo -u optionsdesk /opt/options-desk/venv/bin/pip install 'anthropic>=2.16'
    ```
-5. Once, before enabling the unit, build the quote index between 17:00 and 20:00 ET (the
+5. Once, before enabling the unit, reinstall the venv from this commit (the script imports
+   `desk.books.store` from the installed package:
+   `sudo -u optionsdesk /opt/options-desk/venv/bin/pip install --upgrade --force-reinstall --no-deps /opt/options-desk`),
+   then build the quote index between 17:00 and 20:00 ET (the
    recorder is idle; the build holds books.db's write lock and needs free disk of 2x the db). It
    prints the time taken; without the index the runner works, only slower:
    ```
@@ -273,5 +276,8 @@ and does not send (it still replays, watches own-book legs and writes the report
    ```
    Same sandbox as the recorder (writes only `data/`), `Nice=10`, `MemoryMax=300M`. Logs hold
    counts only. Sent messages are keyed in `books.db` `alerts_sent`, so a restart never re-sends.
+   A Telegram channel fault (401/403/404, chat not found, group migrated, or two refusals in a
+   row) logs one ERROR a day naming `BOOKS_TELEGRAM_CHAT_ID`: nothing is discarded; fix the chat
+   id (`--find-chat`) or re-add the bot and the backlog is sent.
    Exit 2 (no restart) means bad settings or a missing `BOOKS_DB_PATH`: start the recorder
    first (it creates books.db) or fix the path, then `sudo systemctl start options-desk-paper`.

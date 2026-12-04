@@ -18,12 +18,13 @@ API = "https://api.telegram.org/bot{token}/{method}"
 TIMEOUT = 10
 MAX_CHARS = 4000        # Telegram's limit is 4,096; keep a margin
 TEST_TEXT = "options-desk books: test message"
-OK, RETRY, PERMANENT = "ok", "retry", "permanent"
+OK, RETRY, PERMANENT, FAULT = "ok", "retry", "permanent", "fault"
 
 
 class BooksTelegram:
     def __init__(self, token: str, chat_id: str, http=requests):
         self.token, self.chat_id, self.http = token, str(chat_id or ""), http
+        self.last_code = None
 
     @property
     def configured(self) -> bool:
@@ -35,9 +36,14 @@ class BooksTelegram:
         return self.deliver(text) == OK
 
     def deliver(self, text: str) -> str:
-        """OK; RETRY (not configured, 429, 5xx, network error, timeout); or PERMANENT (any other
-        4xx, e.g. 400 for a migrated group or 403 when the bot was removed: retrying the same
-        message cannot help). Never raises; logs the status or error code only."""
+        """OK; RETRY (not configured, 429, 5xx, network error, timeout); FAULT (the channel
+        itself is broken: 401, 403, 404, or a 400 about the chat - "chat not found" or a group
+        migrated to a supergroup; no message can be delivered until the operator fixes
+        BOOKS_TELEGRAM_CHAT_ID or the bot's membership); or PERMANENT (any other 4xx, e.g. a
+        message too long: this message cannot be delivered). Never raises; logs the status
+        code only (never the description, the token or the text). last_code: the last HTTP
+        or Telegram error code."""
+        self.last_code = None
         if not self.configured:
             return RETRY
         try:
@@ -46,13 +52,24 @@ class BooksTelegram:
                                      "disable_web_page_preview": True},
                                timeout=TIMEOUT)
             code = r.status_code
+            try:
+                body = r.json() or {}
+            except Exception:       # noqa: BLE001 - a non-JSON error page
+                body = {}
             if code == 200:
-                if r.json().get("ok"):
+                if body.get("ok"):
                     return OK
-                code = r.json().get("error_code") or 0
+                code = body.get("error_code") or 0
+            self.last_code = code
             log.warning("telegram send failed: http %s", code)
             if code == 429 or code >= 500 or not 400 <= code < 500:
                 return RETRY
+            desc = str(body.get("description", "")).lower()
+            params = body.get("parameters") or {}
+            if code in (401, 403, 404) or (code == 400 and (
+                    "chat not found" in desc or "migrat" in desc or "group" in desc
+                    and "upgraded" in desc or "migrate_to_chat_id" in params)):
+                return FAULT
             return PERMANENT
         except Exception as e:      # noqa: BLE001 - the exception text can hold the URL (token)
             log.warning("telegram send failed: %s", type(e).__name__)

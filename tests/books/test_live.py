@@ -30,13 +30,18 @@ class FakeTelegram:
         self.sent: list[str] = []
         self.fail = 0           # fail (retryably) this many next sends
         self.refuse = set()     # texts refused permanently (a 4xx)
+        self.refuse_all = None  # "permanent" or "fault": every message
         self.calls = 0
+        self.last_code = None
 
     def deliver(self, text):
         self.calls += 1
         if self.fail:
             self.fail -= 1
             return "retry"
+        if self.refuse_all:
+            self.last_code = 403 if self.refuse_all == "fault" else 400
+            return self.refuse_all
         if text in self.refuse:
             return "permanent"
         self.sent.append(text)
@@ -349,16 +354,16 @@ def test_screenshots_read_after_the_sends_at_most_10(desk, monkeypatch):
     calls = []
     tg = FakeTelegram()
     monkeypatch.setattr(shots, "read_pending",
-                        lambda *a, **k: calls.append((k, len(tg.sent))) or 0)
+                        lambda *a, **k: calls.append((k, len(tg.sent))) or 1)
     run_once(at(10, 30), cfg, store, cfg.CHANNELS_DB_PATH, tg, None, sleep=lambda s: None)
     assert calls == []
     store.conn.execute("delete from alerts_sent")
     store.conn.commit()
     tg.sent.clear()
     run_once(at(10, 31), cfg, store, cfg.CHANNELS_DB_PATH, tg, object(), sleep=lambda s: None)
-    [(kw, sent_before)] = calls
-    assert kw["limit"] == 10 and kw["daily_max"] == 10
-    assert sent_before == len(tg.sent) > 0          # every alert went before the reads
+    assert len(calls) == 10                          # at most 10 reads, one call each
+    assert all(kw["limit"] == 1 and kw["daily_max"] == 10 for kw, _ in calls)
+    assert all(n == len(tg.sent) > 0 for _, n in calls)  # every alert went before the reads
 
 
 def test_make_client_has_a_short_timeout(monkeypatch):
@@ -434,3 +439,114 @@ def test_books_telegram_settings_never_fall_back(monkeypatch):
     assert s.BOOKS_TELEGRAM_BOT_TOKEN == "" and s.BOOKS_TELEGRAM_CHAT_ID == ""
     assert s.PAPER_RUN_SECONDS == 60
     assert s.PAPER_ALERT_ACCOUNTS == "rc_fade/1k,premium/1k,t1_follow/10k,rc_follow/10k"
+
+
+
+# --- channel faults (round 2) ------------------------------------------------------------
+def _errors(caplog):
+    return [r for r in caplog.records if r.levelno == logging.ERROR]
+
+
+def test_a_403_on_the_first_message_marks_nothing_and_logs_one_error(desk, caplog):
+    cfg, store = desk
+    tg = FakeTelegram()
+    tg.refuse_all = "fault"
+    with caplog.at_level(logging.WARNING):
+        assert go(cfg, store, tg, at(10, 30)) == 0
+        assert go(cfg, store, tg, at(10, 31)) == 0
+    assert tg.calls == 2                                 # one attempt a run, then stop
+    assert store.sent_keys("2026-12-04|") == set()       # nothing marked, backlog kept
+    [err] = _errors(caplog)
+    assert "BOOKS_TELEGRAM_CHAT_ID" in err.getMessage() and "member" in err.getMessage()
+    assert "filled" not in caplog.text and "PAPER" not in caplog.text
+    tg.refuse_all = None
+    n = go(cfg, store, tg, at(10, 32))
+    assert n > 0 and any(m.startswith("[t1_follow/10k] filled") for m in tg.sent)
+
+
+def test_two_permanent_refusals_in_a_row_are_a_channel_fault(desk, caplog):
+    cfg, store = desk
+    tg = FakeTelegram()
+    tg.refuse_all = "permanent"
+    with caplog.at_level(logging.WARNING):
+        assert go(cfg, store, tg, at(10, 30)) == 0
+    assert tg.calls == 2 and store.sent_keys("2026-12-04|") == set()
+    assert len(_errors(caplog)) == 1
+
+
+def test_an_isolated_permanent_refusal_is_still_marked_failed(desk):
+    cfg, store = desk
+    tg = FakeTelegram()
+    tg.refuse = {"[t1_follow/10k] filled SPX 7410/7430C @7.20 (alert 7.30) 10:00 ET"}
+    assert go(cfg, store, tg, at(10, 30)) > 0
+    assert len(store.sent_keys("2026-12-04|", statuses=("failed",))) == 1
+
+
+def test_a_fault_during_the_final_step_leaves_the_scorecard_undelivered(desk, caplog):
+    cfg, store = desk
+    tg = FakeTelegram()
+    tg.refuse_all = "fault"
+    with caplog.at_level(logging.WARNING):
+        for t in (at(16, 20), at(16, 21), at(23, 59)):
+            assert go(cfg, store, tg, t) == 0
+    assert not store.was_sent("2026-12-04|scorecard")
+    assert store.sent_keys("2026-12-04|", statuses=("failed",)) == set()
+    assert caplog.text.count("scorecard 2026-12-04 not delivered") == 1
+    assert len(_errors(caplog)) == 1
+
+
+def test_a_failed_outbox_row_means_the_scorecard_was_not_delivered(desk, caplog):
+    cfg, store = desk
+    tg = FakeTelegram()
+    tg.refuse = {"[t1_follow/10k] settled SPX 7410/7430C @0.00 16:15 ET, net P&L +$717.50"}
+    go(cfg, store, tg, at(16, 10))
+    go(cfg, store, tg, at(16, 20))
+    assert any(m.startswith("options-desk books scorecard") for m in tg.sent)
+    assert not store.was_sent("2026-12-04|scorecard")
+    with caplog.at_level(logging.WARNING):
+        go(cfg, store, tg, at(23, 59))
+    assert "scorecard 2026-12-04 not delivered: 1 final messages unsent" in caplog.text
+
+
+def test_screenshot_reads_stop_after_90_s_of_the_run(desk, monkeypatch):
+    cfg, store = desk
+    import desk.books.screenshots as shots
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(live._time, "monotonic", lambda: clock["t"])
+    calls = []
+
+    def read(*a, **k):
+        calls.append(k["limit"])
+        k["counts"]["sent"] = 1
+        clock["t"] += 40.0          # each read takes 40 s
+        return 1
+    monkeypatch.setattr(shots, "read_pending", read)
+    run_once(at(10, 30), cfg, store, cfg.CHANNELS_DB_PATH, FakeTelegram(), object(),
+             sleep=lambda s: None)
+    assert calls == [1, 1, 1]       # starts at 0, 40, 80 s; none at 120 s
+
+
+def test_unknown_alert_account_names_warn_at_startup(tmp_path, caplog):
+    cfg = settings(tmp_path)
+    cfg.PAPER_ALERT_ACCOUNTS = "rc_fade/1k,rc-fade/1k,t1_follow/10k"
+    BooksStore(cfg.BOOKS_DB_PATH).conn.close()
+    with caplog.at_level(logging.WARNING):
+        assert live.main(settings=cfg, telegram=FakeTelegram(), client=None, runs=1,
+                         clock=lambda: at(12, 0, day=date(2026, 12, 5))) == 0
+    assert caplog.text.count("matches no account") == 1 and "'rc-fade/1k'" in caplog.text
+
+
+def test_first_run_of_a_session_day_warns_when_the_previous_day_has_no_book_days(tmp_path, caplog):
+    cfg = settings(tmp_path)
+    store = BooksStore(cfg.BOOKS_DB_PATH)
+    tg = FakeTelegram()
+    with caplog.at_level(logging.WARNING):
+        go(cfg, store, tg, at(8, 0))
+        go(cfg, store, tg, at(8, 1))
+    assert caplog.text.count("no book_days rows for 2026-12-03") == 1
+    caplog.clear()
+    store.put_book_days([dict(account="t1_follow/10k", day=DAY, pnl=0.0, trades=0, wins=0,
+                              losses=0, worst_loss=0.0, breach=0)])
+    with caplog.at_level(logging.WARNING):
+        go(cfg, store, tg, at(8, 0, day=date(2026, 12, 7)))       # Monday: prev is Fri 12-04
+    assert "no book_days rows" not in caplog.text

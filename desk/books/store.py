@@ -281,10 +281,13 @@ class BooksStore:
         return out
 
     # --- paper runner (desk.books.live) ---------------------------------------------------
-    def sent_keys(self, prefix: str) -> set[str]:
-        """alerts_sent keys starting with prefix."""
+    def sent_keys(self, prefix: str, statuses=("sent", "failed")) -> set[str]:
+        """alerts_sent keys starting with prefix whose status is in statuses (sent and
+        failed messages; not the runner's own markers)."""
+        marks = ",".join("?" * len(statuses))
         return {r[0] for r in self.conn.execute(
-            "select key from alerts_sent where substr(key, 1, ?) = ?", (len(prefix), prefix))}
+            f"select key from alerts_sent where substr(key, 1, ?) = ? and status in ({marks})",
+            (len(prefix), prefix, *statuses))}
 
     def was_sent(self, key: str) -> bool:
         return self.conn.execute("select 1 from alerts_sent where key=?",
