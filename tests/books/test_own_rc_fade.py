@@ -186,7 +186,7 @@ def test_pre_open_row_never_becomes_the_open():
     quotes = [pre] + xsp_path(path) + chain(DAY, OPEN, CLOSE)
     book = RcFadeBook("10k")
     ctx, orders = drive(book, quotes, OPEN, at(10, 30))
-    tr = ctx.own["tracker"]
+    tr = ctx.own["trackers"]["XSP"]
     assert (tr.open, tr.open_at) == (740.00, at(9, 30, 3))
     assert tr.low == 740.00
     assert orders == [] and ctx.decisions == []
@@ -461,7 +461,7 @@ def test_replay_runs_own_books_from_the_open_with_no_channel_events():
 
 def test_make_own_books_names_the_variants():
     from desk.books.report import make_own_books
-    assert [b.account_name for b in make_own_books()] == [
+    assert [b.account_name for b in make_own_books()][:6] == [
         "rc_fade/10k", "rc_fade/1k", "rc_fade_tp30/10k", "rc_fade_tp30/1k",
         "rc_fade_hold/10k", "rc_fade_hold/1k"]
     tp30 = make_own_books()[2]

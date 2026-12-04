@@ -32,7 +32,7 @@ __all__ = ["AlertKey", "BookResult", "ChannelEventRow", "DecisionRow", "ListQuot
            "QuoteSource", "ReplayInput", "SqliteQuoteSource", "TradeRecord", "load_replay_input",
            "run_replay", "settlement_time"]
 
-DAILY_SYMBOLS = ("$XSP",)    # daily bars loaded for the own books
+DAILY_SYMBOLS = ("$XSP", "SPY")    # daily bars loaded for the own books (rc_fade, premium)
 DAILY_BARS = 60
 PROBE = 1e18     # limit that passes any price check: used to test only freshness and hours
 SCREEN_WINDOW = timedelta(seconds=120)  # R51: a screenshot this close to a generic exit names it
@@ -165,7 +165,7 @@ class ReplayInput:
     # (posted_at, [ScreenSpread], received_at | None) (R51; a link acts from the image's
     # receipt, channel_media.read_at, C1)
     screens: dict = field(default_factory=dict)
-    # daily bars before the day, oldest first: symbol -> [DailyBar] (own books; "$XSP")
+    # daily bars before the day, oldest first: symbol -> [DailyBar] (own books; "$XSP", "SPY")
     daily: dict = field(default_factory=dict)
 
 

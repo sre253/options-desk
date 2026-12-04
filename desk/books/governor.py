@@ -30,6 +30,9 @@ class Proposal:
     max_loss: float
     collateral: float
     is_0dte: bool
+    # the other spreads of the same order, (right, short, long): an iron condor's call side.
+    # Each is checked for overlap, widening and a closed side; max loss is the whole order's.
+    also: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -57,14 +60,29 @@ def _shape(legs: list[Leg]):
     return underlying(root), expiry, right, short, min(strikes), max(strikes)
 
 
+def _shapes(legs: list[Leg]) -> list[tuple]:
+    """One (underlying, expiry, right, short, lo, hi) per right: a spread gives one, an iron
+    condor two."""
+    by: dict[tuple, list] = {}
+    for leg in legs:
+        root, expiry, right, k = parse_occ_schwab(leg.symbol)
+        by.setdefault((underlying(root), expiry, right), []).append((k, leg.side))
+    out = []
+    for (u, expiry, right), ks in by.items():
+        strikes = [k for k, _ in ks]
+        short = next((k for k, side in ks if side == "sell"), None)
+        out.append((u, expiry, right, short, min(strikes), max(strikes)))
+    return out
+
+
 def _existing(account: SimAccount):
-    """Shapes and max losses of open positions and working entries."""
+    """Per-right shapes and max losses of open positions and working entries."""
     for p in account.positions.values():
-        yield _shape(p.legs), p.max_loss
+        yield _shapes(p.legs), p.max_loss
     for w in account.working.values():
         if w.order.purpose != "open":
             continue
-        yield _shape(w.order.legs), w.max_loss
+        yield _shapes(w.order.legs), w.max_loss
 
 
 def check_entry(account: SimAccount, proposal: Proposal, now: datetime,
@@ -88,17 +106,21 @@ def check_entry(account: SimAccount, proposal: Proposal, now: datetime,
     if proposal.is_0dte and t >= time(15, 0):
         reasons.append("0dte_after_1500")
 
-    lo, hi = min(proposal.short, proposal.long), max(proposal.short, proposal.long)
+    sides = ((proposal.right, proposal.short, proposal.long),) + tuple(proposal.also)
     overlap = widens = False
     open_ml = 0.0
-    for (root, expiry, right, short, slo, shi), ml in _existing(account):
+    for shapes, ml in _existing(account):
         open_ml += ml
-        if (root, expiry, right) != (underlying(proposal.underlying), proposal.expiry, proposal.right):
-            continue
-        if short == proposal.short:
-            overlap = True
-        elif slo <= hi and lo <= shi:
-            widens = True
+        for root, expiry, right, short, slo, shi in shapes:
+            for p_right, p_short, p_long in sides:
+                if (root, expiry, right) != (underlying(proposal.underlying), proposal.expiry,
+                                             p_right):
+                    continue
+                lo, hi = min(p_short, p_long), max(p_short, p_long)
+                if short == p_short:
+                    overlap = True
+                elif slo <= hi and lo <= shi:
+                    widens = True
     if overlap:
         reasons.append("overlap_short_strike")
     if widens:
@@ -111,7 +133,7 @@ def check_entry(account: SimAccount, proposal: Proposal, now: datetime,
         reasons.append("open_risk_cap")
     if not account.reserve_ok(proposal.max_loss, now, quotes):
         reasons.append("daily_cap")
-    if losses_today.get((proposal.underlying, proposal.right), 0) >= 2:
+    if any(losses_today.get((proposal.underlying, r), 0) >= 2 for r, _, _ in sides):
         reasons.append("side_closed_two_losses")
     if not account.can_afford(proposal.collateral):
         reasons.append("unaffordable")

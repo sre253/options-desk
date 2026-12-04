@@ -48,7 +48,7 @@ class Position:
 
     @property
     def commissions(self) -> float:
-        return 2 * commission(self.root, self.qty, 2)
+        return 2 * commission(self.root, self.qty, len(self.legs))
 
     @property
     def max_loss(self) -> float:
@@ -173,22 +173,25 @@ class SimAccount:
         self._aware(ts)
         self.working.pop(order.id, None)
         parsed = [parse_occ_schwab(leg.symbol) for leg in order.legs]
-        strikes = sorted({p[3] for p in parsed})
         root, expiry, right, _ = parsed[0]
-        pos = Position(ref=order.ref, legs=list(order.legs),
-                       width=abs(strikes[-1] - strikes[0]), entry_credit=fill_price,
-                       opened_at=ts, expiry=expiry, root=root,
-                       style="bull_put" if right == "P" else "bear_call",
-                       qty=order.legs[0].qty)
+        rights = {p[2] for p in parsed}
+        # an iron condor's width is one side's: only one side can finish in the money
+        width = max(max(p[3] for p in parsed if p[2] == r) - min(p[3] for p in parsed if p[2] == r)
+                    for r in rights)
+        style = ("iron_condor" if len(rights) == 2 else
+                 "bull_put" if right == "P" else "bear_call")
+        pos = Position(ref=order.ref, legs=list(order.legs), width=width,
+                       entry_credit=fill_price, opened_at=ts, expiry=expiry, root=root,
+                       style=style, qty=order.legs[0].qty)
         self.positions[pos.ref] = pos
-        self.realised -= commission(root, pos.qty, 2)
+        self.realised -= commission(root, pos.qty, len(pos.legs))
         return pos
 
     def close(self, ref: str, price: float, ts: datetime, reason: str) -> float:
         self._aware(ts)
         pos = self.positions.pop(ref)       # KeyError if unknown
         pnl = ((pos.entry_credit - price) * 100 * pos.qty
-               - commission(pos.root, pos.qty, 2))
+               - commission(pos.root, pos.qty, len(pos.legs)))
         self.realised += pnl
         self._drop_working(ref)
         self.closed.append((ref, pnl, ts, reason))

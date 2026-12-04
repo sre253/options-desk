@@ -5,8 +5,9 @@ follow vs disciplined.
                                 [--channels t1,rc,own]
 
 Channels: t1 (FOLLOW_CHANNEL, books t1_*) and rc (RC_CHANNEL, books rc_*); one section each.
-"own" adds the desk's own books (rc_fade and its variants), replayed on the same day's quotes
-with no channel events: per-account trades, decisions and P&L (no attribution pairing yet).
+"own" adds the desk's own books (rc_fade, premium and their variants), replayed on the same
+day's quotes with no channel events: per-account trades, decisions and P&L (no attribution
+pairing yet); premium has its own section.
 Writes a Markdown report plus per-account trades and minute-equity CSVs beside it (named by
 account, so both channels coexist). The report holds keys and numbers only, never alert or
 message text. Timestamps are UTC ISO-8601.
@@ -23,12 +24,18 @@ from pathlib import Path
 
 from desk.books.attribution import attribute, funnel, reconcile
 from desk.books.followers import EM_FRACTION, DisciplinedBook, FollowBook
-from desk.books.own import RcFadeBook
+from desk.books.own import PremiumBook, RcFadeBook
 from desk.books.replay import BookResult, load_replay_input, run_replay
 from desk.books.settings import BooksSettings
 
 CHANNELS = {"t1": "FOLLOW_CHANNEL", "rc": "RC_CHANNEL"}    # label -> BooksSettings field
 OWN = "own"         # the own-books label
+PREMIUM = "premium"     # own-book accounts named premium* get their own section
+PREMIUM_NOTE = (
+    "Known limitation: positions are not carried across days. The replay ends each day, so a "
+    "1-7 DTE premium position still open at the day's end is reported marked, unrealised (at "
+    "its last natural-price mark), and its later take profit, stop or day-before-expiry close "
+    "is not simulated.")
 
 
 def pairs(label: str) -> tuple:
@@ -78,7 +85,10 @@ def make_own_books() -> list:
     variants = (("rc_fade", dict(tp_keep=0.40, stop_mult=2.0, max_hold_min=60)),
                 ("rc_fade_tp30", dict(tp_keep=0.30, stop_mult=2.0, max_hold_min=60)),
                 ("rc_fade_hold", dict(tp_keep=0.40, stop_mult=2.0, max_hold_min=None)))
-    return [RcFadeBook(v, name=name, **kw) for name, kw in variants for v in ("10k", "1k")]
+    rc = [RcFadeBook(v, name=name, **kw) for name, kw in variants for v in ("10k", "1k")]
+    premium = [PremiumBook(v, name=name, iv_ratio=r)
+               for name, r in (("premium", 1.2), ("premium_iv11", 1.1)) for v in ("10k", "1k")]
+    return rc + premium
 
 
 def _utc(ts) -> str:
@@ -223,7 +233,13 @@ def render(day: date, sections: list[tuple]) -> str:
     L = [f"# Books report {day.isoformat()}", "", "## Notes", ""] + NOTES + ["", SIGN, ""]
     for label, events, res, reproducible in sections:
         if label == OWN:
-            L += ["## Own books", ""] + _own_section(res, reproducible, "###") + [""]
+            prem = {k: v for k, v in res.items() if k.startswith(PREMIUM)}
+            rest = {k: v for k, v in res.items() if k not in prem}
+            if rest or not prem:
+                L += ["## Own books", ""] + _own_section(rest, reproducible, "###") + [""]
+            if prem:
+                L += ["## Own books: premium", "", PREMIUM_NOTE, ""]
+                L += _own_section(prem, reproducible, "###") + [""]
             continue
         L += [f"## Channel {label}", ""] + _section(label, events, res, reproducible, "###") + [""]
     return "\n".join(L).rstrip("\n") + "\n"

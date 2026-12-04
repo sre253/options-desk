@@ -203,7 +203,7 @@ class BookCtx:
             pos = self.account.open(order, price, now)
             right = parse_occ_schwab(order.legs[0].symbol)[2]
             self.trades[order.ref] = _Trade(order.ref, now, price,
-                                            commission(pos.root, pos.qty, 2),
+                                            commission(pos.root, pos.qty, len(pos.legs)),
                                             (underlying(pos.root), right),
                                             alert_price=meta.alert_price)
             if meta.window:
