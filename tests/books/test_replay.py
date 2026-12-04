@@ -313,3 +313,17 @@ def test_load_replay_input_without_screen_reads_table(tmp_path):
     store = BooksStore(str(tmp_path / "books.db"))
     store.conn.execute("drop table screen_reads")
     assert load_replay_input(store, cdb, DAY).screens == {}
+
+
+def test_pre_open_jump_waits_for_a_due_deferred_exit():
+    # a held (R42) pre-open entry, a generic exit linked by a screenshot received a minute
+    # later, and an unrelated message at 09:00: the exit fires at 08:11, not at the 09:00 jump
+    from desk.books.screenshots import ScreenSpread
+    events = [ev(1, ENTRY_A, at(8, 0)), ev(2, "Take gains", at(8, 10)), ev(3, "gm all", at(9, 0))]
+    shot = at(8, 11).astimezone(timezone.utc)
+    screens = {9: (shot, [ScreenSpread("SPX", "C", 7410, 7430, None)], shot)}
+    inp = ReplayInput(DAY, events, ListQuoteSource([]), {}, {}, screens=screens)
+    res = run_replay(inp, [DisciplinedBook("10k", limits=BIG)])["t1_disciplined/10k"]
+    [row] = [d for d in res.decisions if d.reasons == ("exited_before_decision",)]
+    assert (row.key, row.ts) == ("T1:1:1:0", at(8, 11))
+    assert res.trades == []

@@ -1065,3 +1065,33 @@ def test_bare_side_takes_every_ticker_named_regardless_of_punctuation():
     assert sorted(parse("QQQ and SPY ran. Book gains on the bear calls"), key=str) == want
     assert sorted(parse("QQQ and SPY ran, book gains on the bear calls"), key=str) == want
     assert parse("Markets ran. Book gains on the bear calls") == [X("underlying_side", None, "C")]
+
+
+# --- task 4 fix round 3 -------------------------------------------------------------------
+def test_r52_state_condition_reaches_back_over_filler_clauses():
+    for t in ("If you see 7380/7400 in gains, honestly, book gains",
+              "If they're green by noon, then, take gains on 7380/7400",
+              "If they're green, fine, take gains on SPX bear calls",
+              "Once it's in gains, team, book gains on SPX bear calls"):
+        assert parse(t) == [], t
+
+
+def test_r52_condition_with_its_own_consequence_does_not_block_the_exit():
+    assert parse("If you see a pop tomorrow, we add; take gains on SPX bear calls") == [
+        X("underlying_side", "SPX", "C")]
+    assert parse("When you see the bounce we re-enter, but take gains on SPX bear calls now") == [
+        X("underlying_side", "SPX", "C")]
+
+
+def test_bare_side_counts_only_tickers_the_entry_parser_accepts():
+    # chat slang is not a ticker: no ticker named, so any underlying
+    assert parse("LFG! Book gains on the bear calls") == [X("underlying_side", None, "C")]
+    assert parse("LFG IMO. Book gains on the bear calls") == [X("underlying_side", None, "C")]
+    assert parse("NFP beat, LFG, book gains on the bear calls") == [X("underlying_side", None, "C")]
+    # a stock ticker is still named (a miss in the books, never a close of another underlying)
+    assert parse("LFG, AVGO ripped. Book gains on the bear calls") == [
+        X("underlying_side", "AVGO", "C")]
+    assert sorted(parse("TSLA and SPX ran. Book gains on the bear calls"), key=str) == [
+        X("underlying_side", "SPX", "C"), X("underlying_side", "TSLA", "C")]
+    # slang is not an entry ticker either
+    assert parse("LFG Sell 251C, Buy 253C, collect $96 for 3/6") == []

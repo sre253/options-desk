@@ -75,6 +75,9 @@ _NOT_TICKER = frozenset({
     "SAFE", "QUICK", "SMALL", "SIZE", "IDEA", "MORE", "ADD", "HALF", "ONE", "BACK", "OPEN", "OKAY",
     "PLS", "ME", "YOU", "THIS", "THAT", "WHAT", "BUT", "THEN", "ALSO", "WAIT", "LET", "GOOD", "NICE",
     "GREAT", "HUGE", "MAX", "SL", "TP",
+    # chat slang and acronyms that are not tickers
+    "LFG", "IMO", "IMHO", "TBH", "BTW", "LMAO", "ROFL", "GG", "YOLO", "FOMO", "BOOM", "BAM",
+    "ATH", "NFP", "GDP", "PCE", "JOLTS", "FED", "VIX", "OMW", "ICYMI", "AKA", "ASAP", "TLDR",
 })
 # real tickers that read as words elsewhere; accepted only directly before "Sell"
 _PREFIX_OK = frozenset({"BE", "AN"})
@@ -637,6 +640,8 @@ def _targets(scope: str, base: int) -> list[tuple[int, ExitAlert]]:
         bare = [m for m in _CREDIT_SIDE.finditer(scope)
                 if not _covered(ts, te, m.start(), m.start()) and not _debit_before(scope, m.start())]
         if bare:
+            # what the entry parser accepts as a ticker counts as named; chat slang ("LFG!")
+            # is on the stop list, so it is not
             unds = {_norm_symbol(t.group(0)) for t in _CAPS.finditer(scope) if _is_ticker(t.group(0))}
             for u in sorted(unds) or [None]:
                 for m in bare:
@@ -651,25 +656,30 @@ def _any_in(pos: list[int], a: int, b: int) -> bool:
     return i < len(pos) and pos[i] < b
 
 
-def _cond_after(rx: re.Pattern, text: str, b: int, end: int, cuts: list[int]) -> bool:
-    """A condition in text[b:end] after an exit verb, unless it governs re-entry or hold talk
-    in its own clause ("take gains now, once it's green we look for a new entry")."""
+# a condition's own consequence: re-entry, hold, add or later talk ("when you see the bounce we
+# re-enter", "if you see a pop, we add"); the condition is about that, not the exit
+_CONSEQ = re.compile(rf"{_CUT.pattern}|\badd(?:ing)?\b", re.I)
+
+
+def _cond_after(rx: re.Pattern, text: str, b: int, end: int) -> bool:
+    """A condition in text[b:end] after an exit verb, unless its own clause carries its own
+    consequence ("take gains now, once it's green we look for a new entry")."""
     for m in rx.finditer(text, b, end):
         sep = _CLAUSE_SEP.search(text, m.end(), end)
-        j = bisect_left(cuts, m.end())
-        if not (j < len(cuts) and cuts[j] < (sep.start() if sep else end)):
+        if not _CONSEQ.search(text, m.end(), sep.start() if sep else end):
             return True
     return False
 
 
-def _state_cond(text: str, s0: int, s1: int, a: int, b: int, cuts: list[int]) -> bool:
-    """R52 around an exit at [a, b) in the sentence [s0, s1): a state condition in the clause
-    holding the exit or the clause just before it ("When you see X in gains, book gains"), or
-    after it in the sentence (see _cond_after)."""
-    seps = [m.start() for m in _CLAUSE_SEP.finditer(text, s0, a)]
-    before = text[seps[-2] + 1 if len(seps) >= 2 else s0:a]
-    return bool(_STATE_COND.search(before)) or _cond_after(
-        _STATE_COND, text, b, min(s1, b + _WINDOW), cuts)
+def _state_cond(text: str, s0: int, s1: int, a: int, b: int) -> bool:
+    """R52 around an exit at [a, b) in the sentence [s0, s1): a state condition anywhere in the
+    sentence before the exit ("If you see X in gains, honestly, book gains"), unless its own
+    consequence follows it before the exit ("If you see a pop, we add; take gains ..."); or
+    after the exit (see _cond_after)."""
+    for m in _STATE_COND.finditer(text, s0, a):
+        if not _CONSEQ.search(text, m.end(), a):
+            return True
+    return _cond_after(_STATE_COND, text, b, min(s1, b + _WINDOW))
 
 
 def _any_side(targets) -> bool:
@@ -716,7 +726,7 @@ def _exits(text: str) -> list[tuple[int, ExitAlert]]:
     for m in _STRIKES_PCT.finditer(text):
         i = bisect_right(sent_starts, m.start()) - 1
         lo, hi = max(sent_starts[i], m.start() - _WINDOW), min(max(sent_ends[i], m.end()), m.end() + _WINDOW)
-        if (question[i] or _state_cond(text, sent_starts[i], sent_ends[i], m.start(), m.end(), cuts)
+        if (question[i] or _state_cond(text, sent_starts[i], sent_ends[i], m.start(), m.end())
                 or _PCT_STATUS_BEFORE.search(text[max(sent_starts[i], m.start() - 25):m.start()])
                 or _any_in(narrative, lo, hi) or _any_in(holding, lo, hi)
                 or _any_in(conditional, lo, hi) or _LATER_AFTER.search(text[m.end():m.end() + 70])
@@ -735,7 +745,7 @@ def _exits(text: str) -> list[tuple[int, ExitAlert]]:
             continue                # "don't stop out ...", "no need to take loss ..."
         if not roll and _LATER_AFTER.search(text[t.end():t.end() + 70]):
             continue                # "trim 50% on 7410/7425 soon" (rolling "into next week" is the point)
-        if _cond_after(_COND_AFTER, text, t.end(), min(s1, t.end() + _WINDOW), cuts):
+        if _cond_after(_COND_AFTER, text, t.end(), min(s1, t.end() + _WINDOW)):
             continue                # "take gains ... if it hits 7400"
         if t.group("stop") and _STOP_LEVEL_AFTER.search(text[t.end():t.end() + 12]):
             continue
@@ -745,7 +755,7 @@ def _exits(text: str) -> list[tuple[int, ExitAlert]]:
         # fall back to a generic exit
         needs_target = bool(t.group("count") or (t.group("bare") and not few_words)
                             or _NEEDS_TARGET.match(t.group(0)))
-        if question[i] or _state_cond(text, s0, s1, t.start(), t.end(), cuts):
+        if question[i] or _state_cond(text, s0, s1, t.start(), t.end()):
             continue                # "SL hit?", "should I trim 2 of 3 ...?", R52 "when you see ..."
         if ((t.group("stop") or t.group(0)[:4].lower() == "took")
                 and _any_in(past, max(s0, t.start() - _WINDOW), min(s1, t.end() + _WINDOW))):

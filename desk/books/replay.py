@@ -309,8 +309,9 @@ def run_replay(inp: ReplayInput, books: list) -> dict[str, BookResult]:
 
     i, now = 0, start
     while now <= end:
-        # held R42 alerts are decided at 09:45, so they never need a pre-open tick
-        if now < open_ and not any(ctx.account.working or ctx.account.positions
+        # held R42 alerts are decided at 09:45, so they never need a pre-open tick; a pending
+        # deferred (screenshot-linked) exit does, so overdue exits keep their time order
+        if now < open_ and not any(ctx.account.working or ctx.account.positions or ctx.deferred
                                    for _, ctx in runs):
             nxt = events[i].read_at.astimezone(ET).replace(microsecond=0) if i < len(events) \
                 else open_
