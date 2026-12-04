@@ -2,6 +2,7 @@
 import logging
 import time as _time
 from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -786,3 +787,145 @@ def test_login_reminder_counts_against_the_run_budget_and_goes_first(tmp_path):
     assert tg.sent[1:] == [t for _, t in items[:live.MAX_PER_RUN - 1]]
     assert go(cfg, store, tg, at(16, 31)) == 25 - (live.MAX_PER_RUN - 1)    # no 2nd reminder
     assert sum(m.startswith("Schwab login") for m in tg.sent) == 1
+
+
+# --- own-book alerts in their own group (X2) -----------------------------------------------
+def go2(cfg, store, tg, own, t, sleep=lambda s: None):
+    return run_once(t, cfg, store, cfg.CHANNELS_DB_PATH, tg, None, sleep=sleep, own_telegram=own)
+
+
+def is_own_msg(m):
+    return m.startswith(("[rc_fade", "[premium"))
+
+
+def test_own_unset_sends_everything_to_the_main_chat(desk):
+    cfg, store = desk
+    tg = FakeTelegram()
+    for own in (None, FakeTelegram(configured=False)):
+        go2(cfg, store, tg, own, at(10, 30))
+    assert any(is_own_msg(m) for m in tg.sent)
+    assert any(m.startswith("[t1_follow/10k]") for m in tg.sent)
+    go2(cfg, store, tg, None, at(16, 20))
+    assert store.was_sent("2026-12-04|scorecard")
+    assert not any("|own|" in k for k in store.sent_keys("2026-12-04|"))
+
+
+def test_own_set_routes_own_books_to_the_own_chat(desk):
+    cfg, store = desk
+    tg, own = FakeTelegram(), FakeTelegram()
+    n = go2(cfg, store, tg, own, at(10, 30))
+    assert n == len(tg.sent) + len(own.sent)
+    assert own.sent and all(is_own_msg(m) for m in own.sent)
+    assert tg.sent and not any(is_own_msg(m) for m in tg.sent)
+    assert "[t1_follow/10k] filled SPX 7410/7430C @7.20 (alert 7.30) 10:00 ET" in tg.sent
+    assert any(m.startswith("[rc_fade/1k] filled XSP 742/743C") for m in own.sent)
+    assert go2(cfg, store, tg, own, at(10, 31)) == 0        # nothing re-sent
+
+
+def test_existing_keys_keep_their_meaning_when_own_routing_is_switched_on(desk):
+    cfg, store = desk
+    tg = FakeTelegram()
+    go2(cfg, store, tg, None, at(10, 30))
+    before = set(store.sent_keys("2026-12-04|"))
+    own = FakeTelegram()
+    assert go2(cfg, store, tg, own, at(10, 31)) == 0
+    assert own.sent == [] and store.sent_keys("2026-12-04|") == before
+
+
+def finish(cfg, store, tg, own, minutes=range(20, 30)):
+    for m in minutes:
+        go2(cfg, store, tg, own, at(16, m))
+
+
+def test_scorecard_goes_to_both_chats_with_their_keys(desk):
+    cfg, store = desk
+    tg, own = FakeTelegram(), FakeTelegram()
+    finish(cfg, store, tg, own)
+    keys = store.sent_keys("2026-12-04|")
+    assert {"2026-12-04|scorecard|0", "2026-12-04|own|scorecard|0"} <= keys
+    assert store.was_sent("2026-12-04|scorecard") and store.was_sent("2026-12-04|own|scorecard")
+    card = [m for m in store.outbox(DAY)
+            if m[0] == "2026-12-04|scorecard|0"][0][1]
+    assert card in tg.sent and card in own.sent
+    assert not any(m.startswith("[t1_follow") for m in own.sent)
+    assert not any(is_own_msg(m) for m in tg.sent)
+
+
+def test_preopen_note_and_login_reminder_go_to_the_main_chat_only(desk):
+    cfg, store = desk
+    tg, own = FakeTelegram(), FakeTelegram()
+    go2(cfg, store, tg, own, at(9, 5))
+    assert any("pre-open" in m for m in tg.sent) and not any("pre-open" in m for m in own.sent)
+    write_token(Path(cfg.SCHWAB_TOKEN_PATH),
+                at(16, 30).astimezone(timezone.utc) + timedelta(hours=10))
+    go2(cfg, store, tg, own, at(16, 30))
+    assert any(m.startswith("Schwab login") for m in tg.sent)
+    assert not any("Schwab login" in m or "pre-open" in m for m in own.sent)
+
+
+def test_a_fault_on_the_own_chat_leaves_the_main_chat_alone(desk, caplog):
+    cfg, store = desk
+    tg, own = FakeTelegram(), FakeTelegram()
+    own.refuse_all = "fault"
+    with caplog.at_level(logging.WARNING):
+        go2(cfg, store, tg, own, at(10, 30))
+        go2(cfg, store, tg, own, at(10, 31))
+    assert any(m.startswith("[t1_follow/10k] filled") for m in tg.sent)
+    assert own.sent == [] and own.calls == 2
+    assert not any("|rc_fade" in k for k in store.sent_keys("2026-12-04|"))
+    [err] = _errors(caplog)
+    assert "BOOKS_TELEGRAM_OWN_CHAT_ID" in err.getMessage() and "own chat" in err.getMessage()
+    main_sent = list(tg.sent)
+    own.refuse_all = None
+    assert go2(cfg, store, tg, own, at(10, 32)) == len(own.sent) > 0
+    assert tg.sent == main_sent and any(m.startswith("[rc_fade/1k] filled") for m in own.sent)
+
+
+def test_a_fault_on_the_main_chat_names_its_setting_and_own_still_sends(desk, caplog):
+    cfg, store = desk
+    tg, own = FakeTelegram(), FakeTelegram()
+    tg.refuse_all = "fault"
+    with caplog.at_level(logging.WARNING):
+        go2(cfg, store, tg, own, at(10, 30))
+    [err] = _errors(caplog)
+    assert "BOOKS_TELEGRAM_CHAT_ID" in err.getMessage() and "main chat" in err.getMessage()
+    assert own.sent and tg.sent == []
+
+
+def test_one_budget_is_shared_and_neither_chat_starves(desk, monkeypatch):
+    cfg, store = desk
+    own_items = [(f"2026-12-04|rc_fade/1k|o{i}|fill|h", f"[rc_fade/1k] o{i}") for i in range(25)]
+    main_items = [(f"2026-12-04|t1_follow/10k|m{i}|fill|h", f"[t1_follow/10k] m{i}")
+                  for i in range(25)]
+    monkeypatch.setattr(live, "pending_messages", lambda *a, **k: own_items + main_items)
+    tg, own = FakeTelegram(), FakeTelegram()
+    assert go2(cfg, store, tg, own, at(10, 30)) == live.MAX_PER_RUN
+    assert len(tg.sent) + len(own.sent) == live.MAX_PER_RUN
+    assert tg.sent and own.sent
+    assert own.sent[:3] == ["[rc_fade/1k] o0", "[rc_fade/1k] o1", "[rc_fade/1k] o2"]
+
+
+def test_the_day_is_done_only_when_both_scorecards_are_delivered(desk, caplog):
+    cfg, store = desk
+    tg, own = FakeTelegram(), FakeTelegram()
+    own.refuse_all = "fault"
+    with caplog.at_level(logging.WARNING):
+        finish(cfg, store, tg, own, range(20, 24))
+        assert store.was_sent("2026-12-04|scorecard")
+        assert not store.was_sent("2026-12-04|own|scorecard")
+        own.refuse_all = None
+        go2(cfg, store, tg, own, at(16, 25))         # the retries continue for the own chat
+        assert store.was_sent("2026-12-04|own|scorecard")
+        assert not store.was_sent("2026-12-04|undelivered")
+
+
+def test_undelivered_at_2359_names_the_chat(desk, caplog):
+    cfg, store = desk
+    tg, own = FakeTelegram(), FakeTelegram()
+    own.refuse_all = "fault"
+    with caplog.at_level(logging.WARNING):
+        finish(cfg, store, tg, own, range(20, 23))
+        go2(cfg, store, tg, own, at(23, 59))
+    msgs = [r.getMessage() for r in caplog.records if "not delivered" in r.getMessage()]
+    assert len(msgs) == 1 and msgs[0].endswith("(own chat)") and "main" not in msgs[0]
+    assert store.was_sent("2026-12-04|undelivered")

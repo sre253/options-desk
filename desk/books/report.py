@@ -93,6 +93,18 @@ def make_own_books() -> list:
     return rc + premium
 
 
+_OWN_ACCOUNTS: frozenset | None = None
+
+
+def is_own_account(account: str) -> bool:
+    """True for the accounts of make_own_books (rc_fade*, premium*); every follow account and
+    any other name is False."""
+    global _OWN_ACCOUNTS
+    if _OWN_ACCOUNTS is None:
+        _OWN_ACCOUNTS = frozenset(b.account_name for b in make_own_books())
+    return account in _OWN_ACCOUNTS
+
+
 def _utc(ts) -> str:
     return "" if ts is None else ts.astimezone(timezone.utc).isoformat()
 

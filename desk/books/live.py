@@ -43,6 +43,17 @@ marked once Telegram accepts the message (at-least-once: a send whose reply is l
 a permanent 4xx (not 429) is marked failed and skipped. A retryable failure stops the run's
 sending. At most MAX_PER_RUN sends a run, SEND_GAP s apart.
 
+Own-book alerts in their own group: with BOOKS_TELEGRAM_OWN_CHAT_ID set (same bot token), the
+event messages (decision / fill / exit / unfilled / correction) of an own-book account
+(report.is_own_account: rc_fade*, premium*) go to that chat and every other account's to
+BOOKS_TELEGRAM_CHAT_ID; the scorecard goes to both (keys "{day}|scorecard|{i}" and
+"{day}|scorecard" for the main chat, "{day}|own|scorecard|{i}" and "{day}|own|scorecard" for the
+own chat; the day is done when both are delivered, or at 23:59 with one "not delivered" line
+per chat that lacks it); the pre-open note and the login reminder go to the main chat only.
+Faults are per chat (one ERROR per ET day per chat naming its setting; the other chat still
+sends). MAX_PER_RUN is one budget for both chats, which take turns. Unset: everything goes to
+the main chat, as before. Existing keys are unchanged, so nothing already sent is re-sent.
+
 Logs hold counts only: never message text, tokens or Telegram payloads.
 """
 from __future__ import annotations
@@ -54,6 +65,7 @@ import resource
 import sqlite3
 import sys
 import time as _time
+from collections import deque
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -63,7 +75,8 @@ from desk.books.calendar import is_session
 from desk.books.followers import _ceil_cent
 from desk.books.governor import underlying
 from desk.books.replay import close_time, prev_session, settlement_time
-from desk.books.report import OWN, make_own_books, render, replay_sections, write_csvs
+from desk.books.report import (OWN, is_own_account, make_own_books, render, replay_sections,
+                               write_csvs)
 from desk.books.scorecard import money
 from desk.books.sim import ET, OPEN
 from desk.books.store import BooksStore
@@ -92,6 +105,8 @@ EXIT_WORDS = {"take_profit": "take profit", "stop": "stop", "time_exit": "time e
               "event_exit": "event exit", "channel_exit": "channel exit", "settled": "settled"}
 PREOPEN_SYMBOLS = ("SPY",)
 MULTI_DAY = "Multi-day: paper replay stops at today's close; no follow-ups after today."
+MAIN, OWN_CHAT = "main", "own"       # the two Telegram chats (OWN_CHAT only when its id is set)
+CHAT_SETTING = {MAIN: "BOOKS_TELEGRAM_CHAT_ID", OWN_CHAT: "BOOKS_TELEGRAM_OWN_CHAT_ID"}
 _OWN_BOOKS = {b.account_name: b for b in make_own_books()}
 _watched: set = set()       # watch rows this process already wrote (skip the write when unchanged)
 
@@ -306,56 +321,96 @@ def _deliver(telegram, text: str) -> str:
     return OK if telegram.send(text) else "retry"
 
 
-def _channel_fault(store, now: datetime, code) -> None:
-    """One ERROR per ET day: the channel itself refuses messages; nothing is marked."""
-    key = f"{now.astimezone(ET).date().isoformat()}|channel_fault"
+def _channel_fault(store, now: datetime, code, chat: str = MAIN) -> None:
+    """One ERROR per ET day per chat: the channel itself refuses messages; nothing is marked."""
+    d = now.astimezone(ET).date().isoformat()
+    key = f"{d}|channel_fault" if chat == MAIN else f"{d}|{chat}|channel_fault"
     if store.was_sent(key):
         return
-    log.error("telegram channel fault (http %s): check BOOKS_TELEGRAM_CHAT_ID (a migrated group "
-              "gets a new -100... id) and that the bot is still a member of the group; nothing "
-              "is marked, the backlog is kept and retried every run", code)
+    log.error("telegram channel fault (http %s, %s chat): check %s (a migrated group gets a new "
+              "-100... id) and that the bot is still a member of the group; nothing is marked "
+              "for that chat, its backlog is kept and retried every run",
+              code, chat, CHAT_SETTING[chat])
     store.mark_sent(key, now, status="marker")
 
 
-def _send_all(items, store, telegram, now: datetime, budget: int, sleep) -> tuple[int, bool]:
-    """Send (key, text) in order, SEND_GAP s apart, marking each sent.
-    - RETRY: stop the run (nothing more marked).
-    - FAULT, or a second PERMANENT in a row: a channel fault; stop, mark nothing (the previous
-      PERMANENT included), log one ERROR per ET day.
+def chat_of(key: str, own_on: bool) -> str:
+    """The chat a key goes to: an own-book account's events and the own scorecard ("{day}|own|
+    ...") to the own chat when it is on; everything else (follow books, scorecard, pre-open,
+    login) to the main chat."""
+    if not own_on:
+        return MAIN
+    parts = key.split("|")
+    account = parts[1] if len(parts) > 1 else ""
+    return OWN_CHAT if account == OWN_CHAT or is_own_account(account) else MAIN
+
+
+def _channels(telegram, own_telegram=None) -> tuple[bool, dict]:
+    """(own routing on, {chat: telegram} of the configured chats)."""
+    own_on = own_telegram is not None and own_telegram.configured
+    ch = {}
+    if telegram.configured:
+        ch[MAIN] = telegram
+    if own_on:
+        ch[OWN_CHAT] = own_telegram
+    return own_on, ch
+
+
+def _send_routed(items, store, channels: dict, now: datetime, budget: int,
+                 sleep) -> tuple[int, dict]:
+    """Send (chat, key, text), marking each key sent; SEND_GAP s between sends. One budget for
+    all chats; each chat's items keep their order and the chats take turns, so neither starves
+    the other. Per chat:
+    - RETRY: stop that chat for the run (nothing more marked).
+    - FAULT, or a second PERMANENT in a row: a channel fault; stop that chat, mark nothing for
+      it (the previous PERMANENT included), log one ERROR per ET day per chat.
     - an isolated PERMANENT: marked failed once the next attempt succeeds or the run ends.
-    At most `budget` attempts. Returns (sent, all_done)."""
-    n = tries = 0
-    held = None             # a PERMANENT not yet known to be isolated
-    for key, text in items:
-        if tries >= budget:
+    At most `budget` attempts. Returns (sent, {chat: all its items attempted and done})."""
+    queues = {c: deque(it[1:] for it in items if it[0] == c) for c in channels}
+    held: dict = {c: None for c in channels}    # a PERMANENT not yet known to be isolated
+    stopped: set = set()
+    order = list(channels)
+    n = tries = turn = 0
+    while tries < budget:
+        live = [c for c in order[turn:] + order[:turn] if c not in stopped and queues[c]]
+        if not live:
             break
+        c = live[0]
+        turn = (order.index(c) + 1) % len(order)
+        key, text = queues[c].popleft()
         if tries:
             sleep(SEND_GAP)
         tries += 1
-        status = _deliver(telegram, text)
-        code = getattr(telegram, "last_code", None)
-        if status == FAULT or (status == PERMANENT and held is not None):
-            _channel_fault(store, now, code)
-            return n, False
-        if held is not None:
+        tg = channels[c]
+        status = _deliver(tg, text)
+        if status == FAULT or (status == PERMANENT and held[c] is not None):
+            _channel_fault(store, now, getattr(tg, "last_code", None), c)
+            stopped.add(c)
+            continue
+        if held[c] is not None:
             if status != OK:            # RETRY after a PERMANENT: unproven, keep both unmarked
-                return n, False
-            _mark_failed(store, held, now)
-            held = None
+                stopped.add(c)
+                continue
+            _mark_failed(store, held[c], now)
+            held[c] = None
         if status == OK:
             store.mark_sent(key, now)
             n += 1
         elif status == PERMANENT:
-            held = key
+            held[c] = key
         else:
-            return n, False
-    else:
-        if held is not None:
-            _mark_failed(store, held, now)
-        return n, True
-    if held is not None:
-        _mark_failed(store, held, now)
-    return n, False
+            stopped.add(c)
+    for c in channels:
+        if held[c] is not None and c not in stopped:
+            _mark_failed(store, held[c], now)
+    return n, {c: c not in stopped and not queues[c] for c in channels}
+
+
+def _send_all(items, store, telegram, now: datetime, budget: int, sleep) -> tuple[int, bool]:
+    """_send_routed for the main chat alone (pre-open note, login reminder)."""
+    n, done = _send_routed([(MAIN, k, t) for k, t in items], store, {MAIN: telegram}, now,
+                           budget, sleep)
+    return n, done[MAIN]
 
 
 def _mark_failed(store, key: str, now: datetime) -> None:
@@ -413,14 +468,14 @@ def _watch_own(store, sections, now: datetime, day: date) -> int:
     return max(cur.rowcount, 0)
 
 
-def _expire_outboxes(store, before: date, now: datetime) -> None:
+def _expire_outboxes(store, before: date, now: datetime, own_on: bool) -> None:
     """An outbox of an earlier day not fully sent: log once (retries stopped at 23:59 ET)."""
     for d in store.outbox_days():
         if d >= before:
             continue
         p = d.isoformat()
-        if not store.was_sent(f"{p}|scorecard") and not store.was_sent(f"{p}|undelivered"):
-            _undelivered(store, d, now)
+        if not store.was_sent(f"{p}|undelivered") and _lacking(store, d, own_on):
+            _undelivered(store, d, now, own_on)
 
 
 def _check_prev_day(store, day: date, now: datetime) -> None:
@@ -437,14 +492,34 @@ def _check_prev_day(store, day: date, now: datetime) -> None:
     store.mark_sent(key, now, status="marker")
 
 
-def _undelivered(store, day: date, now: datetime) -> None:
+def _scorecard_key(day: date, chat: str) -> str:
+    return f"{day.isoformat()}|scorecard" if chat == MAIN else f"{day.isoformat()}|{chat}|scorecard"
+
+
+def _own_routed(store, day: date, own_on: bool) -> bool:
+    """Own routing is on, or the day's outbox was saved with the own scorecard."""
+    return own_on or any(k.split("|")[1:2] == [OWN_CHAT] for k, _ in store.outbox(day))
+
+
+def _lacking(store, day: date, own_on: bool) -> list[str]:
+    """The chats (main, own) whose scorecard of `day` is not marked delivered."""
+    return [c for c in ((MAIN, OWN_CHAT) if _own_routed(store, day, own_on) else (MAIN,))
+            if not store.was_sent(_scorecard_key(day, c))]
+
+
+def _undelivered(store, day: date, now: datetime, own_on: bool = False) -> None:
     sent = store.sent_keys(f"{day.isoformat()}|", statuses=("sent",))
-    left = sum(1 for k, _ in store.outbox(day) if k not in sent)
-    log.warning("scorecard %s not delivered: %d final messages unsent", day.isoformat(), left)
+    box = store.outbox(day)
+    routed = _own_routed(store, day, own_on)
+    for chat in _lacking(store, day, own_on) or [MAIN]:
+        left = sum(1 for k, _ in box if k not in sent and chat_of(k, routed) == chat)
+        log.warning("scorecard %s not delivered: %d final messages unsent (%s chat)",
+                    day.isoformat(), left, chat)
     store.mark_sent(f"{day.isoformat()}|undelivered", now, status="marker")
 
 
-def _final(now, day: date, settings, store, channels_db: str, accounts) -> None:
+def _final(now, day: date, settings, store, channels_db: str, accounts,
+           own_on: bool = False) -> None:
     """The day's final step, once: report, CSVs, book_days and the outbox."""
     d = day.isoformat()
     sections = replay_sections(store, channels_db, day, settings, LABELS, until=None,
@@ -456,7 +531,10 @@ def _final(now, day: date, settings, store, channels_db: str, accounts) -> None:
     out.write_text(render(day, sections))
     store.put_book_days(day_rows(day, sections))
     items = pending_messages(day, sections, store.sent_keys(f"{d}|"), accounts)
-    items += [(f"{d}|scorecard|{i}", c) for i, c in enumerate(split(scorecard.build(store, day)))]
+    chunks = split(scorecard.build(store, day))
+    items += [(f"{d}|scorecard|{i}", c) for i, c in enumerate(chunks)]
+    if own_on:      # the scorecard goes to both chats
+        items += [(f"{d}|{OWN_CHAT}|scorecard|{i}", c) for i, c in enumerate(chunks)]
     store.put_outbox(day, items)
     store.mark_sent(f"{d}|final", now)
 
@@ -509,7 +587,8 @@ def trading_day(et: datetime) -> tuple[date, bool] | None:
 
 
 def _live_pass(now, et, day: date, settings, store, channels_db: str, telegram, client,
-               accounts, budget: int, sleep, t0: float, overnight: bool) -> int:
+               accounts, budget: int, sleep, t0: float, overnight: bool,
+               own_telegram=None) -> int:
     """Replay `day` to now - SETTLE_LAG, watch the own legs, send the new events, read screens."""
     d = day.isoformat()
     _check_prev_day(store, day, now)
@@ -519,8 +598,10 @@ def _live_pass(now, et, day: date, settings, store, channels_db: str, telegram, 
     pending = pending_messages(day, sections, store.sent_keys(f"{d}|"), accounts)
     del sections
     n = 0
-    if telegram.configured:
-        n, _ = _send_all(pending, store, telegram, now, budget, sleep)
+    own_on, channels = _channels(telegram, own_telegram)
+    if channels:
+        n, _ = _send_routed([(chat_of(k, own_on), k, t) for k, t in pending], store, channels,
+                            now, budget, sleep)
     if client is not None:
         _read_screens(store, channels_db, client, settings, now, t0)
     _log_run(et, len(pending), n, watched, False, t0, overnight=overnight, day=d)
@@ -528,34 +609,39 @@ def _live_pass(now, et, day: date, settings, store, channels_db: str, telegram, 
 
 
 def _final_step(now, et, day: date, settings, store, channels_db: str, telegram, accounts,
-                budget: int, sleep, t0: float) -> int:
+                budget: int, sleep, t0: float, own_telegram=None) -> int:
     d = day.isoformat()
-    if store.was_sent(f"{d}|scorecard") or store.was_sent(f"{d}|undelivered"):
+    own_on, channels = _channels(telegram, own_telegram)
+    if store.was_sent(f"{d}|undelivered") or not _lacking(store, day, own_on):
         return 0
     if not store.was_sent(f"{d}|final"):
-        _final(now, day, settings, store, channels_db, accounts)
-    if not telegram.configured:
+        _final(now, day, settings, store, channels_db, accounts, own_on)
+    if not channels:
         return 0
     sent = store.sent_keys(f"{d}|")
     todo = [(k, t) for k, t in store.outbox(day) if k not in sent]
     if et.time() >= LAST_SEND:
-        _undelivered(store, day, now)
+        _undelivered(store, day, now, own_on)
         return 0
-    n, done = _send_all(todo, store, telegram, now, budget, sleep)
+    n, _ = _send_routed([(chat_of(k, own_on), k, t) for k, t in todo], store, channels, now,
+                        budget, sleep)
     delivered = store.sent_keys(f"{d}|", statuses=("sent",))
-    if done and all(k in delivered for k, _ in store.outbox(day)):
-        store.mark_sent(f"{d}|scorecard", now)
+    for chat in channels:
+        if all(k in delivered for k, _ in store.outbox(day) if chat_of(k, own_on) == chat):
+            store.mark_sent(_scorecard_key(day, chat), now)
     # else: a row ended failed (or more are pending): the 23:59 line reports it
     _log_run(et, len(todo), n, 0, True, t0)
     return n
 
 
 def run_once(now: datetime, settings, store, channels_db: str, telegram, client,
-             sleep=_time.sleep) -> int:
-    """One pass at `now` (aware); returns the number of messages sent."""
+             sleep=_time.sleep, own_telegram=None) -> int:
+    """One pass at `now` (aware); returns the number of messages sent. own_telegram: the own
+    books' chat (None or unconfigured: everything goes to `telegram`)."""
     et = now.astimezone(ET)
     day = et.date()
-    _expire_outboxes(store, day, now)
+    own_on = _channels(telegram, own_telegram)[0]
+    _expire_outboxes(store, day, now, own_on)
     n = login_reminder(et, now, settings, store, telegram, MAX_PER_RUN, sleep)
     accounts = alert_accounts(settings)
     t0 = _time.monotonic()
@@ -573,18 +659,18 @@ def run_once(now: datetime, settings, store, channels_db: str, telegram, client,
                     n += _send_all([(key, preopen_text(store, day, now))], store, telegram, now,
                                    min(1, left()), sleep)[0]
             n += _live_pass(now, et, day, settings, store, channels_db, telegram, client,
-                            accounts, left(), sleep, t0, False)
+                            accounts, left(), sleep, t0, False, own_telegram)
             return n
         if now >= final_time(day):
             n += _final_step(now, et, day, settings, store, channels_db, telegram, accounts,
-                             left(), sleep, t0)
+                             left(), sleep, t0, own_telegram)
         elif now <= settlement_time(day):
             return n + _live_pass(now, et, day, settings, store, channels_db, telegram, client,
-                                  accounts, left(), sleep, t0, False)
+                                  accounts, left(), sleep, t0, False, own_telegram)
     nxt = trading_day(et)
     if nxt is not None:
         n += _live_pass(now, et, nxt[0], settings, store, channels_db, telegram, client,
-                        accounts, left(), sleep, t0, True)
+                        accounts, left(), sleep, t0, True, own_telegram)
     return n
 
 
@@ -631,7 +717,7 @@ _NO_CLIENT = object()
 
 def main(argv=None, settings=None, store=None, telegram=None, client=_NO_CLIENT,
          clock=lambda: datetime.now(timezone.utc), sleep=_time.sleep, runs: int | None = None,
-         ) -> int:
+         own_telegram=None) -> int:
     """Exit 2 on bad settings or a missing BOOKS_DB_PATH (never creates an empty books.db)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if settings is None:
@@ -651,6 +737,12 @@ def main(argv=None, settings=None, store=None, telegram=None, client=_NO_CLIENT,
                                          settings.BOOKS_TELEGRAM_CHAT_ID)
     if not telegram.configured:
         log.warning("BOOKS_TELEGRAM_BOT_TOKEN / BOOKS_TELEGRAM_CHAT_ID not set: not sending")
+    if own_telegram is None:
+        own_id = getattr(settings, "BOOKS_TELEGRAM_OWN_CHAT_ID", "")
+        own_telegram = BooksTelegram(getattr(settings, "BOOKS_TELEGRAM_BOT_TOKEN", ""), own_id)
+    own_on = own_telegram.configured
+    log.info("own-book alerts routing: %s", "on (own group)" if own_on else
+             "off (all alerts to the main group)")
     warn_unknown_accounts(settings)
     if client is _NO_CLIENT:
         client = make_client()
@@ -661,7 +753,7 @@ def main(argv=None, settings=None, store=None, telegram=None, client=_NO_CLIENT,
         start = _time.monotonic()
         try:
             run_once(clock(), settings, store, settings.CHANNELS_DB_PATH, telegram, client,
-                     sleep=sleep)
+                     sleep=sleep, own_telegram=own_telegram)
         except sqlite3.OperationalError as e:
             # "database is locked" (the recorder writes books.db) or similar: next run retries
             log.warning("run skipped: sqlite %s", type(e).__name__)

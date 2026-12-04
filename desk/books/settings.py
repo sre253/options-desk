@@ -27,6 +27,8 @@ class BooksSettings(BaseSettings):
     # The paper runner's own Telegram bot and private group (spec 6.7); never TELEGRAM_*.
     BOOKS_TELEGRAM_BOT_TOKEN: str = ""
     BOOKS_TELEGRAM_CHAT_ID: str = ""
+    # a second group (same bot) for the own books' alerts; "" = everything goes to the main chat
+    BOOKS_TELEGRAM_OWN_CHAT_ID: str = ""
     PAPER_RUN_SECONDS: float = 60
     # accounts whose entries, fills, exits and corrections are sent in real time; every other
     # account appears only in the 16:20 scorecard

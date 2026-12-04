@@ -237,6 +237,15 @@ fill, exit or correction of the `PAPER_ALERT_ACCOUNTS` accounts (default
 scorecard), at most 18 a run, 1.1 s apart, and a 09:00 ET pre-open note (SPY). At 16:20 ET (13:20
 on early closes) it writes, once, `data/reports/books-YYYY-MM-DD.md` (with CSVs) and the
 `book_days` rows, and saves the scorecard; sending is retried each minute until 23:59 ET.
+Optional second group for the desk's own books (rc_fade*, premium*): create it, add the same
+bot, find its id with `--find-chat`, and set `BOOKS_TELEGRAM_OWN_CHAT_ID=<chat_id>` in `.env`
+(restart the unit). Then own-book entries, fills, exits and corrections go to that group, the
+follow books (t1_follow*, rc_follow*) stay in the main one, the 16:20 scorecard goes to both,
+and the pre-open note and Schwab login reminder go to the main group only. Each group fails
+on its own: a channel fault logs one ERROR a day naming `BOOKS_TELEGRAM_CHAT_ID` or
+`BOOKS_TELEGRAM_OWN_CHAT_ID` while the other group keeps getting messages; the 18-a-run cap
+is shared. Unset, everything goes to the main group. `--test` sends to both ("sent main",
+"sent own"); the startup log says whether own routing is on.
 It uses its own bot and group, never v0.2's `TELEGRAM_*` settings; with them missing it logs
 and does not send (it still replays, watches own-book legs and writes the report).
 

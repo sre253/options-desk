@@ -3,7 +3,7 @@
 Never v0.2's TELEGRAM_* settings. Never logs or prints the token, message text or payloads.
 
     python -m desk.books.telegram --find-chat   # chat id, type and title of the groups the bot is in
-    python -m desk.books.telegram --test        # sends "options-desk books: test message"
+    python -m desk.books.telegram --test        # sends "options-desk books: test message" (main chat, and the own chat if set)
 """
 from __future__ import annotations
 
@@ -140,7 +140,12 @@ def main(argv=None, settings=None, http=requests) -> int:
         print("BOOKS_TELEGRAM_CHAT_ID is not set")
         return 2
     ok = tg.send(TEST_TEXT)
-    print("sent" if ok else "send failed")
+    print("sent main" if ok else "send failed main")
+    own_id = str(getattr(settings, "BOOKS_TELEGRAM_OWN_CHAT_ID", "") or "")
+    if own_id:
+        own_ok = BooksTelegram(tg.token, own_id, http).send(TEST_TEXT)
+        print("sent own" if own_ok else "send failed own")
+        ok = ok and own_ok
     return 0 if ok else 1
 
 

@@ -99,6 +99,21 @@ def test_test_sends_the_test_message(capsys):
     assert main(["--test"], settings=_settings(token=""), http=FakeHttp()) == 2
 
 
+def test_test_with_an_own_chat_sends_to_both_chats(capsys):
+    http = FakeHttp()
+    st = _settings()
+    st.BOOKS_TELEGRAM_OWN_CHAT_ID = "-100999"
+    assert main(["--test"], settings=st, http=http) == 0
+    posts = [c for c in http.calls if c[0] == "post"]
+    assert [c[2]["chat_id"] for c in posts] == [st.BOOKS_TELEGRAM_CHAT_ID, "-100999"]
+    assert all(c[2]["text"] == TEST_TEXT for c in posts)
+    out = capsys.readouterr().out
+    assert out.splitlines() == ["sent main", "sent own"] and TOKEN not in out
+    bad = FakeHttp(FakeResp(403, {"ok": False}))
+    assert main(["--test"], settings=st, http=bad) == 1
+    assert capsys.readouterr().out.splitlines() == ["send failed main", "send failed own"]
+
+
 def test_deliver_tells_permanent_4xx_from_retryable_failures():
     from desk.books.telegram import FAULT, OK, PERMANENT, RETRY
     def d(resp=None, exc=None, tok=TOKEN):
