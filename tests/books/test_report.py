@@ -109,3 +109,24 @@ def test_report_counts_follow_fills_at_a_non_positive_credit(tmp_path, monkeypat
     r = res["t1_follow/unlimited"]
     stale = sum(1 for p in r.equity if p.stale)
     assert f"| t1_follow/unlimited | 1 | {stale} | {len(r.equity)} | 1 |" in text
+
+
+def test_own_section_separates_marked_open_trades_from_realised_pnl():
+    from datetime import date as _date
+
+    from desk.books.account import DayRecord
+    from desk.books.replay import BookResult, TradeRecord
+    from desk.books.report import render
+    day = _date(2026, 12, 4)
+    closed = TradeRecord("rc_fade:20261204:0", at(10, 25), 0.50, at(11, 25), 0.30,
+                         "take_profit", 17.40, False)
+    still = TradeRecord("rc_fade:20261204:1", at(15, 0), 0.50, None, 0.70, "open", -21.30,
+                        False)
+    rec = DayRecord(day, 10000.0, 0, -21.30, -21.30, False)
+    res = {"rc_fade/10k": BookResult("rc_fade/10k", [closed, still], [], [], rec)}
+    text = render(day, [("own", [], res, True)])
+    assert "| rc_fade/10k | 2 | 1 | 17.40 | 1 | -21.30 |" in text
+    realised = text[text.index("### Trades (realised)"):text.index("### Open at replay end")]
+    marked = text[text.index("### Open at replay end"):text.index("### Decisions")]
+    assert "rc_fade:20261204:0" in realised and "rc_fade:20261204:1" not in realised
+    assert "| rc_fade/10k | rc_fade:20261204:1 |" in marked and "-21.30" in marked

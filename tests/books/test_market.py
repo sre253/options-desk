@@ -73,3 +73,13 @@ def test_expected_move_crossed_or_zero_mid():
     c, p = occ_schwab("SPY", exp, "C", 600), occ_schwab("SPY", exp, "P", 600)
     assert expected_move({c: _q(c, now, 2.2, 2.0), p: _q(p, now, 1.8, 2.0)}, 600, "SPY", exp, 1, now) is None
     assert expected_move({c: _q(c, now, 0, 0), p: _q(p, now, 1.8, 2.0)}, 600, "SPY", exp, 1, now) is None
+
+
+def test_day_tracker_ignores_a_previous_day_print_seen_at_the_open():
+    # C1: an index row stamped with the previous session's time never becomes today's open
+    t = DayTracker()
+    t.update(datetime(2026, 12, 2, 16, 15, tzinfo=ET), 735)
+    t.update(datetime(2026, 12, 3, 9, 30, 3, tzinfo=ET), 740)
+    t.update(datetime(2026, 12, 3, 9, 31, tzinfo=ET), 741)
+    assert (t.open, t.low, t.high) == (740, 740, 741)
+    assert t.open_at == datetime(2026, 12, 3, 9, 30, 3, tzinfo=ET)

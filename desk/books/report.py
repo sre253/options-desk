@@ -175,23 +175,40 @@ def _money(x) -> str:
 
 
 def _own_section(res: dict[str, BookResult], reproducible: bool, h: str) -> list:
-    """Own books: per-account P&L and day records, trades, and decision counts by code."""
+    """Own books: per-account P&L and day records, realised trades, trades still open at the
+    replay end (marked, unrealised: open or unsettled), and decision counts by code."""
     L = [f"reproducible: {'yes' if reproducible else 'no'}", "", f"{h} P&L", "",
-         "| account | trades | closed | P&L | e0 | entry halts | worst marked loss | breach |",
-         "|---|---|---|---|---|---|---|---|"]
+         "Realised P&L sums closed trades only; trades open at the replay end are marked "
+         "(unrealised) and listed separately. Equity includes both.", "",
+         "| account | trades | closed | realised P&L | open (marked) | marked P&L | e0 | "
+         "entry halts | worst marked loss | breach |",
+         "|---|---|---|---|---|---|---|---|---|---|"]
     for name, r in sorted(res.items()):
         d = r.day
-        pnl = round(sum(t.pnl for t in r.trades if t.pnl is not None), 2)
-        closed = sum(1 for t in r.trades if t.closed_at is not None)
-        L.append(f"| {name} | {len(r.trades)} | {closed} | {pnl:.2f} | {d.e0:.2f} | "
-                 f"{d.entry_halts} | {d.worst_marked_loss:.2f} | {'yes' if d.breach else 'no'} |")
-    L += ["", f"{h} Trades", "",
+        done = [t for t in r.trades if t.closed_at is not None]
+        marked = [t for t in r.trades if t.closed_at is None]
+        real = round(sum(t.pnl for t in done if t.pnl is not None), 2)
+        unreal = round(sum(t.pnl for t in marked if t.pnl is not None), 2)
+        L.append(f"| {name} | {len(r.trades)} | {len(done)} | {real:.2f} | {len(marked)} | "
+                 f"{unreal:.2f} | {d.e0:.2f} | {d.entry_halts} | {d.worst_marked_loss:.2f} | "
+                 f"{'yes' if d.breach else 'no'} |")
+    L += ["", f"{h} Trades (realised)", "",
           "| account | key | opened_at | entry | closed_at | exit | reason | pnl |",
           "|---|---|---|---|---|---|---|---|"]
     for name, r in sorted(res.items()):
         for t in r.trades:
-            L.append(f"| {name} | {t.key} | {_utc(t.opened_at)} | {t.entry:.2f} | "
-                     f"{_utc(t.closed_at)} | {_money(t.exit)} | {t.reason} | {_money(t.pnl)} |")
+            if t.closed_at is not None:
+                L.append(f"| {name} | {t.key} | {_utc(t.opened_at)} | {t.entry:.2f} | "
+                         f"{_utc(t.closed_at)} | {_money(t.exit)} | {t.reason} | "
+                         f"{_money(t.pnl)} |")
+    L += ["", f"{h} Open at replay end (marked, unrealised)", "",
+          "| account | key | opened_at | entry | mark | reason | marked pnl |",
+          "|---|---|---|---|---|---|---|"]
+    for name, r in sorted(res.items()):
+        for t in r.trades:
+            if t.closed_at is None:
+                L.append(f"| {name} | {t.key} | {_utc(t.opened_at)} | {t.entry:.2f} | "
+                         f"{_money(t.exit)} | {t.reason} | {_money(t.pnl)} |")
     L += ["", f"{h} Decisions", "", "| account | decision | count |", "|---|---|---|"]
     for name, r in sorted(res.items()):
         c = Counter("accepted" if d.accepted else ",".join(d.reasons) for d in r.decisions)

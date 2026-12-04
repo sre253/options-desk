@@ -172,6 +172,24 @@ def test_no_atr_gives_no_trade():
     ctx.account.start_day(10000.0)
     _, orders = drive(book, quotes, OPEN, at(10, 26), ctx=ctx)
     assert orders == []
+    # M3: logged once a day, at the first evaluation from 09:45
+    assert [(d.ts, d.key, d.reasons) for d in ctx.decisions] == [
+        (at(9, 45), "rc_fade:20261204:0", ("no_atr",))]
+
+
+def test_pre_open_row_never_becomes_the_open():
+    # C1: a pre-open $XSP row (exchange time the previous evening, the previous close 735) is
+    # still live at 09:30:00-09:30:02; the session's prints start at 09:30:03
+    pre = Quote(SPOT, datetime(2026, 12, 3, 16, 15, tzinfo=ET), 735.0, 735.0, last=735.0,
+                seen_first=at(9, 29, 57), seen_last=at(9, 30, 2))
+    path = [(at(9, 30, 3), 740.00), (at(10, 20), 740.90), (at(10, 25), 740.50)]
+    quotes = [pre] + xsp_path(path) + chain(DAY, OPEN, CLOSE)
+    book = RcFadeBook("10k")
+    ctx, orders = drive(book, quotes, OPEN, at(10, 30))
+    tr = ctx.own["tracker"]
+    assert (tr.open, tr.open_at) == (740.00, at(9, 30, 3))
+    assert tr.low == 740.00
+    assert orders == [] and ctx.decisions == []
 
 
 def test_after_1300_the_expiry_is_the_next_session():
@@ -310,6 +328,25 @@ def test_stop_at_twice_the_credit():
     ctx, orders = _entered(_move(at(10, 40), 1.50, 1.60), at(10, 41))   # mid 1.00
     [(t, c)] = closes(orders)
     assert t == at(10, 40) and ctx.meta[c.id].reason == "stop"
+    # M4: at the natural debit at once (1.60 - 0.50), as t1_disciplined's urgent exits
+    assert c.limit == pytest.approx(1.10)
+    t = ctx.trades["rc_fade:20261204:0"]
+    assert (t.closed_at, t.reason, t.exit) == (at(10, 40, 2), "stop", pytest.approx(1.10))
+
+
+def test_stop_replaces_a_working_take_profit():
+    # take profit at the mid 0.30 never fills (the quotes widen at 10:40:01, mid 0.45); at
+    # 10:40:30 the short leg jumps (close combo (0.90, 1.20), mid 1.05 >= 1.00): the TP is
+    # cancelled and a stop placed at the natural 1.20, which fills 2 s later
+    extra = (_move(at(10, 40), 0.80, 0.90) + _move(at(10, 40, 1), 0.80, 1.20)
+             + _move(at(10, 40, 30), 1.50, 1.70))
+    ctx, orders = _entered(extra, at(10, 41))
+    cs = closes(orders)
+    assert [(t, c.limit) for t, c in cs] == [(at(10, 40), pytest.approx(0.30)),
+                                             (at(10, 40, 30), pytest.approx(1.20))]
+    assert [ctx.meta[c.id].reason for _, c in cs] == ["take_profit", "stop"]
+    tr = ctx.trades["rc_fade:20261204:0"]
+    assert (tr.reason, tr.closed_at, tr.exit) == ("stop", at(10, 40, 32), pytest.approx(1.20))
 
 
 def test_time_exit_60_min_after_entry():
@@ -319,6 +356,38 @@ def test_time_exit_60_min_after_entry():
     [(t, c)] = closes(orders)
     assert t == opened + timedelta(minutes=60)
     assert ctx.meta[c.id].reason == "time_exit"
+    assert c.limit == pytest.approx(0.60)       # natural: 1.10 - 0.50
+
+
+def _late_turn(peak, day=DAY):
+    """Flat 740 from the open, up to 742.10 at `peak`, back to 741.70 five minutes later."""
+    return [(OPEN, 740.00), (peak - timedelta(minutes=30), 740.00), (peak, 742.10),
+            (peak + timedelta(minutes=5), 741.70)]
+
+
+def test_60_min_variant_enters_until_1445_only():
+    quotes = xsp_path(_late_turn(at(15, 0))) + chain(NEXT, OPEN, CLOSE)   # trigger 15:05
+    ctx, orders = drive(RcFadeBook("10k"), quotes, OPEN, at(15, 10))
+    assert orders == [] and ctx.decisions == []
+    quotes = xsp_path(_late_turn(at(14, 40))) + chain(NEXT, OPEN, CLOSE)  # trigger 14:45
+    ctx, orders = drive(RcFadeBook("10k"), quotes, OPEN, at(15, 50))
+    [(t, _)] = opens(orders)
+    assert t == at(14, 45)
+    # next-session expiry: the exit is entry + 60 min (fill 14:45:02), still before 16:00
+    [(tc, c)] = closes(orders)
+    assert tc == at(15, 45, 2) and ctx.meta[c.id].reason == "time_exit"
+    assert ctx.trades[c.ref].closed_at == at(15, 45, 4)
+    xmas = date(2026, 12, 24)
+    assert RcFadeBook("10k").entry_open(at(11, 45, day=xmas))
+    assert not RcFadeBook("10k").entry_open(at(11, 46, day=xmas))
+
+
+def test_hold_variant_enters_0dte_only_before_the_cutoff():
+    hold = RcFadeBook("10k", name="rc_fade_hold", max_hold_min=None)
+    quotes = xsp_path(_late_turn(at(13, 0))) + chain(NEXT, OPEN, CLOSE)   # trigger 13:05
+    ctx, orders = drive(hold, quotes, OPEN, at(13, 10))
+    assert orders == [] and ctx.decisions == []
+    assert hold.entry_open(at(12, 59, 59)) and not hold.entry_open(at(13, 0))
 
 
 def test_close_steps_toward_natural_every_60_s():
@@ -433,6 +502,12 @@ def test_report_has_an_own_books_section(tmp_path, monkeypatch):
                  "--out", str(out), "--channels", "own"]) == 0
     text = out.read_text()
     assert "## Own books" in text and "## Channel" not in text
-    assert "| rc_fade/10k | rc_fade:20261204:0 |" in text
-    assert "time_exit" in text
     assert (tmp_path / "b-rc_fade_hold-1k-trades.csv").exists()
+    realised = text[text.index("### Trades (realised)"):text.index("### Open at replay end")]
+    marked = text[text.index("### Open at replay end (marked, unrealised)"):
+                  text.index("### Decisions")]
+    # rc_fade time-exits (realised); rc_fade_hold has no XSP settlement value: unsettled,
+    # reported at its mark in the open section only
+    assert "| rc_fade/10k | rc_fade:20261204:0 |" in realised and "time_exit" in realised
+    assert "rc_fade_hold" not in realised
+    assert "| rc_fade_hold/10k | rc_fade_hold:20261204:0 |" in marked and "unsettled" in marked

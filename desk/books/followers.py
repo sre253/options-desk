@@ -232,6 +232,30 @@ def close_legs(legs: list[Leg]) -> list[Leg]:
     return [Leg(l.symbol, "buy" if l.side == "sell" else "sell", l.qty) for l in legs]
 
 
+def urgent_close(key: AlertKey, reason: str, now: datetime, ctx: BookCtx) -> list[Order]:
+    """An urgent close (stop, time, event, channel exit) at the natural debit, working until
+    the settlement time; [] without fresh quotes on every leg (the caller retries)."""
+    legs = close_legs(ctx.account.positions[key].legs)
+    cq = ctx.fresh_combo(legs, now, credit=False)
+    if cq is None:
+        return []
+    order = ctx.new_order(key, legs, cq[1], False, now, ctx.shared.settle_at, "close")
+    return [ctx.place(order, _Meta(key, reason, now))]
+
+
+def reprice_urgent(wc: Order, now: datetime, ctx: BookCtx) -> list[Order]:
+    """Every URGENT_REPRICE, move a working urgent close to the current natural debit."""
+    meta = ctx.meta[wc.id]
+    if now - meta.priced_at < URGENT_REPRICE:
+        return []
+    cq = ctx.fresh_combo(wc.legs, now, credit=False)
+    if cq is not None and abs(cq[1] - wc.limit) > EPS:
+        return [ctx.reprice(wc, cq[1], now)]
+    if cq is not None:
+        meta.priced_at = now
+    return []
+
+
 def _ceil_cent(x: float) -> float:
     return math.ceil(round(x * 100, 6)) / 100
 
@@ -563,12 +587,7 @@ class DisciplinedBook(_Book):
         return self._urgent(key, "channel_exit", now, ctx)
 
     def _urgent(self, key, reason, now, ctx) -> list[Order]:
-        legs = close_legs(ctx.account.positions[key].legs)
-        cq = ctx.fresh_combo(legs, now, credit=False)
-        if cq is None:
-            return []           # placed at the first tick with fresh quotes
-        order = ctx.new_order(key, legs, cq[1], False, now, ctx.shared.settle_at, "close")
-        return [ctx.place(order, _Meta(key, reason, now))]
+        return urgent_close(key, reason, now, ctx)
 
     def _cutoff(self, pos) -> datetime:
         close = datetime.combine(pos.expiry, early_close(pos.expiry) or CLOSE, ET)
@@ -596,12 +615,7 @@ class DisciplinedBook(_Book):
                     else:
                         ctx.account.cancel(wc.id)   # unfilled after 60 s: re-evaluate
                 else:
-                    if now - meta.priced_at >= URGENT_REPRICE:
-                        cq = ctx.fresh_combo(wc.legs, now, credit=False)
-                        if cq is not None and abs(cq[1] - wc.limit) > EPS:
-                            out.append(ctx.reprice(wc, cq[1], now))
-                        elif cq is not None:
-                            meta.priced_at = now
+                    out += reprice_urgent(wc, now, ctx)
                     continue
             legs = close_legs(pos.legs)
             cq = ctx.fresh_combo(legs, now, credit=False)

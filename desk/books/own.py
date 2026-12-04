@@ -2,8 +2,9 @@
 
 An own book ignores the channel stream and generates its entries from market data on its
 ticks. Entries pass the governor (check_entry); exits are the desk's own: take profit, stop and a
-time exit, checked every tick on live quotes. Closes are priced at the mid and step 0.05 toward
-the natural price every 60 s (as FollowBook.manage). Trade keys: "{name}:{YYYYMMDD}:{n}", n the
+time exit, checked every tick on live quotes. A take profit is priced at the mid and steps 0.05
+toward the natural price every 60 s (as FollowBook.manage); stop and time exits close at the
+natural price at once, as t1_disciplined's urgent exits. Trade keys: "{name}:{YYYYMMDD}:{n}", n the
 entry's index that day.
 
 RcFadeBook (spec 6.2, R53, R56): on XSP, after 09:45 ET in regular hours, evaluated once a
@@ -17,6 +18,10 @@ fixes its strikes and expiry from that second's spot and waits up to the end of 
 (second 59) for a leg-complete live quote; the credit, the governor and the order then use that
 second. No live chain by then: no_live_chain, and the next minute evaluates afresh.
 
+The spot is the live $XSP last (seen within 5 s). The day tracker takes only prints whose
+exchange time is at/after 09:30:00 ET that day, stamped with that time, so the open is never a
+pre-open row carrying the previous close.
+
 A trigger is identified by its direction and the time its extreme was made. A trigger that
 led to an entry is not traded again; a skipped or rejected trigger is re-evaluated each minute,
 its decision logged once per distinct outcome.
@@ -29,7 +34,8 @@ from datetime import date, datetime, time, timedelta
 from desk.books.calendar import early_close, next_session
 from desk.books.costs import commission
 from desk.books.followers import (EPS, FOLLOW_REPRICE, FOLLOW_STEP, MAX_AGE_S, BookCtx,
-                                  DecisionRow, _Book, _ceil_cent, _Meta, close_legs)
+                                  DecisionRow, _Book, _ceil_cent, _Meta, close_legs,
+                                  reprice_urgent, urgent_close)
 from desk.books.governor import Proposal, check_entry
 from desk.books.market import DayTracker, atr
 from desk.books.model import is_live
@@ -71,12 +77,20 @@ class OwnBook(_Book):
             st.update(tracker=DayTracker(), n=0, traded=set(), logged={}, pending=None)
         return st
 
-    def _spot(self, now: datetime, ctx: BookCtx) -> float | None:
+    def _spot(self, now: datetime, ctx: BookCtx):
+        """The live underlying quote at now (seen within 5 s, with a last), or None."""
         s = index_symbol(self.UNDERLYING)
         q = ctx.latest([s], now).get(s)
         if not is_live(q, now, MAX_AGE_S) or q.last is None:
             return None
-        return q.last
+        return q
+
+    @staticmethod
+    def _session_print(q, now: datetime) -> bool:
+        """The quote's exchange time is in this ET day's session (at/after 09:30:00): a
+        pre-open index row carries the previous close and must never seed the open."""
+        ts, et = q.ts.astimezone(ET), now.astimezone(ET)
+        return ts.date() == et.date() and ts.time() >= time(9, 30)
 
     def width(self) -> int:
         return 2 if self.variant == "10k" else 1
@@ -91,9 +105,10 @@ class OwnBook(_Book):
     # --- ticks ----------------------------------------------------------------------
     def on_tick(self, now: datetime, ctx: BookCtx) -> list[Order]:
         st = self._state(ctx)
-        spot = self._spot(now, ctx)
-        if spot is not None:
-            st["tracker"].update(now, spot)
+        q = self._spot(now, ctx)
+        spot = None if q is None else q.last
+        if q is not None and self._session_print(q, now):
+            st["tracker"].update(q.ts, q.last)     # stamped with the exchange time (C1)
         out = super().on_tick(now, ctx)     # entry deadlines, then manage (exits)
         if now.second == 0:
             st["pending"] = None
@@ -173,12 +188,15 @@ class OwnBook(_Book):
 
     # --- exits ----------------------------------------------------------------------
     def manage(self, now: datetime, ctx: BookCtx) -> list[Order]:
+        """Stop and time exits close at the natural price at once and follow it every 10 s
+        (urgent_close / reprice_urgent, as t1_disciplined); a take profit is priced at the mid
+        and steps 0.05 toward natural every 60 s, and is replaced by a stop or time exit."""
         out: list[Order] = []
         for key in sorted(ctx.account.positions):
             pos = ctx.account.positions[key]
             wc = ctx.working_for(key, "close")
-            if wc is not None:
-                out += self._step(wc, now, ctx)
+            if wc is not None and ctx.meta[wc.id].reason != "take_profit":
+                out += reprice_urgent(wc, now, ctx)
                 continue
             legs = close_legs(pos.legs)
             cq = ctx.fresh_combo(legs, now, credit=False)
@@ -186,17 +204,21 @@ class OwnBook(_Book):
                 continue            # exits act on live quotes only
             cost = (cq[0] + cq[1]) / 2
             credit = pos.entry_credit
+            urgent = None
             if cost >= self.stop_mult * credit - EPS:
-                reason = "stop"
-            elif cost <= (1 - self.tp_keep) * credit + EPS:
-                reason = "take_profit"
+                urgent = "stop"
             elif now >= self.time_exit(pos.expiry, ctx.trades[key].opened_at):
-                reason = "time_exit"
-            else:
-                continue
-            order = ctx.new_order(key, legs, _ceil_cent(cost), False, now,
-                                  ctx.shared.settle_at, "close")
-            out.append(ctx.place(order, _Meta(key, reason, now)))
+                urgent = "time_exit"
+            if urgent is not None:
+                if wc is not None:
+                    ctx.account.cancel(wc.id)
+                out += urgent_close(key, urgent, now, ctx)
+            elif wc is not None:
+                out += self._step(wc, now, ctx)
+            elif cost <= (1 - self.tp_keep) * credit + EPS:
+                order = ctx.new_order(key, legs, _ceil_cent(cost), False, now,
+                                      ctx.shared.settle_at, "close")
+                out.append(ctx.place(order, _Meta(key, "take_profit", now)))
         return out
 
     @staticmethod
@@ -236,6 +258,16 @@ class RcFadeBook(OwnBook):
         cutoff = _close_of(et.date()) - timedelta(hours=3)
         return et.date() if et < cutoff else next_session(et.date())
 
+    def entry_open(self, now: datetime) -> bool:
+        """Rulings I1: a time-limited variant enters until 14:45 ET (close - 75 min), so its
+        time exit (<= 15:45) is the same day; rc_fade_hold (held to settlement) enters 0DTE
+        only, before the 0DTE cutoff."""
+        et = now.astimezone(ET)
+        close = _close_of(et.date())
+        if self.max_hold_min is None:
+            return et < close - timedelta(hours=3)
+        return et <= close - timedelta(minutes=75)
+
     def _atr(self, ctx: BookCtx) -> float | None:
         st = self._state(ctx)
         if "atr" not in st:
@@ -244,11 +276,17 @@ class RcFadeBook(OwnBook):
 
     def decide(self, now: datetime, spot: float, ctx: BookCtx):
         et = now.astimezone(ET)
-        if et.time() < self.START:
+        if et.time() < self.START or not self.entry_open(now):
             return None
         a = self._atr(ctx)
-        tr = self._state(ctx)["tracker"]
-        if a is None or a <= 0 or tr.open is None:
+        st = self._state(ctx)
+        if a is None or a <= 0:
+            if not st.get("no_atr_logged"):         # M3: once per day
+                st["no_atr_logged"] = True
+                ctx.log(now, self._key(now, ctx), "no_atr")
+            return None
+        tr = st["tracker"]
+        if tr.open is None:
             return None
         recent = now - self.RECENT
         signals = []
