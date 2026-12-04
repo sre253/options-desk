@@ -726,8 +726,8 @@ def test_expired_login_text(tmp_path):
 def test_missing_token_text(tmp_path):
     _, _, tg, n = reminder(tmp_path, None, make=False)
     assert n == 1 and tg.sent == [
-        "Schwab login missing for the books recorder: quotes stop. Log in on the droplet: sudo "
-        "-u optionsdesk venv/bin/python -m desk.books.schwab --login"]
+        "Schwab login missing or unreadable for the books recorder: quotes stop. Log in on the "
+        "droplet: sudo -u optionsdesk venv/bin/python -m desk.books.schwab --login"]
 
 
 def test_login_reminder_waits_for_1630(tmp_path):
@@ -764,12 +764,25 @@ def test_login_expiry_never_raises_and_logs_once_a_day(tmp_path, caplog, monkeyp
     assert caplog.text.count("OSError") == 1 and "secret path" not in caplog.text
 
 
-def test_login_reminder_shares_the_run_budget(tmp_path, monkeypatch):
+def test_corrupt_token_file_gets_the_missing_or_unreadable_text(tmp_path):
+    cfg = settings(tmp_path)
+    (tmp_path / "schwab_token.json").write_text("{not json")
+    store = BooksStore(cfg.BOOKS_DB_PATH)
+    tg = FakeTelegram()
+    assert go(cfg, store, tg, LOGIN_NOW) == 1
+    assert tg.sent[0].startswith("Schwab login missing or unreadable for the books recorder")
+
+
+def test_login_reminder_counts_against_the_run_budget_and_goes_first(tmp_path):
     cfg = settings(tmp_path)
     (tmp_path / "schwab_token.json").unlink()
     store = BooksStore(cfg.BOOKS_DB_PATH)
     tg = FakeTelegram()
-    monkeypatch.setattr(live, "replay_sections", lambda *a, **k: [
-        ("t1", [], {"t1_follow/10k": _result("t1_follow/10k", [
-            _fill(f"T1:{i}:{i}:0", 7000 + i, at(10, 0)) for i in range(25)])}, None)])
-    assert go(cfg, store, tg, at(10, 30)) == live.MAX_PER_RUN      # before 16:30: no reminder
+    items = [(f"2026-12-04|x|{i}", f"item {i}") for i in range(25)]
+    store.put_outbox(DAY, items)
+    store.mark_sent("2026-12-04|final", at(16, 20))
+    assert go(cfg, store, tg, at(16, 30)) == live.MAX_PER_RUN
+    assert tg.sent[0].startswith("Schwab login missing or unreadable")
+    assert tg.sent[1:] == [t for _, t in items[:live.MAX_PER_RUN - 1]]
+    assert go(cfg, store, tg, at(16, 31)) == 25 - (live.MAX_PER_RUN - 1)    # no 2nd reminder
+    assert sum(m.startswith("Schwab login") for m in tg.sent) == 1

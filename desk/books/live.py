@@ -487,7 +487,7 @@ def login_reminder(et: datetime, now: datetime, settings, store, telegram, budge
         return 0
     expiry = login_expiry(settings, store, now)
     if expiry is None:
-        text = f"Schwab login missing for the books recorder: quotes stop. {LOGIN_HOWTO}"
+        text = f"Schwab login missing or unreadable for the books recorder: quotes stop. {LOGIN_HOWTO}"
     elif expiry <= now:
         text = (f"Schwab login for the books recorder EXPIRED at "
                 f"{expiry.astimezone(ET):%a %m/%d %H:%M} ET: quotes stopped. {LOGIN_HOWTO}")
