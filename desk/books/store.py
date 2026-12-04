@@ -16,6 +16,7 @@ create table if not exists quotes (
     seen_first text not null, seen_last text not null);
 create unique index if not exists quotes_key on quotes (symbol, ts, bid, ask, ifnull(last, 'null'));
 create index if not exists quotes_seen on quotes (seen_last, seen_first);
+create index if not exists quotes_sym_seen on quotes (symbol, seen_first);
 create table if not exists watch (
     symbol text primary key, underlying text not null, expiry text not null,
     added_at text not null, reason text not null);

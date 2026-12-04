@@ -1,9 +1,13 @@
-"""Milestone report: replays one day through the five books and explains follow vs disciplined.
+"""Milestone report: replays one day of each channel through its five books and explains
+follow vs disciplined.
 
     python -m desk.books.report --day YYYY-MM-DD [--out path.md] [--books-db P] [--channels-db P]
+                                [--channels t1,rc]
 
-Writes a Markdown report plus per-account trades and minute-equity CSVs beside it. The report
-holds keys and numbers only, never alert or message text. Timestamps are UTC ISO-8601.
+Channels: t1 (FOLLOW_CHANNEL, books t1_*) and rc (RC_CHANNEL, books rc_*); one section each.
+Writes a Markdown report plus per-account trades and minute-equity CSVs beside it (named by
+account, so both channels coexist). The report holds keys and numbers only, never alert or
+message text. Timestamps are UTC ISO-8601.
 """
 from __future__ import annotations
 
@@ -18,10 +22,20 @@ from desk.books.followers import EM_FRACTION, DisciplinedBook, FollowBook
 from desk.books.replay import BookResult, load_replay_input, run_replay
 from desk.books.settings import BooksSettings
 
-PAIRS = (("t1_follow/10k", "t1_disciplined/10k"), ("t1_follow/1k", "t1_disciplined/1k"))
+CHANNELS = {"t1": "FOLLOW_CHANNEL", "rc": "RC_CHANNEL"}    # label -> BooksSettings field
+
+
+def pairs(label: str) -> tuple:
+    return tuple((f"{label}_follow/{v}", f"{label}_disciplined/{v}") for v in ("10k", "1k"))
+
+
 SIGN = ("Sign convention: differences are disciplined minus follower. The follower-only group "
         "is the follower's raw P&L and enters the total as -(follower P&L).")
 NOTES = [
+    "- Ruling R50 (owner, 2026-12-03): the follow books sell at the market: the entry limit is "
+    "the combo bid of the first leg-complete live quote observed at least 2 s after receipt. The "
+    "alert's credit is reported as alert_price; slippage is entry - alert_price (negative: sold "
+    "below the alert). The disciplined books still use the alert's price.",
     "- Ruling R43 (owner, 2026-12-03): t1_follow acts on every alert as it is received, pre- and "
     "after-market included, filling within 10 minutes on live quotes for every leg; if none "
     "existed (that market was shut), it gets a second window at the next open + 10 minutes.",
@@ -47,9 +61,10 @@ class _RoStore:
         self.conn.row_factory = sqlite3.Row
 
 
-def make_books() -> list:
-    return [FollowBook("unlimited"), FollowBook("10k"), FollowBook("1k"),
-            DisciplinedBook("10k"), DisciplinedBook("1k")]
+def make_books(channel_label: str = "t1") -> list:
+    f, d = f"{channel_label}_follow", f"{channel_label}_disciplined"
+    return [FollowBook("unlimited", name=f), FollowBook("10k", name=f), FollowBook("1k", name=f),
+            DisciplinedBook("10k", name=d), DisciplinedBook("1k", name=d)]
 
 
 def _utc(ts) -> str:
@@ -66,10 +81,11 @@ def write_csvs(res: dict[str, BookResult], base: Path) -> list[Path]:
         p = base.with_name(f"{base.stem}-{_slug(name)}-trades.csv")
         with p.open("w", newline="") as fh:
             w = csv.writer(fh)
-            w.writerow(["key", "opened_at", "entry", "closed_at", "exit", "reason", "pnl",
-                        "inferred_link"])
+            w.writerow(["key", "opened_at", "entry", "alert_price", "closed_at", "exit", "reason",
+                        "pnl", "inferred_link"])
             for t in r.trades:
-                w.writerow([t.key, _utc(t.opened_at), t.entry, _utc(t.closed_at),
+                w.writerow([t.key, _utc(t.opened_at), t.entry,
+                            "" if t.alert_price is None else t.alert_price, _utc(t.closed_at),
                             "" if t.exit is None else t.exit, t.reason,
                             "" if t.pnl is None else t.pnl, int(t.inferred_link)])
         paths.append(p)
@@ -83,36 +99,44 @@ def write_csvs(res: dict[str, BookResult], base: Path) -> list[Path]:
     return paths
 
 
-def build_report(day: date, inp, res: dict[str, BookResult], reproducible: bool) -> str:
-    L = [f"# Books report {day.isoformat()}", "", SIGN, "",
-         f"reproducible: {'yes' if reproducible else 'no'}", "", "## Day records", "",
+def _section(label: str, inp, res: dict[str, BookResult], reproducible: bool, h: str) -> list:
+    L = [f"reproducible: {'yes' if reproducible else 'no'}", "", f"{h} Day records", "",
          "| account | e0 | entry halts | worst marked loss | worst with working | breach |",
          "|---|---|---|---|---|---|"]
-    L[2:2] = ["## Notes", ""] + NOTES + [""]
     for name, r in sorted(res.items()):
         d = r.day
         L.append(f"| {name} | {d.e0:.2f} | {d.entry_halts} | {d.worst_marked_loss:.2f} | "
                  f"{d.worst_with_working:.2f} | {'yes' if d.breach else 'no'} |")
-    L += ["", "## Data quality", "",
+    L += ["", f"{h} Data quality", "",
           "| account | unsettled trades | stale mark points | mark points |", "|---|---|---|---|"]
     for name, r in sorted(res.items()):
         unsettled = sum(1 for t in r.trades if t.reason == "unsettled")
         stale = sum(1 for p in r.equity if p.stale)
         L.append(f"| {name} | {unsettled} | {stale} | {len(r.equity)} |")
-    L += ["", "## Coverage funnel", "",
+    L += ["", f"{h} Coverage funnel", "",
           "| account | received | supported | affordable | filled | closed |",
           "|---|---|---|---|---|---|"]
     for name, r in sorted(res.items()):
         f = funnel(r, inp.events)
         L.append(f"| {name} | {f.received} | {f.supported} | {f.affordable} | {f.filled} | "
                  f"{f.closed} |")
-    for fname, dname in PAIRS:
+    L += ["", f"{h} Slippage vs alert price (R50)", "",
+          "Per follow book, over its filled trades with an alert price: total of entry - "
+          "alert_price per spread, and in dollars (1 contract each).", "",
+          "| account | trades | slippage per spread | slippage $ |", "|---|---|---|---|"]
+    for name, r in sorted(res.items()):
+        if not name.startswith(f"{label}_follow/"):
+            continue
+        priced = [t for t in r.trades if t.alert_price is not None]
+        slip = round(sum(t.entry - t.alert_price for t in priced), 6)
+        L.append(f"| {name} | {len(priced)} | {slip:.2f} | {slip * 100:.2f} |")
+    for fname, dname in pairs(label):
         if fname not in res or dname not in res:
             continue
         f, d = res[fname], res[dname]
         a = attribute(f, d)
         eq, resid, ok = reconcile(f, d, a)
-        L += ["", f"## Attribution {fname} vs {dname}", "",
+        L += ["", f"{h} Attribution {fname} vs {dname}", "",
               "| group | amount |", "|---|---|",
               f"| follower_only (follower raw P&L) | {a.follower_only:.2f} |",
               f"| disciplined_only | {a.disciplined_only:.2f} |",
@@ -126,7 +150,21 @@ def build_report(day: date, inp, res: dict[str, BookResult], reproducible: bool)
             fv = "" if p.follower is None else f"{p.follower:.2f}"
             dv = "" if p.disciplined is None else f"{p.disciplined:.2f}"
             L.append(f"| {p.key} | {p.group} | {fv} | {dv} | {p.diff:.2f} |")
-    return "\n".join(L) + "\n"
+    return L
+
+
+def render(day: date, sections: list[tuple]) -> str:
+    """sections: (label, ReplayInput, results, reproducible) per channel, in order."""
+    L = [f"# Books report {day.isoformat()}", "", "## Notes", ""] + NOTES + ["", SIGN, ""]
+    for label, inp, res, reproducible in sections:
+        L += [f"## Channel {label}", ""] + _section(label, inp, res, reproducible, "###") + [""]
+    return "\n".join(L).rstrip("\n") + "\n"
+
+
+def build_report(day: date, inp, res: dict[str, BookResult], reproducible: bool,
+                 label: str = "t1") -> str:
+    """One channel's report."""
+    return render(day, [(label, inp, res, reproducible)])
 
 
 def main(argv=None) -> int:
@@ -135,24 +173,35 @@ def main(argv=None) -> int:
     ap.add_argument("--out")
     ap.add_argument("--books-db")
     ap.add_argument("--channels-db")
+    ap.add_argument("--channels", default="t1,rc",
+                    help="comma-separated channel labels: t1 (FOLLOW_CHANNEL), rc (RC_CHANNEL)")
     args = ap.parse_args(argv)
+    labels = [x.strip() for x in args.channels.split(",") if x.strip()]
+    unknown = [x for x in labels if x not in CHANNELS]
+    if unknown or not labels:
+        ap.error(f"--channels: unknown label(s) {unknown}; use {sorted(CHANNELS)}")
     day = date.fromisoformat(args.day)
     cfg = BooksSettings()
     books_db = args.books_db or cfg.BOOKS_DB_PATH
     channels_db = args.channels_db or cfg.CHANNELS_DB_PATH
     out = Path(args.out or f"reports/books-{day.isoformat()}.md")
 
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sections = []
     store = _RoStore(books_db)
-    try:
-        inp = load_replay_input(store, channels_db, day, cfg.FOLLOW_CHANNEL)
+    try:        # quotes load lazily during the replay: the store stays open until it ends
+        for label in labels:
+            channel = getattr(cfg, CHANNELS[label])
+            if not channel:         # "" disables the channel
+                continue
+            inp = load_replay_input(store, channels_db, day, channel)
+            first = run_replay(inp, make_books(label))
+            reproducible = first == run_replay(inp, make_books(label))
+            write_csvs(first, out)
+            sections.append((label, inp, first, reproducible))
     finally:
         store.conn.close()
-    first = run_replay(inp, make_books())
-    reproducible = first == run_replay(inp, make_books())
-
-    out.parent.mkdir(parents=True, exist_ok=True)
-    write_csvs(first, out)
-    out.write_text(build_report(day, inp, first, reproducible))
+    out.write_text(render(day, sections))
     print(f"wrote {out}")
     return 0
 

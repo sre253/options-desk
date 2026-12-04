@@ -29,8 +29,8 @@ from desk.books.model import Quote
 from desk.books.sim import CLOSE, ET, OPEN, combo_quote, try_fill
 
 __all__ = ["AlertKey", "BookResult", "ChannelEventRow", "DecisionRow", "ListQuoteSource",
-           "QuoteSource", "ReplayInput", "TradeRecord", "load_replay_input", "run_replay",
-           "settlement_time"]
+           "QuoteSource", "ReplayInput", "SqliteQuoteSource", "TradeRecord", "load_replay_input",
+           "run_replay", "settlement_time"]
 
 PROBE = 1e18     # limit that passes any price check: used to test only freshness and hours
 SCREEN_WINDOW = timedelta(seconds=120)  # R51: a screenshot this close to a generic exit names it
@@ -78,6 +78,77 @@ class ListQuoteSource:
 
     def times(self, start: datetime, end: datetime) -> list[datetime]:
         return sorted({t for ts in self._ts.values() for t in ts if start <= t <= end})
+
+
+def _is_option(symbol: str) -> bool:
+    """A Schwab OCC option symbol ('SPXW  261204C07400000')."""
+    return len(symbol) == 21 and symbol[6:12].isdigit() and symbol[12] in "CP"
+
+
+class SqliteQuoteSource:
+    """books.db quotes observed in [lo, hi], loaded per symbol on its first latest() and cached
+    (the recorder writes ~1,400 chain symbols a minute; a replay needs only its legs and spots).
+    Rows without bid/ask: an index or equity row (only `last`) reads bid = ask = last so its spot
+    is readable; an option row is dropped (combos request option symbols only). The connection
+    must stay open while the source is used."""
+
+    _COLS = "symbol, ts, bid, ask, last, seen_first, seen_last"
+
+    def __init__(self, conn, lo: datetime, hi: datetime):
+        self._conn = conn
+        self._lo, self._hi = lo, hi
+        self._lo_s = lo.astimezone(timezone.utc).isoformat()
+        self._hi_s = hi.astimezone(timezone.utc).isoformat()
+        self._q: dict[str, list[Quote]] = {}
+        self._ts: dict[str, list[datetime]] = {}
+
+    def _row(self, r) -> Quote | None:
+        sym, ts, bid, ask, last, first, seen = tuple(r)
+        first, seen = _iso(first), _iso(seen)
+        if seen < self._lo or first > self._hi:
+            return None
+        if bid is None or ask is None:
+            if bid is not None or ask is not None or last is None or _is_option(sym):
+                return None
+            bid = ask = last
+        return Quote(sym, _iso(ts), float(bid), float(ask),
+                     None if last is None else float(last), first, seen)
+
+    def _load(self, symbol: str) -> None:
+        # selected on OBSERVATION time: a quiet contract's quoteTime may predate the day
+        rows = self._conn.execute(
+            f"select {self._COLS} from quotes where symbol = ? and seen_first <= ?"
+            " and seen_last >= ? order by seen_first, ts", (symbol, self._hi_s, self._lo_s))
+        qs = [q for q in map(self._row, rows) if q is not None]
+        qs.sort(key=lambda q: (q.first_seen, q.ts))
+        self._q[symbol] = qs
+        self._ts[symbol] = [q.first_seen for q in qs]
+
+    def loaded(self) -> set[str]:
+        return set(self._q)
+
+    def latest(self, symbols, now: datetime) -> dict[str, Quote]:
+        out = {}
+        for s in symbols:
+            if s not in self._q:
+                self._load(s)
+            ts = self._ts[s]
+            i = bisect_right(ts, now)
+            if i:
+                out[s] = self._q[s][i - 1]
+        return out
+
+    def times(self, start: datetime, end: datetime) -> list[datetime]:
+        """Observation start times in [start, end] of every symbol (one SQL query; loads
+        nothing into the cache)."""
+        out = set()
+        for r in self._conn.execute(
+                f"select {self._COLS} from quotes where seen_first <= ? and seen_last >= ?",
+                (self._hi_s, self._lo_s)):
+            q = self._row(r)
+            if q is not None and start <= q.first_seen <= end:
+                out.add(q.first_seen)
+        return sorted(out)
 
 
 @dataclass(frozen=True)
@@ -219,14 +290,16 @@ def _fill_step(ctx: BookCtx, now: datetime) -> None:
         order = acct.working[oid].order
         quotes = ctx.latest([l.symbol for l in order.legs], now)
         meta = ctx.meta[oid]
-        if meta.mid_pending:
+        if meta.mid_pending or meta.market:
+            # unpriced until every leg has a live quote observed >= 2 s after submission; then
+            # the mid (no-credit alert) or, R50, the natural credit (combo bid), which fills
             probe = replace(order, limit=-PROBE if order.is_credit else PROBE)
             if try_fill(probe, now, quotes) is None:
                 continue
             bid, ask = combo_quote(order.legs, quotes, credit=order.is_credit)
             acct.cancel(oid)
-            order = replace(order, limit=(bid + ask) / 2)
-            ctx.meta[order.id] = replace(meta, mid_pending=False)
+            order = replace(order, limit=bid if meta.market else (bid + ask) / 2)
+            ctx.meta[order.id] = replace(meta, mid_pending=False, market=False)
             ctx.apply_fill(order, order.limit, now)
             continue
         price = try_fill(order, now, quotes)
@@ -279,10 +352,11 @@ def _result(ctx: BookCtx, day: date) -> BookResult:
             pnl = (pos.entry_credit - cost) * 100 * pos.qty - t.open_commission
             open_marks[t.key], open_qty[t.key] = cost, pos.qty
             trades.append(TradeRecord(t.key, t.opened_at, t.entry, None, cost,
-                                      t.reason or "open", _cents(pnl), t.inferred))
+                                      t.reason or "open", _cents(pnl), t.inferred,
+                                      t.alert_price))
         else:
             trades.append(TradeRecord(t.key, t.opened_at, t.entry, t.closed_at, t.exit,
-                                      t.reason, _cents(t.pnl), t.inferred))
+                                      t.reason, _cents(t.pnl), t.inferred, t.alert_price))
     equity = [replace(p, equity=_cents(p.equity)) for p in acct.equity_ledger]
     d = acct.day_record(day)
     d = replace(d, e0=_cents(d.e0), worst_marked_loss=_cents(d.worst_marked_loss),
@@ -290,9 +364,14 @@ def _result(ctx: BookCtx, day: date) -> BookResult:
     return BookResult(acct.name, trades, equity, list(ctx.decisions), d, open_marks, open_qty)
 
 
-def run_replay(inp: ReplayInput, books: list) -> dict[str, BookResult]:
+def run_replay(inp: ReplayInput, books: list,
+               until: datetime | None = None) -> dict[str, BookResult]:
+    """until: stop after the tick at `until` (R55's live re-run to now). Every decision, fill,
+    deferred exit and mark is then the full replay's up to `until`; open trades report at the
+    last mark. Links and screenshots are computed as in the full replay, from the inputs given."""
     open_ = datetime.combine(inp.day, OPEN, ET)
     end = settlement_time(inp.day)
+    stop = end if until is None else min(end, until)
     events = sorted((e for e in inp.events if e.read_at <= end), key=lambda e: (e.read_at, e.id))
     start = min([open_] + [e.read_at.astimezone(ET).replace(microsecond=0) for e in events[:1]])
     parsed = {e.id: (parse(e.text) if e.kind != "delete" else []) for e in events}
@@ -308,7 +387,7 @@ def run_replay(inp: ReplayInput, books: list) -> dict[str, BookResult]:
         runs.append((book, BookCtx(acct, shared)))
 
     i, now = 0, start
-    while now <= end:
+    while now <= stop:
         # held R42 alerts are decided at 09:45, so they never need a pre-open tick; a pending
         # deferred (screenshot-linked) exit does, so overdue exits keep their time order
         if now < open_ and not any(ctx.account.working or ctx.account.positions or ctx.deferred
@@ -368,19 +447,7 @@ def load_replay_input(store, channels_db: str, day: date,
     events = sorted((e for e in events if lo <= e.read_at <= hi), key=lambda e: (e.read_at, e.id))
 
     q_lo = min([datetime.combine(day, time(9, 25), ET)] + [e.read_at for e in events[:1]])
-    pad = timedelta(minutes=1)
-    quotes = []
-    # selected on OBSERVATION time: a quiet contract's quoteTime may predate the day
-    for r in store.conn.execute(
-            "select symbol, ts, bid, ask, last, seen_first, seen_last from quotes"
-            " where seen_last >= ? and seen_first <= ? order by symbol, seen_first, ts",
-            ((q_lo - pad).astimezone(timezone.utc).isoformat(),
-             (hi + pad).astimezone(timezone.utc).isoformat())):
-        first, last = _iso(r["seen_first"]), _iso(r["seen_last"])
-        if r["bid"] is None or r["ask"] is None or last < q_lo or first > hi:
-            continue
-        quotes.append(Quote(r["symbol"], _iso(r["ts"]), float(r["bid"]), float(r["ask"]),
-                            None if r["last"] is None else float(r["last"]), first, last))
+    quotes = SqliteQuoteSource(store.conn, q_lo, hi)    # lazy: store.conn must stay open
     settlements = {r["underlying"]: float(r["value"]) for r in store.conn.execute(
         "select underlying, value from settlements where day=? order by underlying",
         (day.isoformat(),))}
@@ -390,5 +457,5 @@ def load_replay_input(store, channels_db: str, day: date,
     except sqlite3.OperationalError:    # a books.db from before the screen_reads table
         reads = {}
     screens = {mid: (_aware(t), spreads, _aware(got)) for mid, (t, spreads, got) in reads.items()}
-    return ReplayInput(day, events, ListQuoteSource(quotes), settlements, {},
+    return ReplayInput(day, events, quotes, settlements, {},
                        tuple(load_events()), screens)

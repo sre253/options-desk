@@ -29,7 +29,7 @@ def test_later_edit_cannot_improve_original_fill():
     res = run(events, quotes, [FollowBook("unlimited")])
     follow = res["t1_follow/unlimited"]
     [t] = follow.trades
-    assert t.key == "T1:7:1:0" and t.entry == pytest.approx(6.10)
+    assert t.key == "T1:7:1:0" and t.entry == pytest.approx(6.00)       # R50: the bid
     assert ("T1:7:2:0", ("edit_ignored",)) in codes(follow)
 
 
@@ -40,21 +40,24 @@ def test_edit_of_expired_unfilled_entry_becomes_new_entry():
     res = run(events, quotes, [FollowBook("unlimited")])
     follow = res["t1_follow/unlimited"]
     [t] = follow.trades
-    assert t.key == "T1:7:2:0" and t.entry == pytest.approx(7.30)
+    assert t.key == "T1:7:2:0" and t.entry == pytest.approx(7.20)       # R50: the bid
     assert ("T1:7:1:0", ("entry_unfilled",)) in codes(follow)
 
 
 def test_no_credit_alert_fills_at_mid_on_first_fresh_quotes():
+    # the disciplined book prices a no-credit alert at the mid; the follower (R50) at the bid
     quotes = spread(7410, 7430, at(10, 0, 5), at(10, 1), 2.00, 2.20)
     res = run([ev(1, "Sell SPX 7410C n Buy 7430C for today", at(10, 0))], quotes,
-              [FollowBook("unlimited")])
-    [t] = res["t1_follow/unlimited"].trades
+              [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    [t] = res["t1_disciplined/10k"].trades
     assert t.entry == pytest.approx(2.10)
     assert t.opened_at == at(10, 0, 5)
+    [f] = res["t1_follow/unlimited"].trades
+    assert f.entry == pytest.approx(2.00) and f.opened_at == at(10, 0, 5)
 
 
 def test_unfilled_entry_cancelled_at_deadline():
-    quotes = spread(7410, 7430, at(10, 0), at(10, 20), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(10, 0), at(10, 20), 7.40, 7.20)    # live but crossed
     res = run([ev(1, "Sell SPX 7410C n Buy 7430C n collect $900 for today", at(10, 0))],
               quotes, [FollowBook("unlimited")])
     follow = res["t1_follow/unlimited"]
@@ -327,3 +330,146 @@ def test_pre_open_jump_waits_for_a_due_deferred_exit():
     [row] = [d for d in res.decisions if d.reasons == ("exited_before_decision",)]
     assert (row.key, row.ts) == ("T1:1:1:0", at(8, 11))
     assert res.trades == []
+
+
+# --- lazy quotes at chain scale -------------------------------------------------------------
+from desk.books.replay import SqliteQuoteSource  # noqa: E402
+
+
+def _src(tmp_path, quotes):
+    store = BooksStore(str(tmp_path / "books.db"))
+    store.add_quotes(quotes, "schwab")
+    return store, SqliteQuoteSource(store.conn, at(9, 0), at(16, 30))
+
+
+def test_sqlite_source_loads_only_requested_symbols(tmp_path):
+    quotes = [Quote("A", at(10, 0), 1.0, 1.1), Quote("B", at(10, 0), 2.0, 2.1)]
+    _, src = _src(tmp_path, quotes)
+    assert src.loaded() == set()
+    assert src.latest(["A"], at(10, 1))["A"].bid == 1.0
+    assert src.loaded() == {"A"}
+
+
+def test_sqlite_source_matches_list_source(tmp_path):
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 2), 7.20, 7.40, step=7)
+              + [Quote(sym("C", 7425), at(10, 0, 3), 2.0, 2.1, seen_first=at(10, 0, 3),
+                       seen_last=at(10, 1, 0))])
+    _, src = _src(tmp_path, quotes)
+    ref = ListQuoteSource(quotes)
+    syms = [sym("C", 7410), sym("C", 7430), sym("C", 7425), "NONE"]
+    def norm(d):    # the db stores observation times explicitly, in UTC
+        return {s: (q.ts, q.bid, q.ask, q.last, q.first_seen, q.last_seen) for s, q in d.items()}
+    t = at(9, 59, 58)
+    while t <= at(10, 2, 5):
+        assert norm(src.latest(syms, t)) == norm(ref.latest(syms, t))
+        t += timedelta(seconds=1)
+    assert src.times(at(9, 0), at(17, 0)) == ref.times(at(9, 0), at(17, 0))
+
+
+def test_sqlite_source_index_rows_read_last_as_bid_and_ask(tmp_path):
+    _, src = _src(tmp_path, [Quote("$XSP", at(10, 0), None, None, 680.25)])
+    q = src.latest(["$XSP"], at(10, 0, 1))["$XSP"]
+    assert (q.bid, q.ask, q.last) == (680.25, 680.25, 680.25)
+
+
+def test_store_indexes_quotes_by_symbol_and_observation(tmp_path):
+    store = BooksStore(str(tmp_path / "books.db"))
+    names = {r[1] for r in store.conn.execute("pragma index_list(quotes)")}
+    assert "quotes_sym_seen" in names
+    cols = [r[2] for r in store.conn.execute("pragma index_info(quotes_sym_seen)")]
+    assert cols == ["symbol", "seen_first"]
+
+
+def test_until_replay_equals_the_full_replay_up_to_until():
+    inp, books = _scenario()
+    full = run_replay(inp, books())
+    for t in (at(10, 0, 5), at(10, 0, 15), at(11, 0, 1), at(12, 0)):
+        part = run_replay(inp, books(), until=t)
+        for name, r in full.items():
+            assert part[name].decisions == [d for d in r.decisions if d.ts <= t], (name, t)
+            assert ([x.key for x in part[name].trades]
+                    == [x.key for x in r.trades if x.opened_at <= t])
+
+
+def test_until_cuts_a_deferred_exit_due_after_until():
+    from desk.books.screenshots import ScreenSpread
+    quotes = spread(7410, 7430, at(10, 0), at(10, 10), 7.20, 7.40)
+    events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Take gains", at(10, 5))]
+    sp = [ScreenSpread("SPX", "C", 7410, 7430, None)]
+    # posted 10:05:30, received 10:06: the exit acts at 10:06
+    screens = {9: (at(10, 5, 30).astimezone(timezone.utc), sp, at(10, 6).astimezone(timezone.utc))}
+    inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {}, {}, screens=screens)
+    full = run_replay(inp, [FollowBook("unlimited")])["t1_follow/unlimited"]
+    [t] = full.trades
+    assert t.reason == "channel_exit" and t.closed_at > at(10, 6)
+    part = run_replay(inp, [FollowBook("unlimited")], until=at(10, 5, 50))["t1_follow/unlimited"]
+    [p] = part.trades
+    assert p.closed_at is None
+    assert part.decisions == [d for d in full.decisions if d.ts <= at(10, 5, 50)]
+
+
+def _chain_db(path, n_chain=1400, chain_rows=400_000):
+    """A books.db with chain_rows rows over n_chain unwatched symbols plus 10 alerted 5-wide
+    spreads (20 watched symbols) quoted every 4 s, and the channels.db with their alerts."""
+    import sqlite3
+    store = BooksStore(str(path / "books.db"))
+    store.conn.close()
+    conn = sqlite3.connect(str(path / "books.db"))
+    t0 = at(9, 25).astimezone(timezone.utc)
+    span = int((at(16, 15) - at(9, 25)).total_seconds())
+
+    def iso(s):
+        return (t0 + timedelta(seconds=s)).isoformat()
+
+    per = chain_rows // n_chain
+    step = span // per
+    chain = [occ_s for k in range(n_chain // 2)
+             for occ_s in (sym("C", 5000 + k), sym("P", 5000 + k))]
+
+    def chain_rows_gen():
+        for s in chain:
+            for i in range(per):
+                ts = iso(i * step)
+                yield (s, ts, 1.0, 1.1, None, "schwab", ts, iso(i * step + step - 1))
+    conn.executemany("insert into quotes values (?, ?, ?, ?, ?, ?, ?, ?)", chain_rows_gen())
+
+    def watched_gen():
+        for k in range(10):
+            short, long = 7400 + 10 * k, 7405 + 10 * k
+            for i in range(0, span, 4):
+                a, b = iso(i), iso(i + 3)
+                yield (sym("C", short), a, 2.40, 2.50, None, "schwab", a, b)
+                yield (sym("C", long), a, 1.00, 1.05, None, "schwab", a, b)
+    conn.executemany("insert into quotes values (?, ?, ?, ?, ?, ?, ?, ?)", watched_gen())
+    conn.commit()
+    conn.close()
+    cs = ChannelStore(str(path / "channels.db"))
+    for k in range(10):
+        t = at(10 + k // 3, 7 * (k % 3) + 1).astimezone(timezone.utc)
+        cs.save_event("OptionT1", k + 1, "new", t,
+                      f"Sell SPX {7400 + 10 * k}C n Buy {7405 + 10 * k}C n collect $140 for today",
+                      read_at=t.isoformat())
+    cs.conn.close()
+    return n_chain * per
+
+
+def test_chain_scale_replay_loads_few_symbols_in_bounded_memory(tmp_path):
+    import time as _time
+    import tracemalloc
+    rows = _chain_db(tmp_path)
+    assert rows >= 399_000
+    store = BooksStore(str(tmp_path / "books.db"))
+    tracemalloc.start()
+    t0 = _time.perf_counter()
+    try:
+        inp = load_replay_input(store, str(tmp_path / "channels.db"), DAY)
+        res = run_replay(inp, [FollowBook("unlimited"), FollowBook("10k"), FollowBook("1k")])
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    elapsed = _time.perf_counter() - t0
+    print(f"chain replay: peak {peak / 2**20:.1f} MB, {elapsed:.1f} s, "
+          f"{len(inp.quotes.loaded())} symbols loaded")
+    assert len(res["t1_follow/unlimited"].trades) == 10
+    assert len(inp.quotes.loaded()) <= 40
+    assert peak < 100 * 2**20

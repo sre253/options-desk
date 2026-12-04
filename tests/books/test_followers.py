@@ -79,10 +79,10 @@ def test_follow_holds_to_settlement_without_exit():
     res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [FollowBook("unlimited")],
               settlements={"SPX": 7401.0})
     [t] = res["t1_follow/unlimited"].trades
-    assert t.entry == pytest.approx(7.30)
+    assert t.entry == pytest.approx(7.20)           # R50: the bid
     assert t.reason == "settled"
     assert t.closed_at == at(16, 15)
-    assert t.pnl == pytest.approx(730 - 2.50)       # open commission 2 legs x 1.25
+    assert t.pnl == pytest.approx(720 - 2.50)       # open commission 2 legs x 1.25
 
 
 def test_missing_settlement_leaves_trade_unsettled():
@@ -210,7 +210,7 @@ def test_follow_alert_at_2030_fills_at_receipt_on_live_quotes():
     res = run([ev(1, ENTRY_FRI, thu(20, 30))], quotes, [FollowBook("unlimited")])
     f = res["t1_follow/unlimited"]
     [t] = f.trades
-    assert t.opened_at == thu(20, 30, 2) and t.entry == pytest.approx(7.30)
+    assert t.opened_at == thu(20, 30, 2) and t.entry == pytest.approx(7.20)
     assert ("T1:1:1:0", ("filled_receipt_window",)) in codes(f)
 
 
@@ -225,7 +225,7 @@ def test_follow_alert_at_2030_with_no_quotes_fills_in_the_open_window():
 
 
 def test_follow_live_but_unfillable_at_night_gets_no_second_window():
-    quotes = (spread(7410, 7430, thu(20, 30), thu(20, 45), 6.00, 6.20)
+    quotes = (spread(7410, 7430, thu(20, 30), thu(20, 45), 6.20, 6.00)    # live but crossed
               + spread(7410, 7430, at(9, 30), at(9, 31), 7.20, 7.40))
     res = run([ev(1, ENTRY_FRI, thu(20, 30))], quotes, [FollowBook("unlimited")])
     f = res["t1_follow/unlimited"]
@@ -400,9 +400,10 @@ def test_after_close_edit_of_a_day_entry_changes_nothing_either_day():
     books = lambda: [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)]
     d = run_replay(ReplayInput(date(2026, 12, 3), events, ListQuoteSource(quotes), {}, {}),
                    books())
-    for r in d.values():
+    for name, r in d.items():
         [t] = r.trades
-        assert t.key == "T1:7:1:0" and t.entry == pytest.approx(7.30)
+        assert t.key == "T1:7:1:0"
+        assert t.entry == pytest.approx(7.20 if "follow" in name else 7.30)   # R50
         assert ("T1:7:2:0", ("edit_after_close",)) in codes(r)
     n = run_replay(ReplayInput(DAY, events[1:], ListQuoteSource(quotes), {}, {}), books())
     for r in n.values():
@@ -412,8 +413,9 @@ def test_after_close_edit_of_a_day_entry_changes_nothing_either_day():
 
 
 def test_edit_of_an_after_close_entry_is_a_normal_edit_in_the_next_session():
-    # live but unfillable at $9.00 until the 16:15 deadline; the edit follows at 16:20
-    quotes = spread(7410, 7430, thu(16, 5), thu(16, 21), 7.20, 7.40)
+    # live but crossed (unfillable) until the 16:15 deadline; the edit follows at 16:20
+    quotes = (spread(7410, 7430, thu(16, 5), thu(16, 19, 59), 7.40, 7.20)
+              + spread(7410, 7430, thu(16, 20), thu(16, 21), 7.20, 7.40))
     events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $900 for 12/4", thu(16, 5), msg=7),
               edit_of(2, ENTRY_FRI, thu(16, 5), thu(16, 8), 7),        # still working: ignored
               edit_of(3, ENTRY_FRI, thu(16, 5), thu(16, 20), 7)]
@@ -425,5 +427,65 @@ def test_edit_of_an_after_close_entry_is_a_normal_edit_in_the_next_session():
     assert ("T1:7:2:0", ("edit_ignored",)) in codes(n)
     assert ("T1:7:1:0", ("entry_unfilled",)) in codes(n)
     [t] = n.trades
-    assert t.key == "T1:7:3:0" and t.entry == pytest.approx(7.30)
+    assert t.key == "T1:7:3:0" and t.entry == pytest.approx(7.20)
     assert t.opened_at == thu(16, 20, 2)
+
+
+# --- R50: the follow books sell at the market ----------------------------------------------
+
+def test_follow_sells_at_the_first_live_bid_two_seconds_after_receipt():
+    # observed only at 13:19:19 (< receipt + 2 s): never priced on; 13:19:21 is the first
+    quotes = ([Quote(sym("C", 7410), at(13, 19, 19), 6.00 + LONG_ASK, 6.20 + LONG_BID),
+               Quote(sym("C", 7430), at(13, 19, 19), LONG_BID, LONG_ASK)]
+              + spread(7410, 7430, at(13, 19, 21), at(13, 20), 5.10, 5.30))
+    events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $745 for today", at(13, 19, 18))]
+    res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
+    [t] = res["t1_follow/unlimited"].trades
+    assert t.entry == pytest.approx(5.10) and t.alert_price == pytest.approx(7.45)
+    assert t.opened_at == at(13, 19, 21)
+    assert res["t1_disciplined/10k"].trades == []       # still the alert's price: no fill
+
+
+def test_disciplined_trade_records_the_alert_price_too():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [DisciplinedBook("10k", limits=BIG)])
+    [t] = res["t1_disciplined/10k"].trades
+    assert t.entry == pytest.approx(7.30) and t.alert_price == pytest.approx(7.30)
+
+
+def test_follow_market_entry_without_a_live_quote_is_unfilled():
+    res = run([ev(1, ENTRY_A, at(13, 19, 18))], [], [FollowBook("unlimited")])
+    f = res["t1_follow/unlimited"]
+    assert f.trades == []
+    assert [(d.ts, d.key) for d in f.decisions if d.reasons == ("entry_unfilled",)] \
+        == [(at(13, 29, 19), "T1:1:1:0")]
+
+
+def test_follow_market_entry_second_window_sells_at_the_open_bid():
+    quotes = spread(7410, 7430, at(9, 30), at(9, 31), 6.90, 7.40)
+    res = run([ev(1, ENTRY_FRI, thu(20, 30))], quotes, [FollowBook("unlimited")])
+    f = res["t1_follow/unlimited"]
+    [t] = f.trades
+    assert t.entry == pytest.approx(6.90) and t.alert_price == pytest.approx(7.30)
+    assert t.opened_at == at(9, 30, 2)
+    assert ("T1:1:1:0", ("entry_second_window",)) in codes(f)
+    assert ("T1:1:1:0", ("filled_open_window",)) in codes(f)
+
+
+def test_follow_affordability_uses_the_alert_credit_not_the_market():
+    # 15 wide on 1k: affordable iff the estimated credit >= 5.00
+    quotes = spread(7410, 7425, at(10, 0), at(10, 1), 4.00, 4.20)
+    res = run([ev(1, "Sell SPX 7410C n Buy 7425C n collect $500 for today", at(10, 0))],
+              quotes, [FollowBook("1k")])
+    [t] = res["t1_follow/1k"].trades
+    assert t.entry == pytest.approx(4.00) and t.alert_price == pytest.approx(5.00)
+
+
+def test_follow_affordability_without_credit_uses_the_mid():
+    ok = spread(7410, 7425, at(10, 0), at(10, 1), 5.00, 5.20)        # mid 5.10: affordable
+    res = run([ev(1, "Sell SPX 7410C n Buy 7425C for today", at(10, 0))], ok, [FollowBook("1k")])
+    [t] = res["t1_follow/1k"].trades
+    assert t.entry == pytest.approx(5.00) and t.alert_price is None
+    low = spread(7410, 7425, at(10, 0), at(10, 1), 4.80, 5.00)       # mid 4.90: 1010 > 1000
+    res = run([ev(1, "Sell SPX 7410C n Buy 7425C for today", at(10, 0))], low, [FollowBook("1k")])
+    assert codes(res["t1_follow/1k"]) == [("T1:1:1:0", ("unaffordable",))]

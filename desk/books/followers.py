@@ -1,4 +1,5 @@
-"""t1_follow and t1_disciplined paper books. Pure logic, no I/O, no wall clock.
+"""Follow and disciplined paper books (t1_follow/t1_disciplined for OptionT1, rc_follow/
+rc_disciplined for RC). Pure logic, no I/O, no wall clock.
 
 A book sees only its own account (through a BookCtx) and the shared read-only replay inputs.
 Position refs are AlertKeys: "{channel}:{message_id}:{event_id}:{n}", n = the entry's index
@@ -50,6 +51,7 @@ class TradeRecord:
     reason: str
     pnl: float | None
     inferred_link: bool
+    alert_price: float | None = None    # the alert's own credit (both books; None if absent)
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,7 @@ class _Trade:
     reason: str | None = None
     pnl: float | None = None
     inferred: bool = False
+    alert_price: float | None = None
 
 
 @dataclass
@@ -82,6 +85,8 @@ class _Meta:
     mid_pending: bool = False
     window: int = 0             # R43 follower entry received out of hours: 1 receipt, 2 open
     fallback: datetime | None = None    # window-2 deadline (next regular open + 10 min)
+    market: bool = False        # R50: unpriced until the first leg-complete live quote, then its bid
+    alert_price: float | None = None
 
 
 @dataclass(frozen=True)
@@ -184,7 +189,8 @@ class BookCtx:
             right = parse_occ_schwab(order.legs[0].symbol)[2]
             self.trades[order.ref] = _Trade(order.ref, now, price,
                                             commission(pos.root, pos.qty, 2),
-                                            (underlying(pos.root), right))
+                                            (underlying(pos.root), right),
+                                            alert_price=meta.alert_price)
             if meta.window:
                 self.log(now, order.ref, "filled_receipt_window" if meta.window == 1
                          else "filled_open_window")
@@ -218,6 +224,7 @@ def _ceil_cent(x: float) -> float:
 class _Book:
     NAME = ""
     ANY_HOURS = False       # R43: orders may fill outside regular hours
+    MARKET_ENTRY = False    # R50: entries sell at the market (the natural credit)
 
     def __init__(self, variant: str, *, name: str | None = None, limits: Limits | None = None):
         self.variant = variant
@@ -373,7 +380,9 @@ class _Book:
         deadline, fallback = self.entry_window(event, now)
         order = ctx.new_order(key, legs, a.credit if a.credit is not None else 0.0, True, now,
                               deadline, "open", self.ANY_HOURS)
-        meta = _Meta(key, "entry", now, a.credit is None, 1 if fallback else 0, fallback)
+        market = self.MARKET_ENTRY
+        meta = _Meta(key, "entry", now, a.credit is None and not market, 1 if fallback else 0,
+                     fallback, market, a.credit)
         return [ctx.place(order, meta, max_loss, collateral)]
 
     def entry_window(self, event, now) -> tuple[datetime, datetime | None]:
@@ -436,9 +445,13 @@ class _Book:
 
 
 class FollowBook(_Book):
-    """Copies every alert literally: 1 contract, no governor, no cap, exits only on the channel."""
+    """Copies every alert: 1 contract, no governor, no cap, exits only on the channel. Entries
+    sell at the market (R50): the limit is the combo bid of the first leg-complete live quote
+    observed at least 2 s after receipt; the alert's credit only sizes affordability and is
+    reported as alert_price."""
     NAME = "t1_follow"
     ANY_HOURS = True        # R43: fills as and when the alerts appear, pre and after market too
+    MARKET_ENTRY = True     # R50
 
     def entry_window(self, event, now):
         """Receipt + 10 min at any hour; received outside regular hours, a second window at the
