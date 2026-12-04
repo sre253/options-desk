@@ -1,7 +1,7 @@
 """The paper runner on synthetic dbs: fake clock, fake Telegram, no network."""
 import logging
 import time as _time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -51,8 +51,18 @@ class FakeTelegram:
         return self.deliver(text) == "ok"
 
 
+def write_token(path, expires: datetime | None):
+    """A Schwab token file whose refresh token expires at `expires` (None: no file)."""
+    import json
+    if expires is not None:
+        path.write_text(json.dumps({"refresh_expires_at": expires.timestamp()}))
+
+
 def settings(tmp_path):
-    return SimpleNamespace(FOLLOW_CHANNEL=T1, RC_CHANNEL=RC, BOOKS_DB_PATH=str(tmp_path / "books.db"),
+    # the login reminder reads the token file: a far-off expiry keeps it silent by default
+    write_token(tmp_path / "schwab_token.json", datetime(2030, 1, 1, tzinfo=timezone.utc))
+    return SimpleNamespace(SCHWAB_TOKEN_PATH=str(tmp_path / "schwab_token.json"),
+                           FOLLOW_CHANNEL=T1, RC_CHANNEL=RC, BOOKS_DB_PATH=str(tmp_path / "books.db"),
                            CHANNELS_DB_PATH=str(tmp_path / "channels.db"),
                            SCREENSHOT_MODEL="m", SCREENSHOT_DAILY_MAX=10, PAPER_RUN_SECONDS=60,
                            PAPER_ALERT_ACCOUNTS=live.DEFAULT_ALERT_ACCOUNTS)
@@ -250,6 +260,7 @@ def test_early_close_scorecard_at_1320(tmp_path):
 
 def test_preopen_note_once_spy_only(tmp_path):
     cfg = settings(tmp_path)
+    ChannelStore(cfg.CHANNELS_DB_PATH).conn.close()     # the pre-market live pass reads it
     store = BooksStore(cfg.BOOKS_DB_PATH)
     prev = date(2026, 12, 3)
     store.add_daily_bars("$SPX", [DailyBar(prev, 6800, 6860, 6790, 6840.0)])
@@ -538,6 +549,7 @@ def test_unknown_alert_account_names_warn_at_startup(tmp_path, caplog):
 
 def test_first_run_of_a_session_day_warns_when_the_previous_day_has_no_book_days(tmp_path, caplog):
     cfg = settings(tmp_path)
+    ChannelStore(cfg.CHANNELS_DB_PATH).conn.close()     # the pre-market live pass reads it
     store = BooksStore(cfg.BOOKS_DB_PATH)
     tg = FakeTelegram()
     with caplog.at_level(logging.WARNING):
@@ -550,3 +562,214 @@ def test_first_run_of_a_session_day_warns_when_the_previous_day_has_no_book_days
     with caplog.at_level(logging.WARNING):
         go(cfg, store, tg, at(8, 0, day=date(2026, 12, 7)))       # Monday: prev is Fri 12-04
     assert "no book_days rows" not in caplog.text
+
+
+# --- overnight live passes -----------------------------------------------------------------
+THU = date(2026, 12, 3)
+OVERNIGHT_ENTRY = "Sell SPX 7410C n Buy 7430C n collect $730 for tomorrow"
+
+
+def overnight_desk(tmp_path, read=at(21, 35, day=THU)):
+    """A T1 alert read Thursday 21:35 (before Friday's session) with live leg quotes."""
+    cfg = settings(tmp_path)
+    cs = ChannelStore(cfg.CHANNELS_DB_PATH)
+    t = read.astimezone(timezone.utc)
+    cs.save_event(T1, 1, "new", t, ENTRY, read_at=t.isoformat())
+    cs.conn.close()
+    store = BooksStore(cfg.BOOKS_DB_PATH)
+    store.add_quotes(spread(7410, 7430, read, read + timedelta(minutes=10), 7.20, 7.40), "schwab")
+    return cfg, store
+
+
+def test_an_overnight_entry_is_sent_at_that_run_and_not_again_at_the_open(tmp_path, caplog):
+    cfg, store = overnight_desk(tmp_path)
+    tg = FakeTelegram()
+    with caplog.at_level(logging.INFO):
+        n = go(cfg, store, tg, at(21, 40, day=THU))
+    assert n >= 1 and "[t1_follow/10k] filled SPX 7410/7430C @7.20 (alert 7.30) 12/03 21:35 ET" \
+        in "\n".join(tg.sent)
+    keys = store.sent_keys("2026-12-04|")
+    assert len(keys) == 1 and n == 2        # Thursday's scorecard, then Friday's overnight fill
+    assert any("overnight=True day=2026-12-04" in r.getMessage() for r in caplog.records)
+    sent = list(tg.sent)
+    assert go(cfg, store, tg, at(21, 41, day=THU)) == 0
+    go(cfg, store, tg, at(9, 31))
+    assert not any("12/03 21:35" in m for m in tg.sent[len(sent):])
+    assert tg.sent[:len(sent)] == sent
+
+
+def test_thursday_outbox_goes_first_then_overnight_items_within_the_cap(tmp_path, monkeypatch):
+    cfg = settings(tmp_path)
+    store = BooksStore(cfg.BOOKS_DB_PATH)
+    tg = FakeTelegram()
+    thu_items = [(f"2026-12-03|x|{i}", f"thu {i}") for i in range(12)]
+    store.put_outbox(THU, thu_items)
+    store.mark_sent("2026-12-03|final", at(16, 20, day=THU))
+    trades = [_fill(f"T1:{i}:{i}:0", 7000 + i, at(21, 35, day=THU) + timedelta(seconds=i))
+              for i in range(10)]
+    seen = []
+    monkeypatch.setattr(live, "replay_sections", lambda *a, **k: seen.append(a[2]) or [
+        ("t1", [], {"t1_follow/10k": _result("t1_follow/10k", trades)}, None)])
+    n = go(cfg, store, tg, at(20, 30, day=THU))
+    assert n == live.MAX_PER_RUN == len(tg.sent) and seen == [DAY]
+    assert tg.sent[:12] == [t for _, t in thu_items]
+    assert all("filled SPX" in m for m in tg.sent[12:])
+    n2 = go(cfg, store, tg, at(20, 31, day=THU))
+    assert n2 == 12 + 10 - live.MAX_PER_RUN == 4
+    assert go(cfg, store, tg, at(20, 32, day=THU)) == 0
+
+
+@pytest.mark.parametrize("when,expect", [
+    (at(21, 0, day=date(2026, 12, 4)), None),               # Friday evening: Saturday no session
+    (at(21, 0, day=date(2026, 12, 5)), None),               # Saturday evening
+    (at(20, 20, day=date(2026, 12, 6)), date(2026, 12, 7)),  # Sunday: Monday
+    (at(20, 10, day=date(2026, 12, 6)), None),
+    (at(20, 15, day=date(2026, 12, 6)), date(2026, 12, 7)),
+    (at(21, 0, day=date(2026, 12, 24)), None),              # evening before Christmas
+    (at(21, 0, day=date(2026, 12, 3)), date(2026, 12, 4)),
+    (at(19, 0, day=date(2026, 12, 3)), None),
+])
+def test_overnight_pass_days(when, expect):
+    got = live.trading_day(when)
+    assert (got[0] if got else None) == expect and (got is None or got[1] is True)
+
+
+def test_sunday_evening_runs_a_pass_for_monday_and_none_before_2015(tmp_path, monkeypatch):
+    cfg = settings(tmp_path)
+    store = BooksStore(cfg.BOOKS_DB_PATH)
+    days = []
+    monkeypatch.setattr(live, "replay_sections", lambda *a, **k: days.append(a[2]) or [])
+    sun = date(2026, 12, 6)
+    go(cfg, store, FakeTelegram(), at(20, 10, day=sun))
+    assert days == []
+    go(cfg, store, FakeTelegram(), at(20, 20, day=sun))
+    assert days == [date(2026, 12, 7)]
+    go(cfg, store, FakeTelegram(), at(21, 0, day=date(2026, 12, 4)))     # Friday: only its final
+    go(cfg, store, FakeTelegram(), at(21, 0, day=date(2026, 12, 24)))    # eve of the holiday
+    assert days == [date(2026, 12, 7), date(2026, 12, 4), date(2026, 12, 24)]  # the two finals
+
+
+def test_early_morning_runs_a_live_pass_and_preopen_comes_first(tmp_path, monkeypatch):
+    cfg = settings(tmp_path)
+    store = BooksStore(cfg.BOOKS_DB_PATH)
+    prev = date(2026, 12, 3)
+    store.add_daily_bars("SPY", [DailyBar(prev, 680, 686, 679, 683.0)])
+    store.add_quotes([Quote("SPY", at(8, 59), 684.0, 684.2)], "schwab")
+    days = []
+    fills = [_fill("T1:1:1:0", 7000, at(8, 30))]
+
+    def fake(*a, **k):
+        days.append((a[2], k["until"]))
+        return [("t1", [], {"t1_follow/10k": _result("t1_follow/10k", fills)}, None)]
+    monkeypatch.setattr(live, "replay_sections", fake)
+    tg = FakeTelegram()
+    go(cfg, store, tg, at(3, 0))
+    assert days == [(DAY, at(3, 0) - live.SETTLE_LAG)] and len(tg.sent) == 1
+    assert "filled SPX 7000/7020C" in tg.sent[0]
+    fills.append(_fill("T1:2:2:0", 7100, at(9, 5)))
+    tg.sent.clear()
+    assert go(cfg, store, tg, at(9, 10)) == 2
+    assert tg.sent[0].startswith("options-desk books pre-open") and "7100/7120C" in tg.sent[1]
+
+
+def test_evening_after_the_final_sends_only_the_outbox_no_live_pass(desk, monkeypatch):
+    cfg, store = desk
+    tg = FakeTelegram()
+    go(cfg, store, tg, at(16, 20))
+    calls = []
+    real = live.replay_sections
+    monkeypatch.setattr(live, "replay_sections", lambda *a, **k: calls.append(1) or real(*a, **k))
+    go(cfg, store, tg, at(19, 0))
+    go(cfg, store, tg, at(20, 10))
+    assert calls == []
+    go(cfg, store, tg, at(20, 20, day=date(2026, 12, 5)))    # Saturday: nothing either
+    assert calls == []
+
+
+# --- Schwab login reminder -----------------------------------------------------------------
+LOGIN_NOW = at(16, 30, day=date(2026, 12, 5))      # a Saturday
+
+
+def reminder(tmp_path, expires, now=LOGIN_NOW, tg=None, make=True):
+    cfg = settings(tmp_path)
+    token = tmp_path / "schwab_token.json"
+    token.unlink()
+    if make:
+        write_token(token, expires)
+    store = BooksStore(cfg.BOOKS_DB_PATH)
+    tg = tg or FakeTelegram()
+    return cfg, store, tg, go(cfg, store, tg, now)
+
+
+def test_login_expiring_within_48h_is_sent_once_on_a_saturday(tmp_path):
+    cfg, store, tg, n = reminder(tmp_path, LOGIN_NOW + timedelta(hours=30))
+    assert n == 1 and tg.sent == [
+        "Schwab login for the books recorder expires Sun 12/06 22:30 ET. Log in again before "
+        "then, on the droplet: sudo -u optionsdesk venv/bin/python -m desk.books.schwab --login"]
+    assert go(cfg, store, tg, LOGIN_NOW + timedelta(minutes=1)) == 0
+    assert go(cfg, store, tg, at(18, 0, day=date(2026, 12, 5))) == 0
+    assert len(tg.sent) == 1 and store.was_sent("2026-12-05|login")
+
+
+def test_login_three_days_out_sends_nothing(tmp_path):
+    _, _, tg, n = reminder(tmp_path, LOGIN_NOW + timedelta(days=3))
+    assert n == 0 and tg.sent == []
+
+
+def test_expired_login_text(tmp_path):
+    _, _, tg, n = reminder(tmp_path, LOGIN_NOW - timedelta(hours=5))
+    assert n == 1 and tg.sent[0].startswith(
+        "Schwab login for the books recorder EXPIRED at Sat 12/05 11:30 ET: quotes stopped. "
+        "Log in on the droplet: sudo -u optionsdesk")
+
+
+def test_missing_token_text(tmp_path):
+    _, _, tg, n = reminder(tmp_path, None, make=False)
+    assert n == 1 and tg.sent == [
+        "Schwab login missing for the books recorder: quotes stop. Log in on the droplet: sudo "
+        "-u optionsdesk venv/bin/python -m desk.books.schwab --login"]
+
+
+def test_login_reminder_waits_for_1630(tmp_path):
+    _, _, tg, n = reminder(tmp_path, LOGIN_NOW + timedelta(hours=30),
+                           now=at(16, 29, 59, day=date(2026, 12, 5)))
+    assert n == 0 and tg.sent == []
+
+
+def test_login_reminder_not_marked_when_the_send_fails_and_retried(tmp_path):
+    tg = FakeTelegram()
+    tg.fail = 1
+    cfg, store, tg, n = reminder(tmp_path, LOGIN_NOW + timedelta(hours=30), tg=tg)
+    assert n == 0 and not store.was_sent("2026-12-05|login")
+    assert go(cfg, store, tg, LOGIN_NOW + timedelta(minutes=1)) == 1
+    assert store.was_sent("2026-12-05|login")
+
+
+def test_login_reminder_skips_silently_without_telegram(tmp_path):
+    cfg, store, tg, n = reminder(tmp_path, None, make=False, tg=FakeTelegram(configured=False))
+    assert n == 0 and tg.calls == 0 and not store.was_sent("2026-12-05|login")
+
+
+def test_login_expiry_never_raises_and_logs_once_a_day(tmp_path, caplog, monkeypatch):
+    store = BooksStore(str(tmp_path / "books.db"))
+    cfg = SimpleNamespace()
+    from desk.books.schwab import SchwabData
+
+    def boom(self):
+        raise OSError("secret path")
+    monkeypatch.setattr(SchwabData, "token_expires_at", boom)
+    with caplog.at_level(logging.WARNING):
+        assert live.login_expiry(cfg, store, LOGIN_NOW) is None
+        assert live.login_expiry(cfg, store, LOGIN_NOW) is None
+    assert caplog.text.count("OSError") == 1 and "secret path" not in caplog.text
+
+
+def test_login_reminder_shares_the_run_budget(tmp_path, monkeypatch):
+    cfg = settings(tmp_path)
+    (tmp_path / "schwab_token.json").unlink()
+    store = BooksStore(cfg.BOOKS_DB_PATH)
+    tg = FakeTelegram()
+    monkeypatch.setattr(live, "replay_sections", lambda *a, **k: [
+        ("t1", [], {"t1_follow/10k": _result("t1_follow/10k", [
+            _fill(f"T1:{i}:{i}:0", 7000 + i, at(10, 0)) for i in range(25)])}, None)])
+    assert go(cfg, store, tg, at(10, 30)) == live.MAX_PER_RUN      # before 16:30: no reminder

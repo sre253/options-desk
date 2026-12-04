@@ -279,5 +279,10 @@ and does not send (it still replays, watches own-book legs and writes the report
    A Telegram channel fault (401/403/404, chat not found, group migrated, or two refusals in a
    row) logs one ERROR a day naming `BOOKS_TELEGRAM_CHAT_ID`: nothing is discarded; fix the chat
    id (`--find-chat`) or re-add the bot and the backlog is sent.
+   Overnight: the live alerts also run 20:15 ET to 09:30 ET for the next session day (Cboe's
+   overnight session, where RC posts; Sunday evening covers Monday), after that evening's
+   scorecard retries. Login reminder: once a day, at the first run from 16:30 ET, one message
+   when the books' Schwab login is missing, expired or expires within 48 hours; log in again on
+   the droplet with `sudo -u optionsdesk venv/bin/python -m desk.books.schwab --login`.
    Exit 2 (no restart) means bad settings or a missing `BOOKS_DB_PATH`: start the recorder
    first (it creates books.db) or fix the path, then `sudo systemctl start options-desk-paper`.

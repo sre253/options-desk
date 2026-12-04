@@ -3,6 +3,17 @@ book and sends the owner's private group a Telegram message per new decision, fi
 
     python -m desk.books.live
 
+Overnight (R55 follow-up): Cboe's overnight session opens 20:15 ET and RC posts in it, and the
+recorder quotes from 20:00 ET, so the live pass below also runs 20:15 to 09:30 ET for the next
+session day (Sunday evening -> Monday; none the evening before a weekend or holiday) and from
+00:00 to 09:30 on a session day. Keys keep the trading day, so the 09:30 runs never re-send an
+overnight event. A session evening runs the day's final/outbox step first (unchanged, to 23:59),
+then the overnight pass with the rest of MAX_PER_RUN.
+
+Schwab login reminder: once per ET day (session or not), at the first run from 16:30 ET, one
+message when the books' login (SchwabData.token_expires_at, token file only) is missing, expired
+or expires within 48 h; key "{date}|login", marked only when sent, counts against MAX_PER_RUN.
+
 On session days (ET):
 - 09:00-09:30: the pre-open note, once: SPY's last against the prior session's close
   (daily_bars), numbers only ($SPX does not trade overnight).
@@ -26,7 +37,7 @@ On session days (ET):
 Keys (alerts_sent): "{day}|{account}|{trade or entry key}|{kind}|{hash}", kind decision / fill /
 exit / unfilled; hash: a short digest of the event's legs, sides and exit reason (no price or
 time). A re-run never re-sends an event; an event whose content changes under the same
-"{day}|{account}|{key}|{kind}" sends one "[account] correction: ..." line. Also "{day}|preopen",
+"{day}|{account}|{key}|{kind}" sends one "[account] correction: ..." line. Also "{date}|login", "{day}|preopen",
 "{day}|final", "{day}|scorecard|{chunk}", "{day}|scorecard", "{day}|undelivered". A key is
 marked once Telegram accepts the message (at-least-once: a send whose reply is lost is resent);
 a permanent 4xx (not 429) is marked failed and skipped. A retryable failure stops the run's
@@ -61,6 +72,11 @@ from desk.books.telegram import FAULT, OK, PERMANENT, BooksTelegram, split
 log = logging.getLogger(__name__)
 
 PREOPEN = time(9, 0)
+OVERNIGHT_START = time(20, 15)                 # Cboe's overnight session opens
+LOGIN_CHECK = time(16, 30)                     # first run from here sends the login reminder
+LOGIN_WARN = timedelta(hours=48)
+LOGIN_CMD = "sudo -u optionsdesk venv/bin/python -m desk.books.schwab --login"
+LOGIN_HOWTO = f"Log in on the droplet: {LOGIN_CMD}"
 FINAL_AFTER_CLOSE = timedelta(minutes=20)      # 16:20 ET, 13:20 on an early close
 LAST_SEND = time(23, 59)                       # outbox retries stop here
 SETTLE_LAG = timedelta(seconds=15)
@@ -445,50 +461,58 @@ def _final(now, day: date, settings, store, channels_db: str, accounts) -> None:
     store.mark_sent(f"{d}|final", now)
 
 
-def run_once(now: datetime, settings, store, channels_db: str, telegram, client,
-             sleep=_time.sleep) -> int:
-    """One pass at `now` (aware); returns the number of messages sent."""
-    et = now.astimezone(ET)
-    day = et.date()
-    _expire_outboxes(store, day, now)
-    if not is_session(day):
+def login_expiry(settings, store=None, now: datetime | None = None) -> datetime | None:
+    """When the books' Schwab login expires (aware), or None: no token, or unreadable. Reads
+    the token file only (no network); never raises (the exception type is logged once per ET
+    day when a store and a clock are given)."""
+    try:
+        from desk.books.schwab import SchwabData
+        return SchwabData(settings).token_expires_at()
+    except Exception as e:      # noqa: BLE001 - the reminder must never stop the run
+        key = None if store is None or now is None else \
+            f"{now.astimezone(ET).date().isoformat()}|login_error"
+        if key is None or not store.was_sent(key):
+            log.warning("schwab login expiry unreadable: %s", type(e).__name__)
+            if key is not None:
+                store.mark_sent(key, now, status="marker")
+        return None
+
+
+def login_reminder(et: datetime, now: datetime, settings, store, telegram, budget: int,
+                   sleep) -> int:
+    """Once per ET day (any day), at the first run from 16:30 ET: tell the group when the
+    books' Schwab login is missing, expired or expires within 48 h. Marked only when sent."""
+    key = f"{et.date().isoformat()}|login"
+    if budget <= 0 or et.time() < LOGIN_CHECK or not telegram.configured or store.was_sent(key):
         return 0
+    expiry = login_expiry(settings, store, now)
+    if expiry is None:
+        text = f"Schwab login missing for the books recorder: quotes stop. {LOGIN_HOWTO}"
+    elif expiry <= now:
+        text = (f"Schwab login for the books recorder EXPIRED at "
+                f"{expiry.astimezone(ET):%a %m/%d %H:%M} ET: quotes stopped. {LOGIN_HOWTO}")
+    elif expiry <= now + LOGIN_WARN:
+        text = (f"Schwab login for the books recorder expires "
+                f"{expiry.astimezone(ET):%a %m/%d %H:%M} ET. Log in again before then, on the "
+                f"droplet: {LOGIN_CMD}")
+    else:
+        return 0
+    return _send_all([(key, text)], store, telegram, now, budget, sleep)[0]
+
+
+def trading_day(et: datetime) -> tuple[date, bool] | None:
+    """(day, overnight) of the live pass at ET time `et` before the session's close, or None."""
+    day = et.date()
+    if et.time() >= OVERNIGHT_START and is_session(day + timedelta(days=1)):
+        return day + timedelta(days=1), True
+    return None
+
+
+def _live_pass(now, et, day: date, settings, store, channels_db: str, telegram, client,
+               accounts, budget: int, sleep, t0: float, overnight: bool) -> int:
+    """Replay `day` to now - SETTLE_LAG, watch the own legs, send the new events, read screens."""
     d = day.isoformat()
     _check_prev_day(store, day, now)
-    if et < datetime.combine(day, PREOPEN, ET):
-        return 0
-    if et < datetime.combine(day, OPEN, ET):
-        key = f"{d}|preopen"
-        if not telegram.configured or store.was_sent(key):
-            return 0
-        return _send_all([(key, preopen_text(store, day, now))], store, telegram, now, 1,
-                         sleep)[0]
-    final = now >= final_time(day)
-    if not final and now > settlement_time(day):
-        return 0
-    accounts = alert_accounts(settings)
-    t0 = _time.monotonic()
-
-    if final:
-        if store.was_sent(f"{d}|scorecard") or store.was_sent(f"{d}|undelivered"):
-            return 0
-        if not store.was_sent(f"{d}|final"):
-            _final(now, day, settings, store, channels_db, accounts)
-        if not telegram.configured:
-            return 0
-        sent = store.sent_keys(f"{d}|")
-        todo = [(k, t) for k, t in store.outbox(day) if k not in sent]
-        if et.time() >= LAST_SEND:
-            _undelivered(store, day, now)
-            return 0
-        n, done = _send_all(todo, store, telegram, now, MAX_PER_RUN, sleep)
-        delivered = store.sent_keys(f"{d}|", statuses=("sent",))
-        if done and all(k in delivered for k, _ in store.outbox(day)):
-            store.mark_sent(f"{d}|scorecard", now)
-        # else: a row ended failed (or more are pending): the 23:59 line reports it
-        _log_run(et, len(todo), n, 0, True, t0)
-        return n
-
     sections = replay_sections(store, channels_db, day, settings, LABELS,
                                until=now - SETTLE_LAG, reproduce=False)
     watched = _watch_own(store, sections, now, day)
@@ -496,19 +520,81 @@ def run_once(now: datetime, settings, store, channels_db: str, telegram, client,
     del sections
     n = 0
     if telegram.configured:
-        n, _ = _send_all(pending, store, telegram, now, MAX_PER_RUN, sleep)
+        n, _ = _send_all(pending, store, telegram, now, budget, sleep)
     if client is not None:
         _read_screens(store, channels_db, client, settings, now, t0)
-    _log_run(et, len(pending), n, watched, False, t0)
+    _log_run(et, len(pending), n, watched, False, t0, overnight=overnight, day=d)
     return n
 
 
-def _log_run(et, pending: int, sent: int, watched: int, final: bool, t0: float) -> None:
+def _final_step(now, et, day: date, settings, store, channels_db: str, telegram, accounts,
+                budget: int, sleep, t0: float) -> int:
+    d = day.isoformat()
+    if store.was_sent(f"{d}|scorecard") or store.was_sent(f"{d}|undelivered"):
+        return 0
+    if not store.was_sent(f"{d}|final"):
+        _final(now, day, settings, store, channels_db, accounts)
+    if not telegram.configured:
+        return 0
+    sent = store.sent_keys(f"{d}|")
+    todo = [(k, t) for k, t in store.outbox(day) if k not in sent]
+    if et.time() >= LAST_SEND:
+        _undelivered(store, day, now)
+        return 0
+    n, done = _send_all(todo, store, telegram, now, budget, sleep)
+    delivered = store.sent_keys(f"{d}|", statuses=("sent",))
+    if done and all(k in delivered for k, _ in store.outbox(day)):
+        store.mark_sent(f"{d}|scorecard", now)
+    # else: a row ended failed (or more are pending): the 23:59 line reports it
+    _log_run(et, len(todo), n, 0, True, t0)
+    return n
+
+
+def run_once(now: datetime, settings, store, channels_db: str, telegram, client,
+             sleep=_time.sleep) -> int:
+    """One pass at `now` (aware); returns the number of messages sent."""
+    et = now.astimezone(ET)
+    day = et.date()
+    _expire_outboxes(store, day, now)
+    n = login_reminder(et, now, settings, store, telegram, MAX_PER_RUN, sleep)
+    accounts = alert_accounts(settings)
+    t0 = _time.monotonic()
+
+    def left() -> int:
+        return MAX_PER_RUN - n
+
+    if is_session(day):
+        d = day.isoformat()
+        open_t = datetime.combine(day, OPEN, ET)
+        if et < open_t:
+            if et >= datetime.combine(day, PREOPEN, ET):
+                key = f"{d}|preopen"
+                if telegram.configured and not store.was_sent(key):
+                    n += _send_all([(key, preopen_text(store, day, now))], store, telegram, now,
+                                   min(1, left()), sleep)[0]
+            n += _live_pass(now, et, day, settings, store, channels_db, telegram, client,
+                            accounts, left(), sleep, t0, False)
+            return n
+        if now >= final_time(day):
+            n += _final_step(now, et, day, settings, store, channels_db, telegram, accounts,
+                             left(), sleep, t0)
+        elif now <= settlement_time(day):
+            return n + _live_pass(now, et, day, settings, store, channels_db, telegram, client,
+                                  accounts, left(), sleep, t0, False)
+    nxt = trading_day(et)
+    if nxt is not None:
+        n += _live_pass(now, et, nxt[0], settings, store, channels_db, telegram, client,
+                        accounts, left(), sleep, t0, True)
+    return n
+
+
+def _log_run(et, pending: int, sent: int, watched: int, final: bool, t0: float,
+             overnight: bool = False, day: str = "") -> None:
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     rss_mb = rss / (1 << 20) if sys.platform == "darwin" else rss / 1024
-    log.info("run %s: pending=%d sent=%d watch+=%d final=%s took=%.1fs maxrss=%.0fMB",
-             et.strftime("%H:%M:%S"), pending, sent, watched, final, _time.monotonic() - t0,
-             rss_mb)
+    log.info("run %s: pending=%d sent=%d watch+=%d final=%s overnight=%s day=%s took=%.1fs "
+             "maxrss=%.0fMB", et.strftime("%H:%M:%S"), pending, sent, watched, final, overnight,
+             day, _time.monotonic() - t0, rss_mb)
 
 
 # --- service -------------------------------------------------------------------------------
