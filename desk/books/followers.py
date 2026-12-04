@@ -52,6 +52,7 @@ class TradeRecord:
     pnl: float | None
     inferred_link: bool
     alert_price: float | None = None    # the alert's own credit (both books; None if absent)
+    legs: tuple = ()        # the opening order's legs: (symbol, side, qty), for the live alerts
 
 
 @dataclass(frozen=True)
@@ -75,6 +76,7 @@ class _Trade:
     pnl: float | None = None
     inferred: bool = False
     alert_price: float | None = None
+    legs: tuple = ()
 
 
 @dataclass
@@ -205,7 +207,9 @@ class BookCtx:
             self.trades[order.ref] = _Trade(order.ref, now, price,
                                             commission(pos.root, pos.qty, len(pos.legs)),
                                             (underlying(pos.root), right),
-                                            alert_price=meta.alert_price)
+                                            alert_price=meta.alert_price,
+                                            legs=tuple((l.symbol, l.side, l.qty)
+                                                       for l in order.legs))
             if meta.window:
                 self.log(now, order.ref, "filled_receipt_window" if meta.window == 1
                          else "filled_open_window")

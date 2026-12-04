@@ -1,0 +1,99 @@
+"""BooksTelegram with a fake http: no real network."""
+from types import SimpleNamespace
+
+import requests
+
+from desk.books.telegram import TEST_TEXT, BooksTelegram, main, split
+
+TOKEN = "123:FAKE-TOKEN"
+
+
+class FakeResp:
+    def __init__(self, status=200, body=None):
+        self.status_code, self._body = status, body if body is not None else {"ok": True}
+
+    def json(self):
+        return self._body
+
+
+class FakeHttp:
+    def __init__(self, resp=None, exc=None):
+        self.resp, self.exc, self.calls = resp or FakeResp(), exc, []
+
+    def post(self, url, json=None, timeout=None):
+        self.calls.append(("post", url, json, timeout))
+        if self.exc:
+            raise self.exc
+        return self.resp
+
+    def get(self, url, timeout=None):
+        self.calls.append(("get", url, None, timeout))
+        if self.exc:
+            raise self.exc
+        return self.resp
+
+
+def test_missing_token_or_chat_gives_false_without_http():
+    for tok, chat in (("", "-100"), (TOKEN, "")):
+        http = FakeHttp()
+        assert BooksTelegram(tok, chat, http).send("hi") is False
+        assert http.calls == []
+
+
+def test_http_500_and_timeout_give_false_without_raising(caplog):
+    assert BooksTelegram(TOKEN, "-100", FakeHttp(FakeResp(500))).send("hi") is False
+    http = FakeHttp(exc=requests.Timeout(f"https://api.telegram.org/bot{TOKEN}/sendMessage"))
+    assert BooksTelegram(TOKEN, "-100", http).send("secret text") is False
+    assert BooksTelegram(TOKEN, "-100", FakeHttp(FakeResp(200, {"ok": False}))).send("x") is False
+    assert TOKEN not in caplog.text and "secret text" not in caplog.text
+
+
+def test_sends_plain_text_to_the_configured_chat():
+    http = FakeHttp()
+    assert BooksTelegram(TOKEN, "-100777", http).send("hello") is True
+    [(kind, url, body, timeout)] = http.calls
+    assert kind == "post" and url == f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+    assert body["chat_id"] == "-100777" and body["text"] == "hello"
+    assert "parse_mode" not in body and timeout == 10
+
+
+def test_split_keeps_chunks_under_the_limit_on_line_boundaries():
+    text = "\n".join(f"line {i:03d} " + "x" * 50 for i in range(200))
+    chunks = split(text, 1000)
+    assert all(len(c) <= 1000 for c in chunks)
+    assert "\n".join(chunks) == text
+    assert split("a" * 2500, 1000) == ["a" * 1000, "a" * 1000, "a" * 500]
+
+
+def _settings(token=TOKEN, chat="-100777"):
+    return SimpleNamespace(BOOKS_TELEGRAM_BOT_TOKEN=token, BOOKS_TELEGRAM_CHAT_ID=chat)
+
+
+def test_find_chat_prints_groups_only_never_the_token(capsys):
+    body = {"ok": True, "result": [
+        {"message": {"chat": {"id": -100777, "type": "supergroup", "title": "desk books"},
+                     "text": "hello bot"}},
+        {"message": {"chat": {"id": 42, "type": "private", "first_name": "Owner"}}},
+        {"my_chat_member": {"chat": {"id": -555, "type": "group", "title": "other"}}},
+        {"message": {"chat": {"id": -100777, "type": "supergroup", "title": "desk books"}}},
+    ]}
+    http = FakeHttp(FakeResp(200, body))
+    assert main(["--find-chat"], settings=_settings(chat=""), http=http) == 0
+    out = capsys.readouterr().out
+    assert out.splitlines() == ["chat_id=-100777 type=supergroup title=desk books",
+                                "chat_id=-555 type=group title=other"]
+    assert TOKEN not in out and "hello bot" not in out and "Owner" not in out
+    assert http.calls[0][1].endswith("/getUpdates")
+
+
+def test_find_chat_error_does_not_print_the_token(capsys):
+    http = FakeHttp(exc=requests.ConnectionError(f"https://api.telegram.org/bot{TOKEN}/x"))
+    assert main(["--find-chat"], settings=_settings(), http=http) == 1
+    assert TOKEN not in capsys.readouterr().out
+
+
+def test_test_sends_the_test_message(capsys):
+    http = FakeHttp()
+    assert main(["--test"], settings=_settings(), http=http) == 0
+    assert http.calls[0][2]["text"] == TEST_TEXT == "options-desk books: test message"
+    assert main(["--test"], settings=_settings(token=""), http=FakeHttp()) == 2

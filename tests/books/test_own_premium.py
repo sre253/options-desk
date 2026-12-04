@@ -600,3 +600,20 @@ def test_iv_rv_ratio_is_one_for_a_straddle_fair_to_rv(now, expiry):
     [(_, o)] = opens(orders)
     assert o.legs[0].symbol[6:12] == f"{expiry:%y%m%d}"
     assert ctx.own["why"][o.ref]["iv_ratio"] == pytest.approx(1.0, abs=0.02)
+
+
+def test_entry_record_carries_the_spec_why_line():
+    from desk.books.live import entry_text
+    ctx, orders = drive(PremiumBook("1k"), base(), OPEN, at(10, 1))
+    e = ctx.own["entries"]["premium:20261207:0"]
+    assert e["why"] == ("IV 1.35x realised (>= 1.20), trend up; spot 686.2, EM 12.8 -> put "
+                        "bound min(673.4, day low 682.0) = 673.4; 673 <= 673.4")
+    assert e["take_profit"] == pytest.approx(math.ceil(round(e["limit"] * 50, 6)) / 100)
+    assert e["stop"] == pytest.approx(round(2 * e["limit"], 2))
+    text = entry_text("premium/1k", "premium:20261207:0", e, DAY)
+    lines = text.splitlines()
+    assert lines[0] == ("[premium/1k] PAPER live-sized  #premium:20261207:0  XSP bull put  "
+                        "exp 2026-12-11")
+    assert lines[1] == "SELL 673P / BUY 672P   qty 1"
+    assert lines[4].endswith("Time exit: 12/10 15:30 ET")
+    assert lines[5] == "Why: " + e["why"]

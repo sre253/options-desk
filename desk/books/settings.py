@@ -24,6 +24,10 @@ class BooksSettings(BaseSettings):
     SCHWAB_MAX_REQ_PER_MIN: int = 60
     SCREENSHOT_MODEL: str = "claude-opus-5-5"  # desk.books.screenshots vision reader
     SCREENSHOT_DAILY_MAX: int = 200  # model calls per ET day
+    # The paper runner's own Telegram bot and private group (spec 6.7); never TELEGRAM_*.
+    BOOKS_TELEGRAM_BOT_TOKEN: str = ""
+    BOOKS_TELEGRAM_CHAT_ID: str = ""
+    PAPER_RUN_SECONDS: float = 60
     ALERTS_LLM_MODEL: str = "claude-haiku-5-5"  # desk.alerts_llm extractor (claude-opus-5-5 to compare)
 
     @classmethod

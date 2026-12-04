@@ -253,6 +253,37 @@ def build_report(day: date, inp, res: dict[str, BookResult], reproducible: bool,
     return render(day, [(label, inp.events, res, reproducible)])
 
 
+def replay_sections(store, channels_db: str, day: date, cfg, labels,
+                    until=None, reproduce: bool = True) -> list[tuple]:
+    """(label, events, results, reproducible) per label, replayed to `until` (None: the whole
+    day). reproduce: replay twice and compare (else reproducible is None). Only one channel's
+    input (its quote source and cache) is resident at a time; store.conn must stay open."""
+    sections = []
+    for label in labels:
+        if label == OWN:
+            # no channel events or screenshots: the own books decide on quotes alone
+            inp = replace(load_replay_input(store, channels_db, day, ""), events=[],
+                          screens={})
+            first = run_replay(inp, make_own_books(), until)
+            reproducible = (first == run_replay(inp, make_own_books(), until)
+                            if reproduce else None)
+            sections.append((label, [], first, reproducible))
+            del inp
+            continue
+        channel = getattr(cfg, CHANNELS[label])
+        if not channel:         # "" disables the channel
+            continue
+        inp = load_replay_input(store, channels_db, day, channel)
+        first = run_replay(inp, make_books(label), until)
+        reproducible = (first == run_replay(inp, make_books(label), until)
+                        if reproduce else None)
+        # keep only the events and results: the quote source and its cache are released
+        # before the next channel's replay (one channel's quotes resident at a time)
+        sections.append((label, inp.events, first, reproducible))
+        del inp
+    return sections
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m desk.books.report")
     ap.add_argument("--day", required=True)
@@ -274,33 +305,13 @@ def main(argv=None) -> int:
     out = Path(args.out or f"reports/books-{day.isoformat()}.md")
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    sections = []
     store = _RoStore(books_db)
     try:        # quotes load lazily during the replay: the store stays open until it ends
-        for label in labels:
-            if label == OWN:
-                # no channel events or screenshots: the own books decide on quotes alone
-                inp = replace(load_replay_input(store, channels_db, day, ""), events=[],
-                              screens={})
-                first = run_replay(inp, make_own_books())
-                reproducible = first == run_replay(inp, make_own_books())
-                write_csvs(first, out)
-                sections.append((label, [], first, reproducible))
-                del inp
-                continue
-            channel = getattr(cfg, CHANNELS[label])
-            if not channel:         # "" disables the channel
-                continue
-            inp = load_replay_input(store, channels_db, day, channel)
-            first = run_replay(inp, make_books(label))
-            reproducible = first == run_replay(inp, make_books(label))
-            write_csvs(first, out)
-            # keep only the events and results: the quote source and its cache are released
-            # before the next channel's replay (one channel's quotes resident at a time)
-            sections.append((label, inp.events, first, reproducible))
-            del inp
+        sections = replay_sections(store, channels_db, day, cfg, labels)
     finally:
         store.conn.close()
+    for _, _, res, _ in sections:
+        write_csvs(res, out)
     out.write_text(render(day, sections))
     print(f"wrote {out}")
     return 0

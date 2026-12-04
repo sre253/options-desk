@@ -1,0 +1,23 @@
+[Unit]
+Description=options-desk paper runner (books replay to now, Telegram alerts, daily scorecard)
+After=network-online.target options-desk-books.service
+Wants=network-online.target
+
+[Service]
+User=optionsdesk
+WorkingDirectory=/opt/options-desk
+EnvironmentFile=/opt/options-desk/.env
+ExecStart=/opt/options-desk/venv/bin/python -m desk.books.live
+Restart=on-failure
+RestartSec=30
+Nice=10
+MemoryMax=300M
+# Hardening (as options-desk-books): the only writable place is data/ (books.db, data/reports).
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/options-desk/data
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

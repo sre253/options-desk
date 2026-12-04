@@ -178,6 +178,7 @@ class BookResult:
     day: DayRecord
     open_marks: dict = field(default_factory=dict)  # AlertKey -> per-spread cost_to_close at the final mark (open trades)
     open_qty: dict = field(default_factory=dict)    # AlertKey -> contracts of each open trade
+    entries: dict = field(default_factory=dict)     # own books: key -> the accepted entry (own.py)
 
 
 def settlement_time(day: date) -> datetime:
@@ -360,15 +361,17 @@ def _result(ctx: BookCtx, day: date) -> BookResult:
             open_marks[t.key], open_qty[t.key] = cost, pos.qty
             trades.append(TradeRecord(t.key, t.opened_at, t.entry, None, cost,
                                       t.reason or "open", _cents(pnl), t.inferred,
-                                      t.alert_price))
+                                      t.alert_price, t.legs))
         else:
             trades.append(TradeRecord(t.key, t.opened_at, t.entry, t.closed_at, t.exit,
-                                      t.reason, _cents(t.pnl), t.inferred, t.alert_price))
+                                      t.reason, _cents(t.pnl), t.inferred, t.alert_price,
+                                      t.legs))
     equity = [replace(p, equity=_cents(p.equity)) for p in acct.equity_ledger]
     d = acct.day_record(day)
     d = replace(d, e0=_cents(d.e0), worst_marked_loss=_cents(d.worst_marked_loss),
                 worst_with_working=_cents(d.worst_with_working))
-    return BookResult(acct.name, trades, equity, list(ctx.decisions), d, open_marks, open_qty)
+    return BookResult(acct.name, trades, equity, list(ctx.decisions), d, open_marks, open_qty,
+                      dict(ctx.own.get("entries", {})))
 
 
 def run_replay(inp: ReplayInput, books: list,

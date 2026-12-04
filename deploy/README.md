@@ -218,3 +218,48 @@ trades. It needs `SCHWAB_APP_KEY` and `SCHWAB_APP_SECRET` in `/opt/options-desk/
    7 days: the recorder then sees auth refused on every poll and also exits 3 after 5 polls in a row
    (network errors and Schwab 5xx never stop it; they show as `quote_gap` rows in
    `recorder_events`). Re-login and start it the same way.
+
+### channel_events coverage (milestone 1 note)
+
+`channel_events` (the books' alert stream, with edits and deletes) exists only from the milestone 1
+deploy of the channel reader. Messages stored before it are in `channel_alerts` only and are not
+backfilled, so the books cannot replay days before then. A catch-up read
+(`python -m desk.channels --hours N`) after a reader outage inserts the missed messages with
+`read_at` = the catch-up time: the books treat them as received then (late), which is the honest
+paper result, not the time they were posted.
+
+## Paper runner and Telegram alerts (books, milestone 2)
+
+`python -m desk.books.live` re-runs today's replay to "now" every `PAPER_RUN_SECONDS` (60) for
+every book, and sends the owner's private group one message per new own-book entry decision,
+fill and exit; a 09:00 ET pre-open note; and at 16:20 ET (13:20 on early closes) writes
+`data/reports/books-YYYY-MM-DD.md` (with CSVs), the `book_days` rows and sends the scorecard.
+It uses its own bot and group, never v0.2's `TELEGRAM_*` settings; with them missing it logs
+and does not send (it still replays, watches own-book legs and writes the report).
+
+1. Bot (owner): in Telegram, talk to @BotFather, `/newbot`, keep the token. Create a private
+   group with only you and the bot (a group, not a channel: replies must reach the bot), and
+   send one message in it.
+2. In `/opt/options-desk/.env` set `BOOKS_TELEGRAM_BOT_TOKEN=<token>`.
+3. Find the chat id (calls `getUpdates`; prints only id, type and title of the groups the bot
+   is in, never the token):
+   ```
+   cd /opt/options-desk
+   sudo -u optionsdesk venv/bin/python -m desk.books.telegram --find-chat
+   ```
+   Set `BOOKS_TELEGRAM_CHAT_ID=<chat_id>` (a negative number) in `.env`, then
+   `sudo -u optionsdesk venv/bin/python -m desk.books.telegram --test`.
+4. Screenshots: install the `llm` extra and set `ANTHROPIC_API_KEY` in `.env`; without either
+   the runner logs once and skips screenshots:
+   ```
+   sudo -u optionsdesk /opt/options-desk/venv/bin/pip install 'anthropic>=2.16'
+   ```
+5. Install and run:
+   ```
+   sudo cp /opt/options-desk/deploy/options-desk-paper.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now options-desk-paper
+   journalctl -u options-desk-paper -f
+   ```
+   Same sandbox as the recorder (writes only `data/`), `Nice=10`, `MemoryMax=300M`. Logs hold
+   counts only. Sent messages are keyed in `books.db` `alerts_sent`, so a restart never re-sends.

@@ -68,6 +68,7 @@ class Entry:
     underlying: str
     expiry: date
     spreads: tuple
+    why: str = ""           # the decision's numbers, for the entry alert's "Why" line
 
 
 class OwnBook(_Book):
@@ -97,7 +98,7 @@ class OwnBook(_Book):
         st = ctx.own
         if not st:
             st.update(trackers={u: DayTracker() for u in self.products}, n=0, traded=set(),
-                      logged={}, pending={}, entered={}, why={})
+                      logged={}, pending={}, entered={}, why={}, entries={})
         return st
 
     @staticmethod
@@ -243,6 +244,14 @@ class OwnBook(_Book):
         st["entered"][u] = st["entered"].get(u, 0) + 1
         st["traded"].add(signal)
         order = ctx.new_order(key, legs, limit, True, now, now + ENTRY_DEADLINE, "open")
+        # the accepted entry as the paper runner's alert shows it (desk.books.live)
+        st["entries"][key] = dict(
+            ts=now, underlying=u, expiry=expiry, spreads=tuple(entry.spreads),
+            legs=tuple((l.symbol, l.side, l.qty) for l in legs), limit=limit,
+            deadline=order.deadline, max_loss=round(max_loss, 2),
+            collateral=round(collateral, 2), take_profit=_ceil_cent((1 - self.tp_keep) * limit),
+            stop=round(self.stop_mult * limit, 2), time_exit=self.time_exit(expiry, now),
+            why=entry.why)
         return [ctx.place(order, _Meta(key, "entry", now), max_loss, collateral)]
 
     # --- exits ----------------------------------------------------------------------
@@ -364,9 +373,20 @@ class RcFadeBook(OwnBook):
         expiry = self.expiry(now)
         if signal[0] == "up":           # bear call at the smallest strike >= spot
             short = float(math.ceil(spot - EPS))
-            return Entry(signal, u, expiry, (("C", short, short + w),))
+            why = self._why("up", tr.high - tr.open, tr.high, tr.high_at, tr.high - spot,
+                            tr.open, a, spot, f"short {short:g}C >= spot")
+            return Entry(signal, u, expiry, (("C", short, short + w),), why)
         short = float(math.floor(spot + EPS))   # bull put at the largest strike <= spot
-        return Entry(signal, u, expiry, (("P", short, short - w),))
+        why = self._why("down", tr.open - tr.low, tr.low, tr.low_at, spot - tr.low, tr.open, a,
+                        spot, f"short {short:g}P <= spot")
+        return Entry(signal, u, expiry, (("P", short, short - w),), why)
+
+    def _why(self, side, move, extreme, extreme_at, retrace, open_, a, spot, strike) -> str:
+        name = "high" if side == "up" else "low"
+        return (f"{side} move {move:.2f} from open {open_:.2f} = {move / a:.2f}x ATR "
+                f"{a:.2f} (>= {self.MOVE_ATR:.2f}); {name} {extreme:.2f} at "
+                f"{extreme_at.astimezone(ET):%H:%M} ET, retraced {retrace:.2f} = "
+                f"{retrace / a:.2f}x ATR (>= {self.TURN_ATR:.2f}); spot {spot:.2f}, {strike}")
 
 
 # --- premium ------------------------------------------------------------------------------
@@ -555,13 +575,31 @@ class PremiumBook(OwnBook):
                 return self._skip(plan.signal, "no_eligible_strike", now, ctx)
             bounds[right] = bound
             spreads.append((right, float(k), float(k - w if right == "P" else k + w)))
-        placed = self.propose(Entry(plan.signal, u, expiry, tuple(spreads)), now, ctx, final)
+        why = self._why(atm_iv / plan.rv, plan.side, spot, em, tr.low, tr.high, bounds, spreads)
+        placed = self.propose(Entry(plan.signal, u, expiry, tuple(spreads), why), now, ctx,
+                              final)
         if placed:
             self._state(ctx)["why"][placed[0].ref] = dict(
                 iv_ratio=atm_iv / plan.rv, trend=plan.side, spot=spot, em=em,
                 day_low=tr.low, day_high=tr.high, bound=bounds.get("P", bounds.get("C")),
                 bounds=bounds, shorts={r: k for r, k, _ in spreads})
         return placed
+
+    def _why(self, ratio, side, spot, em, low, high, bounds, spreads) -> str:
+        """Spec 6.7's Why line: 'IV 1.35x realised, trend up; spot 686.2, EM 12.8 -> put bound
+        min(673.4, day low 682.0) = 673.4; 673 <= 673.4'."""
+        trend = {"bull": "up", "bear": "down", None: "none"}[side]
+        parts = [f"IV {ratio:.2f}x realised (>= {self.iv_ratio:.2f}), trend {trend}; "
+                 f"spot {spot:.1f}, EM {em:.1f}"]
+        for right, k, _ in spreads:
+            b = bounds[right]
+            if right == "P":
+                parts.append(f"put bound min({spot - em:.1f}, day low {low:.1f}) = {b:.1f}; "
+                             f"{k:g} <= {b:.1f}")
+            else:
+                parts.append(f"call bound max({spot + em:.1f}, day high {high:.1f}) = {b:.1f}; "
+                             f"{k:g} >= {b:.1f}")
+        return " -> ".join(parts[:2]) + "".join(f"; {p}" for p in parts[2:])
 
     @staticmethod
     def _scan(right: str, bound: float, spot: float, root: str, expiry: date, step: float,
