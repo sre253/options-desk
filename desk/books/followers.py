@@ -104,6 +104,7 @@ class Shared:
     close_at: datetime | None = None            # this day's close (early close honoured)
     prev_close: datetime | None = None          # the previous session's close
     skipped: dict = field(default_factory=dict)
+    daily: dict = field(default_factory=dict)  # symbol -> [DailyBar] before the day (own books)
 
     def entry_owner(self, read_at: datetime) -> str | None:
         """None: this day owns it; else the log code for the day that does."""
@@ -129,6 +130,7 @@ class BookCtx:
     held: dict[AlertKey, tuple] = field(default_factory=dict)     # R42: key -> (alert, event, decide_at)
     live_seen: set[str] = field(default_factory=set)              # window-1 orders that saw live quotes
     deferred: list[tuple] = field(default_factory=list)          # (act_at, keys, inferred), C1
+    own: dict = field(default_factory=dict)                       # own books' per-day state
     seq: int = 0
 
     def latest(self, symbols, now: datetime) -> dict:

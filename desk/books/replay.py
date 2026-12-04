@@ -32,6 +32,8 @@ __all__ = ["AlertKey", "BookResult", "ChannelEventRow", "DecisionRow", "ListQuot
            "QuoteSource", "ReplayInput", "SqliteQuoteSource", "TradeRecord", "load_replay_input",
            "run_replay", "settlement_time"]
 
+DAILY_SYMBOLS = ("$XSP",)    # daily bars loaded for the own books
+DAILY_BARS = 60
 PROBE = 1e18     # limit that passes any price check: used to test only freshness and hours
 SCREEN_WINDOW = timedelta(seconds=120)  # R51: a screenshot this close to a generic exit names it
 
@@ -163,6 +165,8 @@ class ReplayInput:
     # (posted_at, [ScreenSpread], received_at | None) (R51; a link acts from the image's
     # receipt, channel_media.read_at, C1)
     screens: dict = field(default_factory=dict)
+    # daily bars before the day, oldest first: symbol -> [DailyBar] (own books; "$XSP")
+    daily: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -279,7 +283,7 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
             links[(ev.id, j)] = (mine, inferred, act_at)
             j += 1
     return Shared(inp.day, inp.quotes, tuple(inp.calendar), settlement_time(inp.day),
-                  frozenset(dups), links, close_at, prev_close, skipped)
+                  frozenset(dups), links, close_at, prev_close, skipped, dict(inp.daily))
 
 
 def _fill_step(ctx: BookCtx, now: datetime) -> None:
@@ -462,5 +466,13 @@ def load_replay_input(store, channels_db: str, day: date,
     except sqlite3.OperationalError:    # a books.db from before the screen_reads table
         reads = {}
     screens = {mid: (_aware(t), spreads, _aware(got)) for mid, (t, spreads, got) in reads.items()}
+    daily = {}
+    for sym in DAILY_SYMBOLS:
+        try:
+            bars = BooksStore.daily_bars(store, sym, day, DAILY_BARS)
+        except sqlite3.OperationalError:    # a books.db from before the daily_bars table
+            bars = []
+        if bars:
+            daily[sym] = bars
     return ReplayInput(day, events, quotes, settlements, {},
-                       tuple(load_events()), screens)
+                       tuple(load_events()), screens, daily)

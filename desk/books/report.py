@@ -2,9 +2,11 @@
 follow vs disciplined.
 
     python -m desk.books.report --day YYYY-MM-DD [--out path.md] [--books-db P] [--channels-db P]
-                                [--channels t1,rc]
+                                [--channels t1,rc,own]
 
 Channels: t1 (FOLLOW_CHANNEL, books t1_*) and rc (RC_CHANNEL, books rc_*); one section each.
+"own" adds the desk's own books (rc_fade and its variants), replayed on the same day's quotes
+with no channel events: per-account trades, decisions and P&L (no attribution pairing yet).
 Writes a Markdown report plus per-account trades and minute-equity CSVs beside it (named by
 account, so both channels coexist). The report holds keys and numbers only, never alert or
 message text. Timestamps are UTC ISO-8601.
@@ -14,15 +16,19 @@ from __future__ import annotations
 import argparse
 import csv
 import sqlite3
+from collections import Counter
+from dataclasses import replace
 from datetime import date, timezone
 from pathlib import Path
 
 from desk.books.attribution import attribute, funnel, reconcile
 from desk.books.followers import EM_FRACTION, DisciplinedBook, FollowBook
+from desk.books.own import RcFadeBook
 from desk.books.replay import BookResult, load_replay_input, run_replay
 from desk.books.settings import BooksSettings
 
 CHANNELS = {"t1": "FOLLOW_CHANNEL", "rc": "RC_CHANNEL"}    # label -> BooksSettings field
+OWN = "own"         # the own-books label
 
 
 def pairs(label: str) -> tuple:
@@ -65,6 +71,14 @@ def make_books(channel_label: str = "t1") -> list:
     f, d = f"{channel_label}_follow", f"{channel_label}_disciplined"
     return [FollowBook("unlimited", name=f), FollowBook("10k", name=f), FollowBook("1k", name=f),
             DisciplinedBook("10k", name=d), DisciplinedBook("1k", name=d)]
+
+
+def make_own_books() -> list:
+    """The pre-registered own-book variants (R56), each in 10k and 1k."""
+    variants = (("rc_fade", dict(tp_keep=0.40, stop_mult=2.0, max_hold_min=60)),
+                ("rc_fade_tp30", dict(tp_keep=0.30, stop_mult=2.0, max_hold_min=60)),
+                ("rc_fade_hold", dict(tp_keep=0.40, stop_mult=2.0, max_hold_min=None)))
+    return [RcFadeBook(v, name=name, **kw) for name, kw in variants for v in ("10k", "1k")]
 
 
 def _utc(ts) -> str:
@@ -156,10 +170,44 @@ def _section(label: str, events, res: dict[str, BookResult], reproducible: bool,
     return L
 
 
+def _money(x) -> str:
+    return "" if x is None else f"{x:.2f}"
+
+
+def _own_section(res: dict[str, BookResult], reproducible: bool, h: str) -> list:
+    """Own books: per-account P&L and day records, trades, and decision counts by code."""
+    L = [f"reproducible: {'yes' if reproducible else 'no'}", "", f"{h} P&L", "",
+         "| account | trades | closed | P&L | e0 | entry halts | worst marked loss | breach |",
+         "|---|---|---|---|---|---|---|---|"]
+    for name, r in sorted(res.items()):
+        d = r.day
+        pnl = round(sum(t.pnl for t in r.trades if t.pnl is not None), 2)
+        closed = sum(1 for t in r.trades if t.closed_at is not None)
+        L.append(f"| {name} | {len(r.trades)} | {closed} | {pnl:.2f} | {d.e0:.2f} | "
+                 f"{d.entry_halts} | {d.worst_marked_loss:.2f} | {'yes' if d.breach else 'no'} |")
+    L += ["", f"{h} Trades", "",
+          "| account | key | opened_at | entry | closed_at | exit | reason | pnl |",
+          "|---|---|---|---|---|---|---|---|"]
+    for name, r in sorted(res.items()):
+        for t in r.trades:
+            L.append(f"| {name} | {t.key} | {_utc(t.opened_at)} | {t.entry:.2f} | "
+                     f"{_utc(t.closed_at)} | {_money(t.exit)} | {t.reason} | {_money(t.pnl)} |")
+    L += ["", f"{h} Decisions", "", "| account | decision | count |", "|---|---|---|"]
+    for name, r in sorted(res.items()):
+        c = Counter("accepted" if d.accepted else ",".join(d.reasons) for d in r.decisions)
+        for code, n in sorted(c.items()):
+            L.append(f"| {name} | {code} | {n} |")
+    return L
+
+
 def render(day: date, sections: list[tuple]) -> str:
-    """sections: (label, events, results, reproducible) per channel, in order."""
+    """sections: (label, events, results, reproducible) per channel, in order; label "own" is
+    the own-books section."""
     L = [f"# Books report {day.isoformat()}", "", "## Notes", ""] + NOTES + ["", SIGN, ""]
     for label, events, res, reproducible in sections:
+        if label == OWN:
+            L += ["## Own books", ""] + _own_section(res, reproducible, "###") + [""]
+            continue
         L += [f"## Channel {label}", ""] + _section(label, events, res, reproducible, "###") + [""]
     return "\n".join(L).rstrip("\n") + "\n"
 
@@ -176,13 +224,14 @@ def main(argv=None) -> int:
     ap.add_argument("--out")
     ap.add_argument("--books-db")
     ap.add_argument("--channels-db")
-    ap.add_argument("--channels", default="t1,rc",
-                    help="comma-separated channel labels: t1 (FOLLOW_CHANNEL), rc (RC_CHANNEL)")
+    ap.add_argument("--channels", default="t1,rc,own",
+                    help="comma-separated labels: t1 (FOLLOW_CHANNEL), rc (RC_CHANNEL), "
+                         "own (the desk's own books)")
     args = ap.parse_args(argv)
     labels = [x.strip() for x in args.channels.split(",") if x.strip()]
-    unknown = [x for x in labels if x not in CHANNELS]
+    unknown = [x for x in labels if x not in CHANNELS and x != OWN]
     if unknown or not labels:
-        ap.error(f"--channels: unknown label(s) {unknown}; use {sorted(CHANNELS)}")
+        ap.error(f"--channels: unknown label(s) {unknown}; use {sorted(CHANNELS) + [OWN]}")
     day = date.fromisoformat(args.day)
     cfg = BooksSettings()
     books_db = args.books_db or cfg.BOOKS_DB_PATH
@@ -194,6 +243,16 @@ def main(argv=None) -> int:
     store = _RoStore(books_db)
     try:        # quotes load lazily during the replay: the store stays open until it ends
         for label in labels:
+            if label == OWN:
+                # no channel events or screenshots: the own books decide on quotes alone
+                inp = replace(load_replay_input(store, channels_db, day, ""), events=[],
+                              screens={})
+                first = run_replay(inp, make_own_books())
+                reproducible = first == run_replay(inp, make_own_books())
+                write_csvs(first, out)
+                sections.append((label, [], first, reproducible))
+                del inp
+                continue
             channel = getattr(cfg, CHANNELS[label])
             if not channel:         # "" disables the channel
                 continue

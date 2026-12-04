@@ -89,7 +89,8 @@ def test_report_releases_each_channels_quote_source_before_the_next(tmp_path, mo
     monkeypatch.setattr(report, "load_replay_input", spy)
     assert main(["--day", "2026-12-04", "--books-db", bdb, "--channels-db", cdb,
                  "--out", str(tmp_path / "b.md")]) == 0
-    assert alive_at_load == [[], [False]]       # the t1 source is gone before rc loads
+    # each source is gone before the next loads (t1, rc, then the own books)
+    assert alive_at_load == [[], [False], [False, False]]
 
 
 def test_report_counts_follow_fills_at_a_non_positive_credit(tmp_path, monkeypatch):
