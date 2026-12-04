@@ -471,3 +471,23 @@ def test_chain_scale_replay_loads_few_symbols_in_bounded_memory(tmp_path):
     assert len(res["t1_follow/unlimited"].trades) == 10
     assert len(inp.quotes.loaded()) <= 40
     assert peak < 100 * 2**20
+
+
+def test_quote_loader_uses_the_symbol_seen_last_index_when_present(tmp_path):
+    from desk.books.store import QUOTE_INDEX, QUOTE_INDEX_SQL
+    store = BooksStore(tmp_path / "b.db")
+    qs = spread(7410, 7430, at(10, 0), at(10, 0, 5), 7.20, 7.40)
+    store.add_quotes(qs, "schwab")
+    lo, hi = at(9, 25), at(16, 15)
+
+    def load():
+        src = SqliteQuoteSource(store.conn, lo, hi)
+        return src.latest([qs[0].symbol], at(10, 0, 3))
+    without = load()                                    # no index: works, just slower
+    assert without
+    store.conn.execute(QUOTE_INDEX_SQL)
+    assert load() == without
+    plan = " ".join(str(tuple(r)) for r in store.conn.execute(
+        "explain query plan select symbol from quotes where symbol = ? and seen_last >= ?"
+        " and seen_first <= ?", ("x", "a", "b")))
+    assert QUOTE_INDEX in plan

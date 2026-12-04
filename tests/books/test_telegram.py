@@ -97,3 +97,16 @@ def test_test_sends_the_test_message(capsys):
     assert main(["--test"], settings=_settings(), http=http) == 0
     assert http.calls[0][2]["text"] == TEST_TEXT == "options-desk books: test message"
     assert main(["--test"], settings=_settings(token=""), http=FakeHttp()) == 2
+
+
+def test_deliver_tells_permanent_4xx_from_retryable_failures():
+    from desk.books.telegram import OK, PERMANENT, RETRY
+    def d(resp=None, exc=None, tok=TOKEN):
+        return BooksTelegram(tok, "-100", FakeHttp(resp, exc)).deliver("x")
+    assert d(FakeResp(200)) == OK
+    assert d(FakeResp(400, {"ok": False, "error_code": 400})) == PERMANENT
+    assert d(FakeResp(403)) == PERMANENT
+    assert d(FakeResp(429)) == RETRY
+    assert d(FakeResp(502)) == RETRY
+    assert d(exc=requests.Timeout("t")) == RETRY
+    assert d(tok="") == RETRY

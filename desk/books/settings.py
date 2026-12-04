@@ -28,6 +28,9 @@ class BooksSettings(BaseSettings):
     BOOKS_TELEGRAM_BOT_TOKEN: str = ""
     BOOKS_TELEGRAM_CHAT_ID: str = ""
     PAPER_RUN_SECONDS: float = 60
+    # accounts whose entries, fills, exits and corrections are sent in real time; every other
+    # account appears only in the 16:20 scorecard
+    PAPER_ALERT_ACCOUNTS: str = "rc_fade/1k,premium/1k,t1_follow/10k,rc_follow/10k"
     ALERTS_LLM_MODEL: str = "claude-haiku-5-5"  # desk.alerts_llm extractor (claude-opus-5-5 to compare)
 
     @classmethod

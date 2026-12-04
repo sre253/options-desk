@@ -230,10 +230,13 @@ paper result, not the time they were posted.
 
 ## Paper runner and Telegram alerts (books, milestone 2)
 
-`python -m desk.books.live` re-runs today's replay to "now" every `PAPER_RUN_SECONDS` (60) for
-every book, and sends the owner's private group one message per new own-book entry decision,
-fill and exit; a 09:00 ET pre-open note; and at 16:20 ET (13:20 on early closes) writes
-`data/reports/books-YYYY-MM-DD.md` (with CSVs), the `book_days` rows and sends the scorecard.
+`python -m desk.books.live` re-runs today's replay to "now - 15 s" every `PAPER_RUN_SECONDS`
+(60) for every book. It sends the owner's private group one message per new entry decision,
+fill, exit or correction of the `PAPER_ALERT_ACCOUNTS` accounts (default
+`rc_fade/1k,premium/1k,t1_follow/10k,rc_follow/10k`; every other account is only in the
+scorecard), at most 18 a run, 1.1 s apart, and a 09:00 ET pre-open note (SPY). At 16:20 ET (13:20
+on early closes) it writes, once, `data/reports/books-YYYY-MM-DD.md` (with CSVs) and the
+`book_days` rows, and saves the scorecard; sending is retried each minute until 23:59 ET.
 It uses its own bot and group, never v0.2's `TELEGRAM_*` settings; with them missing it logs
 and does not send (it still replays, watches own-book legs and writes the report).
 
@@ -254,7 +257,14 @@ and does not send (it still replays, watches own-book legs and writes the report
    ```
    sudo -u optionsdesk /opt/options-desk/venv/bin/pip install 'anthropic>=2.16'
    ```
-5. Install and run:
+5. Once, before enabling the unit, build the quote index between 17:00 and 20:00 ET (the
+   recorder is idle; the build holds books.db's write lock and needs free disk of 2x the db). It
+   prints the time taken; without the index the runner works, only slower:
+   ```
+   cd /opt/options-desk
+   sudo -u optionsdesk venv/bin/python scripts/build_quote_index.py --db data/books.db
+   ```
+6. Install and run:
    ```
    sudo cp /opt/options-desk/deploy/options-desk-paper.service /etc/systemd/system/
    sudo systemctl daemon-reload
@@ -263,3 +273,5 @@ and does not send (it still replays, watches own-book legs and writes the report
    ```
    Same sandbox as the recorder (writes only `data/`), `Nice=10`, `MemoryMax=300M`. Logs hold
    counts only. Sent messages are keyed in `books.db` `alerts_sent`, so a restart never re-sends.
+   Exit 2 (no restart) means bad settings or a missing `BOOKS_DB_PATH`: start the recorder
+   first (it creates books.db) or fix the path, then `sudo systemctl start options-desk-paper`.

@@ -616,4 +616,6 @@ def test_entry_record_carries_the_spec_why_line():
                         "exp 2026-12-11")
     assert lines[1] == "SELL 673P / BUY 672P   qty 1"
     assert lines[4].endswith("Time exit: 12/10 15:30 ET")
-    assert lines[5] == "Why: " + e["why"]
+    assert lines[5] == ("Multi-day: paper replay stops at today's close; no follow-ups after "
+                        "today.")
+    assert lines[6] == "Why: " + e["why"]

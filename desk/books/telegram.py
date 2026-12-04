@@ -18,6 +18,7 @@ API = "https://api.telegram.org/bot{token}/{method}"
 TIMEOUT = 10
 MAX_CHARS = 4000        # Telegram's limit is 4,096; keep a margin
 TEST_TEXT = "options-desk books: test message"
+OK, RETRY, PERMANENT = "ok", "retry", "permanent"
 
 
 class BooksTelegram:
@@ -31,23 +32,31 @@ class BooksTelegram:
     def send(self, text: str) -> bool:
         """POST sendMessage as plain text (no parse_mode). False on a missing token or chat,
         an HTTP error, a Telegram error or any exception; never raises."""
+        return self.deliver(text) == OK
+
+    def deliver(self, text: str) -> str:
+        """OK; RETRY (not configured, 429, 5xx, network error, timeout); or PERMANENT (any other
+        4xx, e.g. 400 for a migrated group or 403 when the bot was removed: retrying the same
+        message cannot help). Never raises; logs the status or error code only."""
         if not self.configured:
-            return False
+            return RETRY
         try:
             r = self.http.post(API.format(token=self.token, method="sendMessage"),
                                json={"chat_id": self.chat_id, "text": text[:MAX_CHARS],
                                      "disable_web_page_preview": True},
                                timeout=TIMEOUT)
-            if r.status_code != 200:
-                log.warning("telegram send failed: http %s", r.status_code)
-                return False
-            ok = bool(r.json().get("ok"))
-            if not ok:
-                log.warning("telegram send failed: not ok")
-            return ok
+            code = r.status_code
+            if code == 200:
+                if r.json().get("ok"):
+                    return OK
+                code = r.json().get("error_code") or 0
+            log.warning("telegram send failed: http %s", code)
+            if code == 429 or code >= 500 or not 400 <= code < 500:
+                return RETRY
+            return PERMANENT
         except Exception as e:      # noqa: BLE001 - the exception text can hold the URL (token)
             log.warning("telegram send failed: %s", type(e).__name__)
-            return False
+            return RETRY
 
     def groups(self) -> list[tuple[str, str, str]]:
         """(chat id, type, title) of the groups seen in getUpdates, in first-seen order."""

@@ -4,32 +4,44 @@ book and sends the owner's private group a Telegram message per new decision, fi
     python -m desk.books.live
 
 On session days (ET):
-- 09:00-09:30: the pre-open note, once: $SPX and SPY last against the prior session's close
-  (daily_bars), numbers only.
-- 09:30 to the settlement time (close + 15 min): every PAPER_RUN_SECONDS, read pending
-  screenshots (when ANTHROPIC_API_KEY is set and the SDK installed), replay t1, rc and the own
-  books up to now, add each own-book order's legs to the recorder's watch table
-  (reason own:<account>, 3 s quotes) and send one message per new event:
-  - an own book's accepted entry, in the spec 6.7 format with a "Why" line;
-  - fills, take profit / stop / time / event / channel exits and settlements for every book
-    (one short line each); an own entry not filled by its deadline.
-- 16:20 ET (13:20 on early closes): the final replay; data/reports/books-YYYY-MM-DD.md (beside
-  books.db) and its CSVs; book_days upserted; then the scorecard (after every event message).
+- 09:00-09:30: the pre-open note, once: SPY's last against the prior session's close
+  (daily_bars), numbers only ($SPX does not trade overnight).
+- 09:30 to the settlement time (close + 15 min): every PAPER_RUN_SECONDS, replay t1, rc and the
+  own books up to now - SETTLE_LAG (the recorder commits a tick's quotes after its Schwab GETs,
+  so the last seconds are not settled yet), add each own-book order's legs to the recorder's
+  watch table (reason own:<account>, 3 s quotes), send one message per new event of the
+  PAPER_ALERT_ACCOUNTS accounts, then read up to SCREEN_READS_PER_RUN pending screenshots
+  (when ANTHROPIC_API_KEY is set and the SDK installed), so alerts never wait on Claude:
+  - an own book's accepted entry, in the spec 6.7 format with a "Why" line (premium adds that the
+    paper replay stops at today's close);
+  - fills, take profit / stop / time / event / channel exits and settlements (one short line);
+    an own entry not filled by its deadline;
+  - a correction line when an already-sent event of the same trade changes (I2).
+  Every other account appears only in the scorecard.
+- 16:20 ET (13:20 on early closes), once: the full replay; data/reports/books-YYYY-MM-DD.md
+  (beside books.db) and its CSVs; book_days upserted; the day's remaining event messages and the
+  scorecard text saved in paper_outbox. Later runs only retry the outbox, until 23:59 ET; then
+  one log line says it was not delivered.
 
-Every message's key goes into alerts_sent once Telegram accepts it: "{day}|{account}|{trade or
-entry key}|{kind}" (kind decision / fill / exit / unfilled), "{day}|preopen",
-"{day}|scorecard|{chunk}" and "{day}|scorecard". The key holds no price or time, so a re-run
-with more data never re-sends an event (the replay is deterministic up to now). A failed send
-stops the run's sending and is retried on the next run. At most MAX_PER_RUN messages a run
-(Telegram's group limit is about 20 a minute); the rest go on the next.
+Keys (alerts_sent): "{day}|{account}|{trade or entry key}|{kind}|{hash}", kind decision / fill /
+exit / unfilled; hash: a short digest of the event's legs, sides and exit reason (no price or
+time). A re-run never re-sends an event; an event whose content changes under the same
+"{day}|{account}|{key}|{kind}" sends one "[account] correction: ..." line. Also "{day}|preopen",
+"{day}|final", "{day}|scorecard|{chunk}", "{day}|scorecard", "{day}|undelivered". A key is
+marked once Telegram accepts the message (at-least-once: a send whose reply is lost is resent);
+a permanent 4xx (not 429) is marked failed and skipped. A retryable failure stops the run's
+sending. At most MAX_PER_RUN sends a run, SEND_GAP s apart.
 
 Logs hold counts only: never message text, tokens or Telegram payloads.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import resource
 import sqlite3
+import sys
 import time as _time
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -39,27 +51,41 @@ from desk.books.account import parse_occ_schwab
 from desk.books.calendar import is_session
 from desk.books.followers import _ceil_cent
 from desk.books.governor import underlying
-from desk.books.replay import close_time, prev_session, settlement_time
+from desk.books.replay import close_time, settlement_time
 from desk.books.report import OWN, make_own_books, render, replay_sections, write_csvs
-from desk.books.scorecard import _money
+from desk.books.scorecard import money
 from desk.books.sim import ET, OPEN
 from desk.books.store import BooksStore
-from desk.books.telegram import BooksTelegram, split
+from desk.books.telegram import OK, PERMANENT, BooksTelegram, split
 
 log = logging.getLogger(__name__)
 
 PREOPEN = time(9, 0)
 FINAL_AFTER_CLOSE = timedelta(minutes=20)      # 16:20 ET, 13:20 on an early close
+LAST_SEND = time(23, 59)                       # outbox retries stop here
+SETTLE_LAG = timedelta(seconds=15)
 MAX_PER_RUN = 18
+SEND_GAP = 1.1          # s between sends (Telegram: about 20 a minute in a group)
+SCREEN_READS_PER_RUN = 10
+DB_TIMEOUT = 30.0
+DEFAULT_ALERT_ACCOUNTS = "rc_fade/1k,premium/1k,t1_follow/10k,rc_follow/10k"
 LABELS = ("t1", "rc", OWN)
+KINDS = {"decision": 0, "fill": 1, "exit": 2, "unfilled": 3}
 EXIT_WORDS = {"take_profit": "take profit", "stop": "stop", "time_exit": "time exit",
               "event_exit": "event exit", "channel_exit": "channel exit", "settled": "settled"}
-PREOPEN_SYMBOLS = ("$SPX", "SPY")
+PREOPEN_SYMBOLS = ("SPY",)
+MULTI_DAY = "Multi-day: paper replay stops at today's close; no follow-ups after today."
 _OWN_BOOKS = {b.account_name: b for b in make_own_books()}
+_watched: set = set()       # watch rows this process already wrote (skip the write when unchanged)
 
 
 def final_time(day: date) -> datetime:
     return close_time(day) + FINAL_AFTER_CLOSE
+
+
+def alert_accounts(settings) -> set[str]:
+    raw = getattr(settings, "PAPER_ALERT_ACCOUNTS", DEFAULT_ALERT_ACCOUNTS)
+    return {a.strip() for a in raw.split(",") if a.strip()}
 
 
 # --- message text -------------------------------------------------------------------------
@@ -69,13 +95,15 @@ def _et(ts: datetime, day: date) -> str:
 
 
 def _pairs(legs) -> list[tuple]:
-    """(right, short, long) per consecutive (sell, buy) leg pair."""
+    """(right, short, long) per right: the sold and the bought strike of each spread."""
     out = []
-    for i in range(0, len(legs) - 1, 2):
-        a, b = legs[i], legs[i + 1]
-        sell, buy = (a, b) if a[1] == "sell" else (b, a)
-        _, _, right, short = parse_occ_schwab(sell[0])
-        out.append((right, short, parse_occ_schwab(buy[0])[3]))
+    by: dict[str, dict] = {}
+    for sym, side, *_ in legs:
+        _, _, right, k = parse_occ_schwab(sym)
+        by.setdefault(right, {})[side] = k
+    for right, sides in by.items():
+        if "sell" in sides and "buy" in sides:
+            out.append((right, sides["sell"], sides["buy"]))
     return out
 
 
@@ -93,26 +121,37 @@ def _structure(spreads) -> str:
     return "bull put" if spreads[0][0] == "P" else "bear call"
 
 
+def _legs_text(spreads) -> str:
+    return " · ".join(f"SELL {s:g}{r} / BUY {l:g}{r}" for r, s, l in spreads)
+
+
 def entry_text(account: str, key: str, e: dict, day: date) -> str:
     """Spec 6.7's entry alert."""
     paper = "PAPER live-sized" if account.endswith("/1k") else "PAPER"
     qty = e["legs"][0][2] if e["legs"] else 1
-    legs = " · ".join(f"SELL {s:g}{r} / BUY {l:g}{r}" for r, s, l in e["spreads"])
     te = e["time_exit"].astimezone(ET)
-    return "\n".join([
+    lines = [
         f"[{account}] {paper}  #{key}  {e['underlying']} {_structure(e['spreads'])}  "
         f"exp {e['expiry'].isoformat()}",
-        f"{legs}   qty {qty}",
+        f"{_legs_text(e['spreads'])}   qty {qty}",
         f"Limit credit ${e['limit']:.2f} (fixed, no chasing; cancel {_et(e['deadline'], day)})",
         f"Max loss ${e['max_loss']:,.2f} · collateral ${e['collateral']:,.2f}",
         f"Take profit: buy back at ${e['take_profit']:.2f} · Stop: ${e['stop']:.2f} · "
         f"Time exit: {te:%m/%d %H:%M} ET",
-        f"Why: {e['why']}" if e.get("why") else "Why: n/a",
-    ])
+    ]
+    if account.startswith("premium"):
+        lines.append(MULTI_DAY)
+    lines.append(f"Why: {e['why']}" if e.get("why") else "Why: n/a")
+    return "\n".join(lines)
 
 
-def fill_text(account: str, t, day: date) -> str:
-    s = (f"[{account}] filled {spread_text(t.legs, t.key)} @{t.entry:.2f}"
+def entry_summary(key: str, e: dict) -> str:
+    return (f"entry #{key} {e['underlying']} {_structure(e['spreads'])} exp "
+            f"{e['expiry'].isoformat()}: {_legs_text(e['spreads'])} limit ${e['limit']:.2f}")
+
+
+def fill_summary(account: str, t, day: date) -> str:
+    s = (f"filled {spread_text(t.legs, t.key)} @{t.entry:.2f}"
          + (f" (alert {t.alert_price:.2f})" if t.alert_price is not None else "")
          + f" {_et(t.opened_at, day)}")
     book = _OWN_BOOKS.get(account)
@@ -124,40 +163,87 @@ def fill_text(account: str, t, day: date) -> str:
     return s
 
 
-def exit_text(account: str, t, day: date) -> str:
+def exit_summary(t, day: date) -> str:
     px = "" if t.exit is None else f" @{t.exit:.2f}"
-    pnl = "" if t.pnl is None else f", net P&L {_money(t.pnl)}"
-    return (f"[{account}] {EXIT_WORDS[t.reason]} {spread_text(t.legs, t.key)}{px} "
-            f"{_et(t.closed_at, day)}{pnl}")
+    pnl = "" if t.pnl is None else f", net P&L {money(t.pnl)}"
+    return f"{EXIT_WORDS[t.reason]} {spread_text(t.legs, t.key)}{px} {_et(t.closed_at, day)}{pnl}"
 
 
-def events_of(day: date, account: str, res) -> list[tuple]:
-    """(ts, dedupe key, text) of every alertable event in one account's result."""
+def fill_text(account: str, t, day: date) -> str:
+    return f"[{account}] {fill_summary(account, t, day)}"
+
+
+def exit_text(account: str, t, day: date) -> str:
+    return f"[{account}] {exit_summary(t, day)}"
+
+
+def _digest(*parts) -> str:
+    return hashlib.sha1(repr(parts).encode()).hexdigest()[:8]
+
+
+def _legs_id(legs) -> tuple:
+    return tuple((sym, side) for sym, side, *_ in legs)
+
+
+def events_of(day: date, account: str, res) -> list[dict]:
+    """Every alertable event of one account's result: ts, kind, base key, hash (content, no
+    price or time), text (the first message) and summary (a correction's text)."""
     p = f"{day.isoformat()}|{account}|"
     out = []
+
+    def add(ts, key, kind, h, text, summary):
+        out.append(dict(ts=ts, kind=kind, account=account, base=f"{p}{key}|{kind}", hash=h,
+                        text=text, summary=summary))
     for key, e in res.entries.items():
-        out.append((e["ts"], f"{p}{key}|decision", entry_text(account, key, e, day)))
+        add(e["ts"], key, "decision", _digest(_legs_id(e["legs"]), e["underlying"], e["expiry"]),
+            entry_text(account, key, e, day), entry_summary(key, e))
     filled = {t.key for t in res.trades}
     for d in res.decisions:
         if d.key in res.entries and d.key not in filled and d.reasons == ("entry_unfilled",):
-            out.append((d.ts, f"{p}{d.key}|unfilled",
-                        f"[{account}] #{d.key} not filled by its deadline "
-                        f"{_et(d.ts, day)}: cancelled"))
+            msg = f"#{d.key} not filled by its deadline {_et(d.ts, day)}: cancelled"
+            add(d.ts, d.key, "unfilled", _digest(_legs_id(res.entries[d.key]["legs"])),
+                f"[{account}] {msg}", msg)
     for t in res.trades:
-        out.append((t.opened_at, f"{p}{t.key}|fill", fill_text(account, t, day)))
+        add(t.opened_at, t.key, "fill", _digest(_legs_id(t.legs)), fill_text(account, t, day),
+            fill_summary(account, t, day))
         if t.closed_at is not None and t.reason in EXIT_WORDS:
-            out.append((t.closed_at, f"{p}{t.key}|exit", exit_text(account, t, day)))
+            add(t.closed_at, t.key, "exit", _digest(_legs_id(t.legs), t.reason),
+                exit_text(account, t, day), exit_summary(t, day))
+    return out
+
+
+def pending_messages(day: date, sections, sent: set[str], accounts: set[str]) -> list[tuple]:
+    """(key, text) of the listed accounts' unsent events, oldest first; an event whose base key
+    was sent with other content becomes one correction line."""
+    by_base: dict[str, set] = {}
+    for k in sent:
+        base, _, h = k.rpartition("|")
+        by_base.setdefault(base, set()).add(h)
+    evs = [e for _, _, res, _ in sections for name, r in res.items() if name in accounts
+           for e in events_of(day, name, r)]
+    evs.sort(key=lambda e: (e["ts"], KINDS[e["kind"]], e["account"], e["base"]))
+    out = []
+    for e in evs:
+        key = f"{e['base']}|{e['hash']}"
+        if key in sent:
+            continue
+        if e["base"] in by_base:
+            out.append((key, f"[{e['account']}] correction: {e['summary']}"))
+        else:
+            out.append((key, e["text"]))
     return out
 
 
 def day_rows(day: date, sections) -> list[dict]:
-    """book_days rows: P&L = realised plus marked (open trades at their last mark)."""
+    """book_days rows: realised (closed trades), marked (open at their last mark), pnl = both."""
     rows = []
     for _, _, res, _ in sections:
         for name, r in sorted(res.items()):
             pnls = [t.pnl for t in r.trades if t.pnl is not None]
             done = [t.pnl for t in r.trades if t.closed_at is not None and t.pnl is not None]
+            marked = [t.pnl for t in r.trades if t.closed_at is None and t.pnl is not None]
             rows.append(dict(account=name, day=day, pnl=round(sum(pnls), 2),
+                             realised=round(sum(done), 2), marked=round(sum(marked), 2),
                              trades=len(r.trades), wins=sum(1 for x in done if x > 0),
                              losses=sum(1 for x in done if x < 0),
                              worst_loss=round(min([0.0] + pnls), 2), breach=int(r.day.breach)))
@@ -195,27 +281,45 @@ def preopen_text(store, day: date, now: datetime) -> str:
     return "\n".join(L)
 
 
-# --- one run ---------------------------------------------------------------------------------
-def _send_all(items, store, telegram, now: datetime, budget: int) -> tuple[int, bool]:
-    """Send (key, text) in order, marking each sent; stop at the first failure or the budget.
+# --- sending -------------------------------------------------------------------------------
+def _deliver(telegram, text: str) -> str:
+    f = getattr(telegram, "deliver", None)
+    if f is not None:
+        return f(text)
+    return OK if telegram.send(text) else "retry"
+
+
+def _send_all(items, store, telegram, now: datetime, budget: int, sleep) -> tuple[int, bool]:
+    """Send (key, text) in order, SEND_GAP s apart, marking each; a permanent refusal is marked
+    failed and skipped; stop at a retryable failure or after `budget` attempts.
     (sent, all_done)."""
-    n = 0
+    n = tries = 0
     for key, text in items:
-        if n >= budget:
+        if tries >= budget:
             return n, False
-        if not telegram.send(text):
+        if tries:
+            sleep(SEND_GAP)
+        tries += 1
+        status = _deliver(telegram, text)
+        if status == OK:
+            store.mark_sent(key, now)
+            n += 1
+        elif status == PERMANENT:
+            store.mark_sent(key, now, status="failed")
+            log.warning("telegram refused a message permanently: marked failed, skipped")
+        else:
             return n, False
-        store.mark_sent(key, now)
-        n += 1
     return n, True
 
 
+# --- one run ---------------------------------------------------------------------------------
 def _read_screens(store, channels_db: str, client, settings, now: datetime) -> None:
     from desk.books.screenshots import read_pending
     counts: dict = {}
     try:
         read_pending(store, channels_db, client, settings.SCREENSHOT_MODEL,
-                     daily_max=settings.SCREENSHOT_DAILY_MAX, now=now, counts=counts)
+                     limit=SCREEN_READS_PER_RUN, daily_max=settings.SCREENSHOT_DAILY_MAX,
+                     now=now, counts=counts)
     except sqlite3.OperationalError:
         raise
     except Exception as e:      # noqa: BLE001 - screenshots never stop the alerts
@@ -235,78 +339,119 @@ def _watch_own(store, sections, now: datetime, day: date) -> int:
                 if e["expiry"] >= day:
                     rows += [(sym, e["underlying"], e["expiry"].isoformat(),
                               now.astimezone(timezone.utc).isoformat(), f"own:{name}")
-                             for sym, _, _ in e["legs"]]
+                             for sym, _, _ in e["legs"]
+                             if (store.conn, sym, name) not in _watched]
     if not rows:
         return 0
     with store.conn:        # one short write transaction
         cur = store.conn.executemany(
             "insert or ignore into watch (symbol, underlying, expiry, added_at, reason)"
             " values (?, ?, ?, ?, ?)", rows)
-    return cur.rowcount
+    _watched.update((store.conn, r[0], r[4][4:]) for r in rows)
+    return max(cur.rowcount, 0)
 
 
-def run_once(now: datetime, settings, store, channels_db: str, telegram, client) -> int:
+def _expire_outboxes(store, before: date) -> None:
+    """An outbox of an earlier day not fully sent: log once (retries stopped at 23:59 ET)."""
+    for d in store.outbox_days():
+        if d >= before:
+            continue
+        p = d.isoformat()
+        if not store.was_sent(f"{p}|scorecard") and not store.was_sent(f"{p}|undelivered"):
+            _undelivered(store, d, datetime.now(timezone.utc))
+
+
+def _undelivered(store, day: date, now: datetime) -> None:
+    sent = store.sent_keys(f"{day.isoformat()}|")
+    left = sum(1 for k, _ in store.outbox(day) if k not in sent)
+    log.warning("scorecard %s not delivered: %d final messages unsent", day.isoformat(), left)
+    store.mark_sent(f"{day.isoformat()}|undelivered", now)
+
+
+def _final(now, day: date, settings, store, channels_db: str, accounts) -> None:
+    """The day's final step, once: report, CSVs, book_days and the outbox."""
+    d = day.isoformat()
+    sections = replay_sections(store, channels_db, day, settings, LABELS, until=None,
+                               reproduce=True)
+    out = Path(settings.BOOKS_DB_PATH).parent / "reports" / f"books-{d}.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    for _, _, res, _ in sections:
+        write_csvs(res, out)
+    out.write_text(render(day, sections))
+    store.put_book_days(day_rows(day, sections))
+    items = pending_messages(day, sections, store.sent_keys(f"{d}|"), accounts)
+    items += [(f"{d}|scorecard|{i}", c) for i, c in enumerate(split(scorecard.build(store, day)))]
+    store.put_outbox(day, items)
+    store.mark_sent(f"{d}|final", now)
+
+
+def run_once(now: datetime, settings, store, channels_db: str, telegram, client,
+             sleep=_time.sleep) -> int:
     """One pass at `now` (aware); returns the number of messages sent."""
     et = now.astimezone(ET)
     day = et.date()
+    _expire_outboxes(store, day)
     if not is_session(day):
         return 0
     d = day.isoformat()
-    open_ = datetime.combine(day, OPEN, ET)
     if et < datetime.combine(day, PREOPEN, ET):
         return 0
-    if et < open_:
+    if et < datetime.combine(day, OPEN, ET):
         key = f"{d}|preopen"
         if not telegram.configured or store.was_sent(key):
             return 0
-        return _send_all([(key, preopen_text(store, day, now))], store, telegram, now, 1)[0]
+        return _send_all([(key, preopen_text(store, day, now))], store, telegram, now, 1,
+                         sleep)[0]
     final = now >= final_time(day)
     if not final and now > settlement_time(day):
         return 0
-    if final and (store.was_sent(f"{d}|scorecard")
-                  or (not telegram.configured and store.was_sent(f"{d}|final"))):
-        return 0
-
+    accounts = alert_accounts(settings)
     t0 = _time.monotonic()
-    if client is not None and not final:
-        _read_screens(store, channels_db, client, settings, now)
-    sections = replay_sections(store, channels_db, day, settings, LABELS,
-                               until=None if final else now, reproduce=final)
-    watched = 0 if final else _watch_own(store, sections, now, day)
-    if final:
-        out = Path(settings.BOOKS_DB_PATH).parent / "reports" / f"books-{d}.md"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        for _, _, res, _ in sections:
-            write_csvs(res, out)
-        out.write_text(render(day, sections))
-        store.put_book_days(day_rows(day, sections))
-        store.mark_sent(f"{d}|final", now)
 
-    events = [ev + (name,) for _, _, res, _ in sections for name, r in res.items()
-              for ev in events_of(day, name, r)]
-    sent_keys = store.sent_keys(f"{d}|")
-    pending = sorted((e for e in events if e[1] not in sent_keys), key=lambda e: (e[0], e[3], e[1]))
+    if final:
+        if store.was_sent(f"{d}|scorecard") or store.was_sent(f"{d}|undelivered"):
+            return 0
+        if not store.was_sent(f"{d}|final"):
+            _final(now, day, settings, store, channels_db, accounts)
+        if not telegram.configured:
+            return 0
+        sent = store.sent_keys(f"{d}|")
+        todo = [(k, t) for k, t in store.outbox(day) if k not in sent]
+        if et.time() >= LAST_SEND:
+            _undelivered(store, day, now)
+            return 0
+        n, done = _send_all(todo, store, telegram, now, MAX_PER_RUN, sleep)
+        if done:
+            store.mark_sent(f"{d}|scorecard", now)
+        _log_run(et, len(todo), n, 0, True, t0)
+        return n
+
+    sections = replay_sections(store, channels_db, day, settings, LABELS,
+                               until=now - SETTLE_LAG, reproduce=False)
+    watched = _watch_own(store, sections, now, day)
+    pending = pending_messages(day, sections, store.sent_keys(f"{d}|"), accounts)
+    del sections
     n = 0
     if telegram.configured:
-        n, done = _send_all([(k, text) for _, k, text, _ in pending], store, telegram, now,
-                            MAX_PER_RUN)
-        if final and done:
-            chunks = split(scorecard.build(store, day))
-            todo = [(f"{d}|scorecard|{i}", c) for i, c in enumerate(chunks)
-                    if f"{d}|scorecard|{i}" not in sent_keys]
-            m, all_sent = _send_all(todo, store, telegram, now, MAX_PER_RUN - n)
-            n += m
-            if all_sent:
-                store.mark_sent(f"{d}|scorecard", now)
-    log.info("run %s: events=%d pending=%d sent=%d watch+=%d final=%s took=%.1fs",
-             et.strftime("%H:%M:%S"), len(events), len(pending), n, max(watched, 0), final,
-             _time.monotonic() - t0)
+        n, _ = _send_all(pending, store, telegram, now, MAX_PER_RUN, sleep)
+    if client is not None:
+        _read_screens(store, channels_db, client, settings, now)
+    _log_run(et, len(pending), n, watched, False, t0)
     return n
+
+
+def _log_run(et, pending: int, sent: int, watched: int, final: bool, t0: float) -> None:
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_mb = rss / (1 << 20) if sys.platform == "darwin" else rss / 1024
+    log.info("run %s: pending=%d sent=%d watch+=%d final=%s took=%.1fs maxrss=%.0fMB",
+             et.strftime("%H:%M:%S"), pending, sent, watched, final, _time.monotonic() - t0,
+             rss_mb)
 
 
 # --- service -------------------------------------------------------------------------------
 def make_client():
-    """An Anthropic client for the screenshot reader, or None (logged) without a key or SDK."""
+    """An Anthropic client for the screenshot reader (60 s timeout, 1 retry), or None (logged)
+    without a key or SDK."""
     if not os.environ.get("ANTHROPIC_API_KEY"):
         log.warning("ANTHROPIC_API_KEY not set: screenshots are not read")
         return None
@@ -315,7 +460,7 @@ def make_client():
     except ImportError:
         log.warning("anthropic SDK not installed: screenshots are not read")
         return None
-    return anthropic.Anthropic()
+    return anthropic.Anthropic(timeout=60, max_retries=1)
 
 
 _NO_CLIENT = object()
@@ -324,11 +469,21 @@ _NO_CLIENT = object()
 def main(argv=None, settings=None, store=None, telegram=None, client=_NO_CLIENT,
          clock=lambda: datetime.now(timezone.utc), sleep=_time.sleep, runs: int | None = None,
          ) -> int:
+    """Exit 2 on bad settings or a missing BOOKS_DB_PATH (never creates an empty books.db)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if settings is None:
-        from desk.books.settings import BooksSettings
-        settings = BooksSettings()
-    store = store or BooksStore(settings.BOOKS_DB_PATH)
+        try:
+            from desk.books.settings import BooksSettings
+            settings = BooksSettings()
+        except Exception as e:      # noqa: BLE001 - pydantic errors can echo values
+            print(f"bad settings: {type(e).__name__}", file=sys.stderr)
+            return 2
+    if store is None:
+        if not Path(settings.BOOKS_DB_PATH).exists():
+            print("BOOKS_DB_PATH does not exist (start the recorder first, or fix the path)",
+                  file=sys.stderr)
+            return 2
+        store = BooksStore(settings.BOOKS_DB_PATH, timeout=DB_TIMEOUT)
     telegram = telegram or BooksTelegram(settings.BOOKS_TELEGRAM_BOT_TOKEN,
                                          settings.BOOKS_TELEGRAM_CHAT_ID)
     if not telegram.configured:
@@ -341,7 +496,8 @@ def main(argv=None, settings=None, store=None, telegram=None, client=_NO_CLIENT,
         i += 1
         start = _time.monotonic()
         try:
-            run_once(clock(), settings, store, settings.CHANNELS_DB_PATH, telegram, client)
+            run_once(clock(), settings, store, settings.CHANNELS_DB_PATH, telegram, client,
+                     sleep=sleep)
         except sqlite3.OperationalError as e:
             # "database is locked" (the recorder writes books.db) or similar: next run retries
             log.warning("run skipped: sqlite %s", type(e).__name__)

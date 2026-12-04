@@ -20,6 +20,7 @@ log = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 
 STEP = {"SPX": 5, "XSP": 1, "NDX": 25, "RUT": 5, "SPY": 1, "QQQ": 1, "IWM": 1}
+RECORDER_DB_TIMEOUT = 5.0     # s: the 3 s tick must not stall behind the paper runner
 INDEXES = {"SPX", "XSP", "NDX", "RUT"}
 LADDER = 3
 EVENING = time(20, 0)       # R44: polling starts 20:00 ET the evening before a session day
@@ -340,7 +341,8 @@ def main(argv=None, settings=None, schwab=None, sleep=_time.sleep, mono=_time.mo
         print("No Schwab token: run `python -m desk.books.schwab --login` first", file=sys.stderr)
         return 3
     sc = schwab or SchwabData(s)
-    rec = Recorder(s, BooksStore(s.BOOKS_DB_PATH), s.CHANNELS_DB_PATH, sc, clock)
+    rec = Recorder(s, BooksStore(s.BOOKS_DB_PATH, timeout=RECORDER_DB_TIMEOUT), s.CHANNELS_DB_PATH,
+                   sc, clock)
     while True:
         started = mono()
         now = rec.clock()

@@ -58,3 +58,42 @@ def test_store_adds_no_quotes_index_beyond_the_key_and_seen(tmp_path):
     s = BooksStore(tmp_path / "b.db")
     names = {r[1] for r in s.conn.execute("pragma index_list(quotes)")}
     assert names == {"quotes_key", "quotes_seen"}
+
+
+def test_quote_index_is_not_built_at_startup_and_the_script_builds_it(tmp_path):
+    import importlib.util
+    from pathlib import Path
+    from desk.books.sim import ET
+    s = BooksStore(tmp_path / "b.db")
+    assert not s.has_quote_index()
+    s.conn.close()
+    spec = importlib.util.spec_from_file_location(
+        "build_quote_index", Path(__file__).parents[2] / "scripts" / "build_quote_index.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    noon = datetime(2026, 12, 4, 12, 0, tzinfo=ET)
+    evening = datetime(2026, 12, 4, 18, 0, tzinfo=ET)
+    db = str(tmp_path / "b.db")
+    assert mod.main(["--db", db], now=noon) == 2               # recorder may be writing
+    assert not BooksStore(db).has_quote_index()
+    assert mod.main(["--db", str(tmp_path / "missing.db")], now=evening) == 2
+    assert mod.main(["--db", db], now=evening) == 0
+    assert BooksStore(db).has_quote_index()
+
+
+def test_store_timeout_defaults_to_5_and_is_a_parameter(tmp_path):
+    import inspect
+    import sqlite3
+    import time
+    assert inspect.signature(BooksStore).parameters["timeout"].default == 5.0
+    a = BooksStore(tmp_path / "b.db")
+    b = BooksStore(tmp_path / "b.db", timeout=0.1)
+    a.conn.execute("insert into recorder_events (ts, kind) values ('t', 'k')")   # held open
+    t0 = time.monotonic()
+    try:
+        b.conn.execute("insert into recorder_events (ts, kind) values ('t', 'k')")
+        raise AssertionError("expected a lock error")
+    except sqlite3.OperationalError:
+        pass
+    assert time.monotonic() - t0 < 2
+    a.conn.rollback()

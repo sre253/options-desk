@@ -118,9 +118,12 @@ class SqliteQuoteSource:
 
     def _load(self, symbol: str) -> None:
         # selected on OBSERVATION time: a quiet contract's quoteTime may predate the day
+        # symbol=? and seen_last>=? range-scans the (symbol, seen_last) index when it exists
+        # (store.QUOTE_INDEX, built by scripts/build_quote_index.py); without it, quotes_key
+        # still narrows to the symbol, only more slowly
         rows = self._conn.execute(
-            f"select {self._COLS} from quotes where symbol = ? and seen_first <= ?"
-            " and seen_last >= ? order by seen_first, ts", (symbol, self._hi_s, self._lo_s))
+            f"select {self._COLS} from quotes where symbol = ? and seen_last >= ?"
+            " and seen_first <= ?", (symbol, self._lo_s, self._hi_s))
         qs = [q for q in map(self._row, rows) if q is not None]
         qs.sort(key=lambda q: (q.first_seen, q.ts))
         self._q[symbol] = qs

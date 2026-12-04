@@ -9,6 +9,7 @@ WorkingDirectory=/opt/options-desk
 EnvironmentFile=/opt/options-desk/.env
 ExecStart=/opt/options-desk/venv/bin/python -m desk.books.live
 Restart=on-failure
+RestartPreventExitStatus=2
 RestartSec=30
 Nice=10
 MemoryMax=300M

@@ -592,3 +592,20 @@ def test_daily_bars_exception_does_not_block_quotes(tmp_path):
     rec.tick(et(2026, 12, 3, 10, 0))
     assert store.conn.execute("select count(*) from quotes").fetchone()[0] >= 3
     assert [e["detail"] for e in store.events("daily_bars_gap")][0] == "$SPX RuntimeError"
+
+
+def test_recorder_opens_books_db_with_a_5s_timeout(tmp_path, monkeypatch):
+    import desk.books.recorder as recorder
+    got = []
+    real = recorder.BooksStore
+    monkeypatch.setattr(recorder, "BooksStore",
+                        lambda path, timeout=None: got.append(timeout) or real(path, timeout))
+    tok = tmp_path / "tok.json"
+    tok.write_text("{}")
+    s = BooksSettings(_env_file=None, SCHWAB_APP_KEY="k", SCHWAB_APP_SECRET="s",
+                      SCHWAB_TOKEN_PATH=str(tok), BOOKS_DB_PATH=str(tmp_path / "b.db"),
+                      CHANNELS_DB_PATH=str(tmp_path / "c.db"))
+    sc = FakeSchwab(None)
+    sc.last_error = "RefreshExpired"
+    assert recorder.main(settings=s, schwab=sc, sleep=lambda x: None) == 3
+    assert got == [5.0]

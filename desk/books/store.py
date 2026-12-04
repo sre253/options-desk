@@ -35,11 +35,21 @@ create table if not exists screen_reads (
 create index if not exists screen_reads_sha on screen_reads (sha256);
 create table if not exists screen_calls (read_at text not null);
 create index if not exists screen_calls_at on screen_calls (read_at);
-create table if not exists alerts_sent (key text primary key, sent_at text);
+create table if not exists alerts_sent (
+    key text primary key, sent_at text, status text not null default 'sent');
 create table if not exists book_days (
     account text not null, day text not null, pnl real, trades int, wins int, losses int,
-    worst_loss real, breach int, primary key (account, day));
+    worst_loss real, breach int, realised real, marked real, primary key (account, day));
+create table if not exists paper_outbox (
+    day text not null, seq int not null, key text not null, text text not null,
+    primary key (day, seq));
 """
+
+# Built once by the operator (scripts/build_quote_index.py) in the recorder-idle window, never
+# at startup: on a multi-GB quotes table it holds the write lock for minutes. The quote loader
+# (replay.SqliteQuoteSource) range-scans it when present and still works, slower, without it.
+QUOTE_INDEX = "quotes_sym_last"
+QUOTE_INDEX_SQL = f"create index if not exists {QUOTE_INDEX} on quotes (symbol, seen_last)"
 
 
 def _utc_iso(ts: datetime) -> str:
@@ -62,8 +72,9 @@ def _ok_screen_rows(conn, channel: str):
 
 
 class BooksStore:
-    def __init__(self, path, timeout: float = 30.0):
-        """timeout: seconds to wait on a lock (the recorder and the paper runner share the db)."""
+    def __init__(self, path, timeout: float = 5.0):
+        """timeout: seconds to wait on a lock. The recorder keeps sqlite's 5 s (its 3 s tick
+        must not stall); the paper runner (desk.books.live) passes 30."""
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(path), timeout=timeout)
@@ -279,22 +290,47 @@ class BooksStore:
         return self.conn.execute("select 1 from alerts_sent where key=?",
                                  (key,)).fetchone() is not None
 
-    def mark_sent(self, key: str, at: datetime) -> None:
+    def mark_sent(self, key: str, at: datetime, status: str = "sent") -> None:
+        """status: sent, or failed (Telegram refused it permanently; never retried)."""
         with self.conn:
-            self.conn.execute("insert or ignore into alerts_sent (key, sent_at) values (?, ?)",
-                              (key, _utc_iso(at)))
+            self.conn.execute(
+                "insert or ignore into alerts_sent (key, sent_at, status) values (?, ?, ?)",
+                (key, _utc_iso(at), status))
+
+    def put_outbox(self, day: date, items: list[tuple[str, str]]) -> None:
+        """The day's final messages (key, text), in send order; replaces any earlier copy."""
+        with self.conn:
+            self.conn.execute("delete from paper_outbox where day=?", (day.isoformat(),))
+            self.conn.executemany(
+                "insert into paper_outbox (day, seq, key, text) values (?, ?, ?, ?)",
+                [(day.isoformat(), i, k, t) for i, (k, t) in enumerate(items)])
+
+    def outbox(self, day: date) -> list[tuple[str, str]]:
+        return [(r["key"], r["text"]) for r in self.conn.execute(
+            "select key, text from paper_outbox where day=? order by seq", (day.isoformat(),))]
+
+    def outbox_days(self) -> list[date]:
+        return [date.fromisoformat(r[0]) for r in self.conn.execute(
+            "select distinct day from paper_outbox order by day")]
 
     def put_book_days(self, rows: list[dict]) -> None:
         """Upsert one row per (account, day): pnl, trades, wins, losses, worst_loss, breach."""
         with self.conn:
             self.conn.executemany(
                 "insert into book_days (account, day, pnl, trades, wins, losses, worst_loss,"
-                " breach) values (:account, :day, :pnl, :trades, :wins, :losses, :worst_loss,"
-                " :breach) on conflict (account, day) do update set pnl=excluded.pnl,"
+                " breach, realised, marked) values (:account, :day, :pnl, :trades, :wins,"
+                " :losses, :worst_loss, :breach, :realised, :marked)"
+                " on conflict (account, day) do update set pnl=excluded.pnl,"
                 " trades=excluded.trades, wins=excluded.wins, losses=excluded.losses,"
-                " worst_loss=excluded.worst_loss, breach=excluded.breach",
-                [dict(r, day=r["day"].isoformat() if isinstance(r["day"], date) else r["day"])
+                " worst_loss=excluded.worst_loss, breach=excluded.breach,"
+                " realised=excluded.realised, marked=excluded.marked",
+                [{"realised": r.get("pnl"), "marked": 0.0, **r,
+                  "day": r["day"].isoformat() if isinstance(r["day"], date) else r["day"]}
                  for r in rows])
+
+    def has_quote_index(self) -> bool:
+        return self.conn.execute("select 1 from sqlite_master where type='index' and name=?",
+                                 (QUOTE_INDEX,)).fetchone() is not None
 
     def book_days(self, through: date) -> list[dict]:
         """Every book_days row with day <= through, by account then day."""
