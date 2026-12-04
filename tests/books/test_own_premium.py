@@ -17,7 +17,7 @@ from desk.books.replay import ListQuoteSource, ReplayInput, _fill_step, run_repl
     settlement_time
 from desk.books.schwab import occ_schwab
 from desk.books.sim import ET, Leg, Order
-from desk.books.vol import RISK_FREE, bs_price, delta, implied_vol, year_fraction
+from desk.books.vol import RISK_FREE, bs_price, delta, implied_vol, trading_year_fraction
 
 DAY = date(2026, 12, 7)
 EXP = date(2026, 12, 11)
@@ -41,7 +41,7 @@ def _solve(f, target, lo=0.01, hi=3.0):
 
 
 def T(u="XSP", now=None):
-    return year_fraction(now or at(10, 0), EXP, u)
+    return trading_year_fraction(now or at(10, 0), EXP, u)
 
 
 def atm_sigma(spot=H, em=12.8, u="XSP"):
@@ -73,7 +73,7 @@ def daily(ratio=1.35, kind="bull", sym="$XSP", sigma=SIG):
     return {sym: bars_for(closes_for(sigma / ratio, kind))}
 
 
-def spot_path(points, sym="$XSP", etf=False):
+def spot_path(points, sym="$XSP", etf=False, end=None):
     """Prints every second, linear between (time, price) points, flat after the last until
     16:15 (one spanning quote). ETF quotes carry bid/ask around the price (mid = price)."""
     out = []
@@ -87,7 +87,7 @@ def spot_path(points, sym="$XSP", etf=False):
         for k in range(n):
             out.append(q(t0 + timedelta(seconds=k), round(p0 + (p1 - p0) * k / n, 6)))
     t, p = points[-1]
-    out.append(q(t, p, seen_first=t, seen_last=END))
+    out.append(q(t, p, seen_first=t, seen_last=end or END))
     return out
 
 
@@ -101,7 +101,7 @@ def chain(t0, t1, spot=H, sigma=SIG, u="XSP", skew=0.8, override=None, expiry=EX
     override[(right, k)] sets a strike's vol. Quoted price -/+ half, seen t0..t1 (stale
     symbols: seen until t0 + 1 s only)."""
     override = override or {}
-    tau = year_fraction(t0, expiry, u)
+    tau = trading_year_fraction(t0, expiry, u)
     out = []
     for k in range(round(spot) - 20, round(spot) + 21):
         for right in ("C", "P"):
@@ -144,8 +144,10 @@ def strikes(o):
     return [(l.symbol[12], int(l.symbol[13:]) / 1000, l.side) for l in o.legs]
 
 
-def codes(ctx):
-    return [(d.ts, d.reasons) for d in ctx.decisions if not d.accepted]
+def codes(ctx, no_spot=False):
+    """Rejections; no_spot rows (SPY has no data in most tests) only when asked."""
+    return [(d.ts, d.reasons) for d in ctx.decisions
+            if not d.accepted and (no_spot or d.reasons != ("no_spot",))]
 
 
 def base(t0=at(10, 0), t1=at(10, 20), **kw):
@@ -266,8 +268,8 @@ def test_iv_ratio_119_trades_only_under_premium_iv11():
     assert o.ref == "premium_iv11:20261207:0"
 
 
-def test_cpi_inside_the_trades_life_gives_no_trade():
-    cpi = Event(date(2026, 12, 10), time(8, 30), "CPI")
+def test_cpi_inside_every_candidates_life_gives_no_trade():
+    cpi = Event(date(2026, 12, 8), time(8, 30), "CPI")     # tomorrow: blocks Dec 8..11
     ctx, orders = drive(PremiumBook("10k"), base(), OPEN, at(10, 1), calendar=[cpi])
     assert opens(orders) == []
     assert codes(ctx) == [(at(10, 0), ("event_in_life",))]
@@ -519,3 +521,82 @@ def test_governor_checks_the_condors_call_side_too():
     assert "overlap_short_strike" in check_entry(acct, p, at(10, 30), {}, [], {}).reasons
     p = Proposal("k1", "XSP", "P", 673, 671, EXP, condor[:2], 150.0, 145.0, False)
     assert check_entry(acct, p, at(10, 30), {}, [], {}).reasons == ()
+
+
+
+# --- fix round 1 ----------------------------------------------------------------------------
+def _ctx_at(book, day, cal=()):
+    ctx = BookCtx(SimAccount(book.account_name, book.limits), shared([], day, cal))
+    ctx.account.start_day(10000.0)
+    book._state(ctx)["trackers"]["XSP"].update(at(9, 31, day=day), H)
+    return ctx
+
+
+def test_farthest_event_free_expiry_is_chosen():
+    # Tue Dec 8, CPI Thu Dec 10 08:30: Dec 14, 11 and 10 span it; Dec 9 is event-free
+    book = PremiumBook("10k")
+    tue = date(2026, 12, 8)
+    cpi = Event(date(2026, 12, 10), time(8, 30), "CPI")
+    plan = book.decide("XSP", at(10, 0, day=tue), H, _ctx_at(book, tue, [cpi]))
+    assert plan.expiry == date(2026, 12, 9)
+    assert book.decide("XSP", at(10, 0, day=tue), H, _ctx_at(book, tue)).expiry == \
+        date(2026, 12, 14)
+
+
+def test_event_tomorrow_blocks_every_expiry_and_is_logged():
+    book = PremiumBook("10k")
+    ctx = _ctx_at(book, DAY, [Event(date(2026, 12, 8), time(8, 30), "CPI")])
+    assert book.decide("XSP", at(10, 0), H, ctx) is None
+    assert codes(ctx) == [(at(10, 0), ("event_in_life",))]
+
+
+def test_condor_needs_the_credit_floor_on_each_side():
+    # call wings priced near zero: the 699/701 side is under 0.10 though the total is not
+    cheap = {("C", k): SIG * 0.35 for k in range(690, 707)}
+    quotes = base(override=cheap)
+    by = {q.symbol: q for q in quotes}
+
+    def mid(r, k):
+        q = by[occ_schwab("XSP", EXP, r, k)]
+        return (q.bid + q.ask) / 2
+    assert mid("C", 699) - mid("C", 701) < 0.10
+    assert (mid("P", 673) - mid("P", 671)) + (mid("C", 699) - mid("C", 701)) >= 0.10
+    ctx, orders = drive(PremiumBook("10k"), quotes, OPEN, at(10, 1), dly=daily(kind=None))
+    assert opens(orders) == []
+    assert codes(ctx) == [(at(10, 0), ("credit_too_small",))]
+
+
+def test_slot_without_a_live_spot_logs_no_spot():
+    quotes = (spot_path(PATH[:3], end=at(9, 50, 1)) + spot_path([(at(10, 0, 30), H)])
+              + chain(at(10, 0), at(10, 40)))
+    ctx, orders = drive(PremiumBook("10k", products=("XSP",)), quotes, OPEN, at(10, 31))
+    assert codes(ctx, no_spot=True)[0] == (at(10, 0), ("no_spot",))
+    assert [t for t, _ in opens(orders)] == [at(10, 30)]
+
+
+@pytest.mark.parametrize("now, expiry", [
+    (datetime(2026, 12, 7, 10, 0, tzinfo=ET), date(2026, 12, 11)),     # Mon 10:00 -> Fri
+    (datetime(2026, 12, 7, 15, 0, tzinfo=ET), date(2026, 12, 11)),     # Mon 15:00 -> Fri
+    (datetime(2026, 12, 4, 10, 0, tzinfo=ET), date(2026, 12, 10)),     # Fri -> Thu
+])
+def test_iv_rv_ratio_is_one_for_a_straddle_fair_to_rv(now, expiry):
+    """A straddle priced at exactly RV (both on trading time, sqrt(252)) gives a ratio ~1.00."""
+    rv = 0.15
+    day = now.date()
+    end = datetime.combine(day, time(16, 15), ET)
+    tau = trading_year_fraction(now, expiry, "XSP")
+    quotes = spot_path([(datetime.combine(day, time(9, 30), ET), H), (now, H)], end=end)
+    for k in range(round(H) - 20, round(H) + 21):
+        for right in ("C", "P"):
+            s = rv if abs(k - H) <= 3 else rv * 0.8
+            p = bs_price(right, H, k, tau, RISK_FREE, s)
+            quotes.append(Quote(occ_schwab("XSP", expiry, right, k), now,
+                                max(round(p - 0.01, 6), 0.0), round(p + 0.01, 6),
+                                seen_first=now, seen_last=end))
+    book = PremiumBook("10k", iv_ratio=0.5, products=("XSP",))
+    dly = {"$XSP": bars_for(closes_for(rv, "bull"))}
+    ctx, orders = drive(book, quotes, datetime.combine(day, time(9, 30), ET),
+                        now + timedelta(seconds=1), day=day, dly=dly)
+    [(_, o)] = opens(orders)
+    assert o.legs[0].symbol[6:12] == f"{expiry:%y%m%d}"
+    assert ctx.own["why"][o.ref]["iv_ratio"] == pytest.approx(1.0, abs=0.02)

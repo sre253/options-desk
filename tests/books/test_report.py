@@ -130,3 +130,9 @@ def test_own_section_separates_marked_open_trades_from_realised_pnl():
     marked = text[text.index("### Open at replay end"):text.index("### Decisions")]
     assert "rc_fade:20261204:0" in realised and "rc_fade:20261204:1" not in realised
     assert "| rc_fade/10k | rc_fade:20261204:1 |" in marked and "-21.30" in marked
+
+
+def test_premium_note_states_governor_effects_of_no_carry():
+    from desk.books.report import PREMIUM_NOTE
+    assert "position_open" in PREMIUM_NOTE and "open-risk cap" in PREMIUM_NOTE
+    assert "daily-cap reserve" in PREMIUM_NOTE and "upper bounds" in PREMIUM_NOTE

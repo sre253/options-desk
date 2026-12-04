@@ -35,7 +35,9 @@ PREMIUM_NOTE = (
     "Known limitation: positions are not carried across days. The replay ends each day, so a "
     "1-7 DTE premium position still open at the day's end is reported marked, unrealised (at "
     "its last natural-price mark), and its later take profit, stop or day-before-expiry close "
-    "is not simulated.")
+    "is not simulated. Carried positions also don't count toward position_open, the open-risk "
+    "cap or the daily-cap reserve on later days, so premium's trade counts are upper bounds "
+    "(most of all on 1k) and its risk use is understated until positions carry across days.")
 
 
 def pairs(label: str) -> tuple:

@@ -304,6 +304,7 @@ none is fitted further on 2026 data, which is development data (section 7).
 - **R54 (2026-12-03):** `premium` trades XSP and SPY, width 2 on 10k and 1 on 1k. It is evaluated every 30 min from 10:00 to 15:00 ET.
 - **R55 (2026-12-03):** the paper runner re-runs today's replay to "now" every 60 s, rather than keeping a long-lived incremental engine.
 - **R56 (2026-12-03):** the pre-registered tuning variants listed in Tasks 7 and 8 of the milestone 2 plan (`docs/superpowers/plans/2026-12-04-books-milestone-2.md`): `rc_fade` (0.40, 2.0, 60), `rc_fade_tp30` (0.30, 2.0, 60), `rc_fade_hold` (0.40, 2.0, None), and `premium` (1.2), `premium_iv11` (1.1), each in 10k and 1k.
+- premium picks the farthest event-free expiry within 1–7 DTE (controller ruling 2026-12-03, before the freeze).
 
 ### 6.3 Products, sizing and schedules
 

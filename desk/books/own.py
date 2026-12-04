@@ -45,7 +45,7 @@ from desk.books.model import is_live
 from desk.books.recorder import INDEXES, STEP, settle_time, underlying_symbol
 from desk.books.schwab import occ_schwab, option_root
 from desk.books.sim import CLOSE, ET, Leg, Order, is_regular_hours
-from desk.books.vol import RISK_FREE, delta, implied_vol, year_fraction
+from desk.books.vol import RISK_FREE, delta, implied_vol, trading_year_fraction
 
 ENTRY_DEADLINE = timedelta(minutes=10)
 MIN_CREDIT = 0.10
@@ -148,10 +148,12 @@ class OwnBook(_Book):
             pending.clear()
             if is_regular_hours(now):
                 for u in self.products:
-                    if u in spots:
-                        plan = self.decide(u, now, spots[u], ctx)
-                        if plan is not None:
-                            pending[u] = (plan, now + CHAIN_WAIT)
+                    if u not in spots:
+                        self.no_spot(u, now, ctx)
+                        continue
+                    plan = self.decide(u, now, spots[u], ctx)
+                    if plan is not None:
+                        pending[u] = (plan, now + CHAIN_WAIT)
         for u in list(pending):
             plan, until = pending[u]
             if not is_regular_hours(now):
@@ -169,6 +171,9 @@ class OwnBook(_Book):
 
     def attempt(self, plan, now: datetime, ctx: BookCtx, final: bool) -> list[Order] | None:
         return self.propose(plan, now, ctx, final)
+
+    def no_spot(self, u: str, now: datetime, ctx: BookCtx) -> None:
+        """Called at second 0 when u's spot is not live (rc_fade: nothing to log)."""
 
     def _log_once(self, ctx: BookCtx, signal, now, key, accepted, reasons) -> None:
         logged = self._state(ctx)["logged"]
@@ -215,6 +220,11 @@ class OwnBook(_Book):
         limit = _floor_cent((cq[0] + cq[1]) / 2)
         if limit < MIN_CREDIT - EPS:
             return self._skip(signal, "credit_too_small", now, ctx)
+        if len(entry.spreads) > 1:      # an iron condor needs the floor on each side too
+            for i in range(0, len(legs), 2):
+                side = ctx.fresh_combo(legs[i:i + 2], now, credit=True)
+                if _floor_cent((side[0] + side[1]) / 2) < MIN_CREDIT - EPS:
+                    return self._skip(signal, "credit_too_small", now, ctx)
         width = max(abs(long - short) for _, short, long in entry.spreads)
         collateral = (width - limit) * 100      # an iron condor: only one side can lose
         max_loss = collateral + 2 * commission(root, 1, len(legs))
@@ -409,9 +419,8 @@ class PremiumBook(OwnBook):
 
     Evaluated at 10:00, 10:30 ... 15:00 ET (regular hours) on XSP and SPY:
     - expiry: the farthest recorded expiry (the next 5 session days, today included) with
-      1 <= (expiry - today).days <= 7;
-    - skip if a calendar event falls after now and at or before the expiry's settlement
-      (event_in_life);
+      1 <= (expiry - today).days <= 7 whose life has no calendar event (after now, at or
+      before its settlement); none: event_in_life (controller ruling I3);
     - side from trend_of(daily closes): bull -> bull put, bear -> bear call, none -> iron
       condor (both spreads in one 4-leg order: sell put, buy put, sell call, buy call);
     - ATM IV (mean of the ATM call's and put's IV, from their mids) >= iv_ratio x
@@ -419,7 +428,7 @@ class PremiumBook(OwnBook):
     - EM = expected_move (the ATM straddle mid) at that expiry; put short <= min(spot - EM,
       day low), call short >= max(spot + EM, day high); from the bound outward, the first
       strike with |delta| <= 0.20 from its own IV (no_eligible_strike); width 2 on 10k, 1 on
-      1k; credit (the combined mid for a condor) >= 0.10.
+      1k; credit >= 0.10 (a condor: combined and on each side).
     Exits: take profit at 50% of the credit, stop at 2x, close by 15:30 ET (close - 30 min on
     an early close) on the session before expiry; a condor on its combined cost to close.
     At most 1 new position per underlying per day.
@@ -429,6 +438,10 @@ class PremiumBook(OwnBook):
     :59 at which the ATM call and put and every strike read are live, with that second's spot
     and day range, so option prices and spot are matched in time. No live chain by :59:
     no_live_chain.
+
+    IV and delta use trading time (vol.trading_year_fraction, ruling I1), the clock of
+    realised_vol's sqrt(252), so the IV/RV ratio does not drift with weekday or time of day.
+    A slot whose spot is not live at second 0 logs no_spot.
 
     Assumption: SPY options are American; IV and delta use the same European Black-Scholes
     (vol.py) as XSP. Spot: $XSP last; SPY quote mid. Decisions are logged once per distinct
@@ -445,12 +458,32 @@ class PremiumBook(OwnBook):
         self.iv_ratio = iv_ratio
 
     @staticmethod
-    def expiry(today: date) -> date | None:
+    def expiries(today: date) -> list[date]:
+        """The recorded expiries (the next 5 session days, today included) with
+        1 <= (expiry - today).days <= 7, farthest first."""
         days = [today if is_session(today) else next_session(today)]
         while len(days) < RECORDED_EXPIRIES:
             days.append(next_session(days[-1]))
-        ok = [d for d in days if 1 <= (d - today).days <= 7]
-        return max(ok) if ok else None
+        return sorted((d for d in days if 1 <= (d - today).days <= 7), reverse=True)
+
+    @classmethod
+    def expiry(cls, today: date) -> date | None:
+        """The farthest recorded expiry within 1-7 DTE, events aside."""
+        ok = cls.expiries(today)
+        return ok[0] if ok else None
+
+    @staticmethod
+    def event_free(u: str, expiry: date, now: datetime, calendar) -> bool:
+        """No calendar event after now and at or before the expiry's settlement."""
+        settle = settle_time(u, expiry)
+        return not any(now < datetime.combine(e.day, e.time_et, ET) <= settle for e in calendar)
+
+    def no_spot(self, u: str, now: datetime, ctx: BookCtx) -> None:
+        """M5: a slot whose spot is not live at second 0 is logged, not silently skipped."""
+        et = now.astimezone(ET)
+        if et.time().replace(microsecond=0) in SLOTS and \
+                self._state(ctx)["entered"].get(u, 0) < self.MAX_ENTRIES:
+            self._skip(u, "no_spot", now, ctx)
 
     def time_exit(self, expiry: date, opened_at: datetime) -> datetime:
         """15:30 ET on the session before expiry (close - 30 min on an early close)."""
@@ -469,15 +502,16 @@ class PremiumBook(OwnBook):
         if rv is None or rv <= 0:
             self._skip(u, "no_realised_vol", now, ctx)
             return None
-        expiry = self.expiry(et.date())
-        if expiry is None:
+        candidates = self.expiries(et.date())
+        if not candidates:
             self._skip(u, "no_expiry", now, ctx)
             return None
-        settle = settle_time(u, expiry)
-        if any(now < datetime.combine(e.day, e.time_et, ET) <= settle
-               for e in ctx.shared.calendar):
+        # controller ruling I3 (2026-12-03): the farthest event-free expiry within 1-7 DTE
+        free = [d for d in candidates if self.event_free(u, d, now, ctx.shared.calendar)]
+        if not free:
             self._skip(u, "event_in_life", now, ctx)
             return None
+        expiry = free[0]
         return _Plan(u, u, expiry, trend_of(closes), rv)
 
     def attempt(self, plan: _Plan, now: datetime, ctx: BookCtx,
@@ -492,7 +526,7 @@ class PremiumBook(OwnBook):
         tr = self._state(ctx)["trackers"][u]
         root, _ = option_root(u, expiry)
         step = STEP[u]
-        tau = year_fraction(now, expiry, u)
+        tau = trading_year_fraction(now, expiry, u)
         if tau <= 0:
             return self._skip(plan.signal, "expired", now, ctx)
         atm = round(spot / step) * step
