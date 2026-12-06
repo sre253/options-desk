@@ -34,6 +34,11 @@ class Order:
     any_hours: bool = False     # R43: t1_follow orders may fill outside regular hours
 
 
+def settlement_time(day) -> datetime:
+    """A day's settlement time: its close (early close honoured) + 15 min."""
+    return datetime.combine(day, early_close(day) or CLOSE, ET) + timedelta(minutes=15)
+
+
 def combo_quote(legs: list[Leg], quotes: dict[str, Quote],
                 *, credit: bool | None = None) -> tuple[float, float] | None:
     """(bid, ask) of the combo; credit orientation unless the buys outweigh the sells."""

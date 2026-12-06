@@ -20,8 +20,9 @@ are marked, risk-counted and settle as any other, keep their book's exit rules a
 close (its deadline the position's own settlement), and a channel exit links to them (OpenRef);
 they make no new entry or fill rows. The day's e0 is the balance plus their previous P&L. One
 whose expiry is before the day settles at that expiry's recorded value (settled_late), else is
-dropped (expired_unsettled). Before 09:30, seconds with positions but no working order are
-stepped a minute at a time.
+dropped (expired_unsettled). Before 09:30 the clock skips to the seconds at which a book could
+act (_wake: a live quote on a working order's or position's leg, an order's own times, a pre-open
+mark minute), with results identical to ticking every second.
 """
 from __future__ import annotations
 
@@ -36,14 +37,17 @@ from desk.alerts_rc import (EntryAlert, OpenRef, _norm_symbol, link_exit, parse,
                             resolve_alert_expiry)
 from desk.books.account import DayRecord, EquityPoint, Position, SimAccount, parse_occ_schwab
 from desk.books.calendar import early_close, is_session, load_events
-from desk.books.followers import (AlertKey, BookCtx, DecisionRow, Shared, TradeRecord, _Meta,
-                                  _Trade, alert_key)
+from desk.books.followers import (LOOK_WAIT, MAX_AGE_S, TP_WAIT, AlertKey, BookCtx,
+                                  DecisionRow, Shared, TradeRecord, _Meta, _Trade, alert_key)
 from desk.books.governor import underlying
-from desk.books.model import Quote
-from desk.books.sim import CLOSE, ET, OPEN, Leg, combo_quote, try_fill
+from desk.books.model import Quote, is_live
+from desk.books.sim import CLOSE, ET, OPEN, Leg, combo_quote, settlement_time, try_fill
 
 log = logging.getLogger(__name__)
 CARRIED = "carried"     # _shared owner code of a carried position's key
+# before the open, skip to the seconds at which a book could act (_wake); False: every second
+# while any book has a working order or a position (the reference the tests compare against)
+PREOPEN_EVENT_DRIVEN = True
 
 __all__ = ["AlertKey", "BookResult", "ChannelEventRow", "DecisionRow", "ListQuoteSource",
            "QuoteSource", "ReplayInput", "SqliteQuoteSource", "TradeRecord", "load_replay_input",
@@ -72,6 +76,9 @@ class QuoteSource(Protocol):
     freshness). times(): observation start times in [start, end]."""
     def latest(self, symbols, now: datetime) -> dict[str, Quote]: ...
     def times(self, start: datetime, end: datetime) -> list[datetime]: ...
+    # optional (replay falls back to per-second ticks): the earliest first observation time
+    # strictly after `after` among `symbols`, or None
+    def next_seen(self, symbols, after: datetime) -> datetime | None: ...
 
 
 class ListQuoteSource:
@@ -82,10 +89,13 @@ class ListQuoteSource:
         for q in quotes:
             by.setdefault(q.symbol, []).append(q)
         self._q = {s: sorted(v, key=lambda q: (q.first_seen, q.ts)) for s, v in by.items()}
-        self._ts = {s: [q.first_seen for q in v] for s, v in self._q.items()}
+        # UTC index: aware compares in one tz are the fast path of the bisects
+        self._ts = {s: [q.first_seen.astimezone(timezone.utc) for q in v]
+                    for s, v in self._q.items()}
 
     def latest(self, symbols, now: datetime) -> dict[str, Quote]:
         out = {}
+        now = now.astimezone(timezone.utc)      # one tz for the bisect's compares
         for s in symbols:
             ts = self._ts.get(s)
             if not ts:
@@ -95,8 +105,22 @@ class ListQuoteSource:
                 out[s] = self._q[s][i - 1]
         return out
 
+    def next_seen(self, symbols, after: datetime) -> datetime | None:
+        return _next_seen(self._ts, symbols, after)
+
     def times(self, start: datetime, end: datetime) -> list[datetime]:
         return sorted({t for ts in self._ts.values() for t in ts if start <= t <= end})
+
+
+def _next_seen(index: dict, symbols, after: datetime) -> datetime | None:
+    after = after.astimezone(timezone.utc)
+    got = []
+    for s in symbols:
+        ts = index.get(s) or ()
+        i = bisect_right(ts, after)
+        if i < len(ts):
+            got.append(ts[i])
+    return min(got, default=None)
 
 
 def _is_option(symbol: str) -> bool:
@@ -151,6 +175,7 @@ class SqliteQuoteSource:
 
     def latest(self, symbols, now: datetime) -> dict[str, Quote]:
         out = {}
+        now = now.astimezone(timezone.utc)      # one tz for the bisect's compares
         for s in symbols:
             if s not in self._q:
                 self._load(s)
@@ -159,6 +184,12 @@ class SqliteQuoteSource:
             if i:
                 out[s] = self._q[s][i - 1]
         return out
+
+    def next_seen(self, symbols, after: datetime) -> datetime | None:
+        for s in symbols:
+            if s not in self._q:
+                self._load(s)
+        return _next_seen(self._ts, symbols, after)
 
     def times(self, start: datetime, end: datetime) -> list[datetime]:
         """Observation start times in [start, end] of every symbol (one SQL query; loads
@@ -204,10 +235,6 @@ class BookResult:
     open_qty: dict = field(default_factory=dict)    # AlertKey -> contracts of each open trade
     entries: dict = field(default_factory=dict)     # own books: key -> the accepted entry (own.py)
     carry: list = field(default_factory=list)       # X4: rows of the positions open at the end
-
-
-def settlement_time(day: date) -> datetime:
-    return datetime.combine(day, early_close(day) or CLOSE, ET) + timedelta(minutes=15)
 
 
 def close_time(day: date) -> datetime:
@@ -467,14 +494,16 @@ def _position(r: dict) -> Position:
 
 def _carried_refs(rows_by_account: dict) -> list[OpenRef]:
     """One OpenRef per carried two-leg spread (any account), unless a channel exit already
-    linked it."""
-    rows, exited = {}, set()
+    linked it for every account holding it (channel_exited on each holder's row)."""
+    rows, held, exited = {}, {}, {}
     for acct in sorted(rows_by_account):
         for r in rows_by_account[acct]:
+            held[r["key"]] = held.get(r["key"], 0) + 1
             if r.get("book", {}).get("channel_exited"):
-                exited.add(r["key"])
+                exited[r["key"]] = exited.get(r["key"], 0) + 1
             if len(r["legs"]) == 2:
                 rows.setdefault(r["key"], r)
+    exited = {k for k, n in exited.items() if n == held[k]}
     refs = []
     for key, r in sorted(rows.items(), key=lambda kv: (kv[1]["opened_at"], kv[0])):
         if key in exited:
@@ -570,14 +599,15 @@ def run_replay(inp: ReplayInput, books: list,
             carry_at = None
         # held R42 alerts are decided at 09:45, so they never need a pre-open tick; a pending
         # deferred (screenshot-linked) exit does, so overdue exits keep their time order
-        if now < open_ and not any(ctx.account.working or ctx.deferred for _, ctx in runs):
+        busy = any(ctx.account.working or ctx.account.positions for _, ctx in runs)
+        if now < open_ and not any(ctx.deferred for _, ctx in runs) \
+                and (PREOPEN_EVENT_DRIVEN or not busy):
             nxt = events[i].read_at.astimezone(ET).replace(microsecond=0) if i < len(events) \
                 else open_
             if carry_at is not None:
                 nxt = min(nxt, carry_at)
-            if any(ctx.account.positions for _, ctx in runs):
-                # positions alone: a minute at a time (their pre-open marks), else every second
-                nxt = min(nxt, now.replace(second=0, microsecond=0) + timedelta(minutes=1))
+            if busy:        # only the seconds at which a book could act (see _wake)
+                nxt = min(nxt, _wake(runs, now, inp.quotes))
             if nxt > now:
                 now = min(nxt, open_)
                 continue
@@ -604,6 +634,54 @@ def run_replay(inp: ReplayInput, books: list,
             if ctx.account.name in carried:
                 _restore(ctx, carried[ctx.account.name], stop, inp.day, inp.past_settlements)
     return {ctx.account.name: _result(ctx, inp.day) for _, ctx in runs}
+
+
+def _ceil_s(t: datetime) -> datetime:
+    t = t.astimezone(ET)
+    return t.replace(microsecond=0) + (timedelta(seconds=1) if t.microsecond else timedelta(0))
+
+
+def _wake(runs, now: datetime, quotes) -> datetime:
+    """Before the open: the first whole second >= now at which a book with working orders or
+    positions could act, so the seconds between are skipped with results identical to ticking
+    each one. Every book action there needs either a live quote on a leg of a working order or
+    position (fills, the follow look and recheck, exits, reprices) or a time of its own (an
+    order's deadline and the look's give-up time, the R43 window, a take profit's 60 s, the
+    recheck's end, a held decision) or a whole minute (pre-open marks of the positions). So:
+    now while any such leg's quote is live; else the earliest of the next observation of such a
+    leg, those times (each also + 1 s, for the "after the deadline" checks) and the next
+    minute."""
+    syms: set = set()
+    times = []
+    marks = False
+    for _, ctx in runs:
+        for w in ctx.account.working.values():
+            o = w.order
+            syms.update(l.symbol for l in o.legs)
+            m = ctx.meta[o.id]
+            times += [o.created_at + timedelta(seconds=2), o.created_at + TP_WAIT, o.deadline,
+                      o.deadline + LOOK_WAIT]
+            times += [t for t in (m.recheck_until, m.fallback) if t is not None]
+        for p in ctx.account.positions.values():
+            syms.update(l.symbol for l in p.legs)
+            marks = True
+        times += [d for _, _, d in ctx.held.values()]
+    if syms:
+        syms = sorted(syms)
+        latest = quotes.latest(syms, now)
+        if any(is_live(latest.get(s), now, MAX_AGE_S) for s in syms):
+            return now
+        nxt_seen = getattr(quotes, "next_seen", None)
+        if nxt_seen is None:
+            return now          # a source without next_seen: every second
+        t = nxt_seen(syms, now)
+        if t is not None:
+            times.append(t)
+    if marks:
+        times.append(now.replace(second=0, microsecond=0) + timedelta(minutes=1))
+    cands = [c for t in times for c in (_ceil_s(t), _ceil_s(t) + timedelta(seconds=1))
+             if c >= now]
+    return min(cands, default=now + timedelta(days=366))
 
 
 # --- loading (the only I/O) ---------------------------------------------------------------

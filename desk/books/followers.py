@@ -31,7 +31,8 @@ from desk.books.governor import Proposal, check_entry, event_exit_due, underlyin
 from desk.books.model import is_live
 from desk.books.schwab import SUPPORTED_UNDERLYINGS, index_symbol, occ_schwab, option_root
 from desk.books.sim import (CLOSE, ET, Leg, Order, combo_quote, entry_deadline,
-                            executable_debit, held_until, is_regular_hours, legs_live)
+                            executable_debit, held_until, is_regular_hours, legs_live,
+                            settlement_time)
 
 AlertKey = str
 
@@ -262,11 +263,6 @@ class BookCtx:
 def _material(a: EntryAlert) -> tuple:
     """What an edit must change to be a new decision: contract, strikes, credit, expiry."""
     return (a.underlying, a.right, a.short, a.long, a.credit, a.expiry_rule)
-
-
-def settlement_of(day: date) -> datetime:
-    """A day's settlement time: its close (early close honoured) + 15 min."""
-    return datetime.combine(day, early_close(day) or CLOSE, ET) + timedelta(minutes=15)
 
 
 def close_legs(legs: list[Leg]) -> list[Leg]:
@@ -594,10 +590,10 @@ class FollowBook(_Book):
     Exit: a channel exit closes at the market (an urgent close, repriced every URGENT_REPRICE,
     reason channel_exit) when (entry - natural debit) x 100 x qty > EXIT_MARKET_PROFIT; else a
     debit limit at entry - EXIT_LIMIT_EDGE (reason channel_exit_limit), never repriced, filling
-    at that limit when the combo midpoint reaches it, working to the position's settlement (carried across days with it; cancelled there). Placed
-    without a fresh quote, the limit is re-checked each tick for EXIT_RECHECK and replaced by a
-    market close at the first fresh quote worth more than EXIT_MARKET_PROFIT (the recheck does
-    not carry to the next day)."""
+    at that limit when the combo midpoint reaches it, working to the position's settlement
+    (carried across days with it; cancelled there). Placed without a fresh quote, the limit is
+    re-checked each tick for EXIT_RECHECK and replaced by a market close at the first fresh
+    quote worth more than EXIT_MARKET_PROFIT (the recheck does not carry to the next day)."""
     NAME = "t1_follow"
     ANY_HOURS = True        # R43: fills as and when the alerts appear, pre and after market too
     WAIT_THEN_LOOK = True
@@ -639,7 +635,7 @@ class FollowBook(_Book):
             return self._market_exit(key, cq[1], now, ctx)
         limit = _floor_cent(pos.entry_credit - EXIT_LIMIT_EDGE)
         # works until filled or the position settles (carried across days until then, X4)
-        order = ctx.new_order(key, legs, limit, False, now, settlement_of(pos.expiry), "close",
+        order = ctx.new_order(key, legs, limit, False, now, settlement_time(pos.expiry), "close",
                               self.ANY_HOURS)
         meta = _Meta(key, "channel_exit_limit", now,
                      recheck_until=now + EXIT_RECHECK if cq is None else None)

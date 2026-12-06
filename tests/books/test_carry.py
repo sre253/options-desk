@@ -376,3 +376,89 @@ def test_store_carry_upserts_per_day_and_account():
     s.put_carry(FRI, "a/1k", [{"key": "k2", "x": 5}])
     assert s.carry(FRI) == {"a/1k": [{"key": "k2", "x": 5}], "b/1k": [{"key": "k1", "x": 3}]}
     assert s.carry(MON) == {}
+
+
+# --- fix round 1: event-driven pre-open clock, per-account exit links, restored urgent close ----
+SUN = date(2026, 12, 6)
+
+
+def _weekend(monkeypatch, event_driven):
+    """Friday: follow and disciplined enter for Monday; the follow exit limit 7.20 works at the
+    close (the disciplined book's Friday has no exit). Friday 16:05 an after-close message
+    and 20:00 an after-close entry for Monday (no quotes: its second window opens Monday).
+    Sunday's overnight session: 20:30 mid 7.35 (no fill), 21:00:07 mid 7.10 (the limit
+    fills), 22:00:03 the disciplined stop (an urgent close that fills only at Monday's open)."""
+    import desk.books.replay as R
+    monkeypatch.setattr(R, "PREOPEN_EVENT_DRIVEN", event_driven)
+    books = lambda: [follow(), disc()]      # noqa: E731
+    fri = friday([follow()], FRI_ENTRY_Q + mon_spread(at(11, 0), at(16, 0), 7.20, 7.25),
+                 [ev(2, EXIT, at(11, 0))])
+    fri.update(friday([disc()]))        # the disciplined position, no Friday exit
+    quotes = (mon_spread(mon(20, 30, day=SUN), mon(20, 30, 20, day=SUN), 7.30, 7.40)
+              + mon_spread(mon(21, 0, 7, day=SUN), mon(21, 0, 30, day=SUN), 7.05, 7.15)
+              + mon_spread(mon(22, 0, 3, day=SUN), mon(22, 0, 9, day=SUN), 14.50, 14.70)
+              + mon_spread(mon(9, 30), mon(9, 31), 14.50, 14.70))
+    events = [ev(8, "market recap, no trade", at(16, 5)), ev(9, ENTRY_12_7, at(20, 0))]
+    n = [0]
+    real = R._fill_step
+
+    def counting(ctx, now):
+        n[0] += 1
+        real(ctx, now)
+    monkeypatch.setattr(R, "_fill_step", counting)
+    _, res = later(MON, books(), carried_of(fri), events, quotes)
+    return res, n[0]
+
+
+def test_preopen_clock_skips_idle_seconds_with_results_identical_to_every_second(monkeypatch):
+    fast, ticks = _weekend(monkeypatch, True)
+    slow, every = _weekend(monkeypatch, False)
+    assert fast == slow
+    f = fast["t1_follow/unlimited"]
+    [t] = [t for t in f.trades if t.key == KEY]
+    assert (t.reason, t.exit, t.closed_at) == ("channel_exit_limit", 7.20, mon(21, 0, 7, day=SUN))
+    assert ("T1:9:9:0", ("entry_second_window",)) in codes(f)
+    [d] = fast["t1_disciplined/10k"].trades
+    assert (d.reason, d.closed_at) == ("stop", mon(9, 30))
+    assert every > 200_000 and ticks < every // 10
+
+
+def test_an_exit_flag_of_one_account_keeps_the_link_for_another():
+    fri = friday([follow(), FollowBook("10k")])
+    carried = carried_of(fri)
+    carried["t1_follow/unlimited"][0]["book"]["channel_exited"] = True
+    exit_q = mon_spread(mon(11, 0), mon(11, 1), 6.10, 6.20)
+    _, res = later(MON, [follow(), FollowBook("10k")], carried, [ev(2, EXIT, mon(11, 0))], exit_q)
+    [t] = res["t1_follow/10k"].trades
+    assert (t.reason, t.closed_at) == ("channel_exit", mon(11, 0, 2))
+    # every holder flagged: no link
+    carried["t1_follow/10k"][0]["book"]["channel_exited"] = True
+    _, res = later(MON, [follow(), FollowBook("10k")], carried, [ev(2, EXIT, mon(11, 0))], exit_q)
+    assert res["t1_follow/10k"].trades[0].closed_at is None
+    assert ("T1:2:2:0", ("exit_unlinked",)) in codes(res["t1_follow/10k"])
+
+
+def test_restored_disciplined_urgent_close_works_to_the_expiry_settlement():
+    # the stop at 15:59:59 Friday cannot fill after 16:00: its urgent close is carried
+    fri = friday([disc()], FRI_ENTRY_Q + mon_spread(at(15, 59, 59), at(16, 0), 14.50, 14.70))
+    [row] = fri["t1_disciplined/10k"].carry
+    assert row["close"]["reason"] == "stop"
+    assert row["close"]["deadline"] == settlement_time(FRI).astimezone(timezone.utc).isoformat()
+    _, res = later(MON, [disc()], carried_of(fri),
+                   quotes=mon_spread(mon(10, 0), mon(10, 1), 14.50, 14.70))
+    [t] = res["t1_disciplined/10k"].trades
+    # filled Monday: the restored order works to Monday's settlement, not Friday's
+    assert (t.reason, t.closed_at, t.exit) == ("stop", mon(10, 0), 14.70)
+
+
+def test_next_seen_is_the_first_observation_after_a_time_on_both_sources():
+    from desk.books.replay import SqliteQuoteSource
+    q = mon_spread(mon(9, 0), mon(9, 0, 2), 7.0, 7.1) + mon_spread(mon(9, 5), mon(9, 5), 7.0, 7.1)
+    syms = sorted({x.symbol for x in q})
+    store = BooksStore(":memory:")
+    store.add_quotes(q, "schwab")
+    for src in (ListQuoteSource(q), SqliteQuoteSource(store.conn, mon(8, 0), mon(16, 15))):
+        assert src.next_seen(syms, mon(8, 0)) == mon(9, 0)
+        assert src.next_seen(syms, mon(9, 0, 2)) == mon(9, 5)
+        assert src.next_seen(syms, mon(9, 5)) is None
+        assert src.next_seen(["nope"], mon(8, 0)) is None
