@@ -79,7 +79,7 @@ def desk(tmp_path):
     cs.save_event(T1, 1, "new", t, ENTRY, read_at=t.isoformat())
     cs.conn.close()
     store = BooksStore(cfg.BOOKS_DB_PATH)
-    store.add_quotes(spread(7410, 7430, at(10, 0), at(10, 2), 7.20, 7.40), "schwab")
+    store.add_quotes(spread(7410, 7430, at(10, 0), at(10, 2), 7.30, 7.40), "schwab")
     store.add_quotes(xsp_path(UP_TURN) + chain(DAY, OPEN, CLOSE), "schwab")
     store.add_daily_bars("$XSP", BARS)
     store.add_settlement("SPX", DAY, 7401.0, "pm")
@@ -101,7 +101,7 @@ def test_two_runs_with_unchanged_data_send_no_duplicates(desk):
     assert go(cfg, store, tg, at(10, 31)) == 0
     text = "\n".join(tg.sent)
     # follower fill: one short line (only the listed t1_follow/10k)
-    assert "[t1_follow/10k] filled SPX 7410/7430C @7.20 (alert 7.30) 10:00 ET" in tg.sent
+    assert "[t1_follow/10k] filled SPX 7410/7430C at 7.30 (posted 7.30) 10:00 ET" in tg.sent
     assert "[t1_follow/unlimited]" not in text and "[t1_follow/1k]" not in text
     # rc_fade/1k's entry decision in the 6.7 format, with a Why line
     [entry] = [m for m in tg.sent if m.startswith("[rc_fade/1k] PAPER live-sized")]
@@ -171,9 +171,10 @@ def test_a_failed_send_is_retried_and_not_marked(desk):
 def test_a_permanent_refusal_is_marked_failed_and_does_not_block(desk, caplog):
     cfg, store = desk
     tg = FakeTelegram()
-    tg.refuse = {"[t1_follow/10k] filled SPX 7410/7430C @7.20 (alert 7.30) 10:00 ET"}
+    tg.refuse = {"[t1_follow/10k] filled SPX 7410/7430C at 7.30 (posted 7.30) 10:00 ET"}
     n = go(cfg, store, tg, at(10, 30))
-    assert n > 0 and not any(m.startswith("[t1_follow/10k]") for m in tg.sent)
+    assert n > 0 and not any(m.startswith("[t1_follow/10k] filled") for m in tg.sent)
+    assert "[t1_follow/10k] entry SPX 7410/7430C working at 7.30 10:00 ET" in tg.sent
     failed = store.conn.execute("select key from alerts_sent where status='failed'").fetchall()
     assert len(failed) == 1 and "|t1_follow/10k|" in failed[0][0]
     assert "refused a message permanently" in caplog.text
@@ -339,11 +340,11 @@ def test_cap_sends_the_oldest_first_and_carries_the_overflow(tmp_path, monkeypat
     holder["sections"] = [("t1", [], {"t1_follow/10k": _result("t1_follow/10k", trades),
                                       "t1_follow/1k": _result("t1_follow/1k", trades)}, None)]
     assert go(cfg, store, tg, at(10, 30)) == live.MAX_PER_RUN
-    assert tg.sent == [f"[t1_follow/10k] filled SPX {7000 + i}/{7020 + i}C @5.00 10:00 ET"
+    assert tg.sent == [f"[t1_follow/10k] filled SPX {7000 + i}/{7020 + i}C at 5.00 10:00 ET"
                        for i in range(live.MAX_PER_RUN)]
     assert go(cfg, store, tg, at(10, 31)) == 25 - live.MAX_PER_RUN
     assert tg.sent[live.MAX_PER_RUN:] == [
-        f"[t1_follow/10k] filled SPX {7000 + i}/{7020 + i}C @5.00 10:00 ET"
+        f"[t1_follow/10k] filled SPX {7000 + i}/{7020 + i}C at 5.00 10:00 ET"
         for i in range(live.MAX_PER_RUN, 25)]
     assert go(cfg, store, tg, at(10, 32)) == 0
 
@@ -489,7 +490,7 @@ def test_two_permanent_refusals_in_a_row_are_a_channel_fault(desk, caplog):
 def test_an_isolated_permanent_refusal_is_still_marked_failed(desk):
     cfg, store = desk
     tg = FakeTelegram()
-    tg.refuse = {"[t1_follow/10k] filled SPX 7410/7430C @7.20 (alert 7.30) 10:00 ET"}
+    tg.refuse = {"[t1_follow/10k] filled SPX 7410/7430C at 7.30 (posted 7.30) 10:00 ET"}
     assert go(cfg, store, tg, at(10, 30)) > 0
     assert len(store.sent_keys("2026-12-04|", statuses=("failed",))) == 1
 
@@ -510,7 +511,7 @@ def test_a_fault_during_the_final_step_leaves_the_scorecard_undelivered(desk, ca
 def test_a_failed_outbox_row_means_the_scorecard_was_not_delivered(desk, caplog):
     cfg, store = desk
     tg = FakeTelegram()
-    tg.refuse = {"[t1_follow/10k] settled SPX 7410/7430C @0.00 16:15 ET, net P&L +$717.50"}
+    tg.refuse = {"[t1_follow/10k] settled SPX 7410/7430C @0.00 16:15 ET, net P&L +$727.50"}
     go(cfg, store, tg, at(16, 10))
     go(cfg, store, tg, at(16, 20))
     assert any(m.startswith("options-desk books scorecard") for m in tg.sent)
@@ -578,7 +579,7 @@ def overnight_desk(tmp_path, read=at(21, 35, day=THU)):
     cs.save_event(T1, 1, "new", t, ENTRY, read_at=t.isoformat())
     cs.conn.close()
     store = BooksStore(cfg.BOOKS_DB_PATH)
-    store.add_quotes(spread(7410, 7430, read, read + timedelta(minutes=10), 7.20, 7.40), "schwab")
+    store.add_quotes(spread(7410, 7430, read, read + timedelta(minutes=10), 7.30, 7.40), "schwab")
     return cfg, store
 
 
@@ -587,10 +588,12 @@ def test_an_overnight_entry_is_sent_at_that_run_and_not_again_at_the_open(tmp_pa
     tg = FakeTelegram()
     with caplog.at_level(logging.INFO):
         n = go(cfg, store, tg, at(21, 40, day=THU))
-    assert n >= 1 and "[t1_follow/10k] filled SPX 7410/7430C @7.20 (alert 7.30) 12/03 21:35 ET" \
+    assert n >= 1 and "[t1_follow/10k] filled SPX 7410/7430C at 7.30 (posted 7.30) 12/03 21:35 ET" \
         in "\n".join(tg.sent)
     keys = store.sent_keys("2026-12-04|")
-    assert len(keys) == 1 and n == 2        # Thursday's scorecard, then Friday's overnight fill
+    # Thursday's scorecard, then Friday's overnight entry decision and its fill
+    assert len(keys) == 2 and n == 3
+    assert "[t1_follow/10k] entry SPX 7410/7430C working at 7.30 12/03 21:35 ET" in tg.sent
     assert any("overnight=True day=2026-12-04" in r.getMessage() for r in caplog.records)
     sent = list(tg.sent)
     assert go(cfg, store, tg, at(21, 41, day=THU)) == 0
@@ -817,7 +820,7 @@ def test_own_set_routes_own_books_to_the_own_chat(desk):
     assert n == len(tg.sent) + len(own.sent)
     assert own.sent and all(is_own_msg(m) for m in own.sent)
     assert tg.sent and not any(is_own_msg(m) for m in tg.sent)
-    assert "[t1_follow/10k] filled SPX 7410/7430C @7.20 (alert 7.30) 10:00 ET" in tg.sent
+    assert "[t1_follow/10k] filled SPX 7410/7430C at 7.30 (posted 7.30) 10:00 ET" in tg.sent
     assert any(m.startswith("[rc_fade/1k] filled XSP 742/743C") for m in own.sent)
     assert go2(cfg, store, tg, own, at(10, 31)) == 0        # nothing re-sent
 
@@ -985,3 +988,85 @@ def test_i3_own_rows_stay_addressed_to_own_when_routing_is_turned_off(desk, capl
     assert store.was_sent("2026-12-04|scorecard") and not store.was_sent("2026-12-04|own|scorecard")
     msgs = [r.getMessage() for r in caplog.records if "not delivered" in r.getMessage()]
     assert len(msgs) == 1 and msgs[0].endswith("(own chat)")
+
+
+# --- follow books: working entries, skips, edits and the two exit paths (ruling 2026-12-06) ----
+def _follow_msgs(events, quotes, settlements=None):
+    from desk.books.followers import FollowBook
+    from tests.books.test_followers import run as replay_run
+    res = replay_run(events, quotes, [FollowBook("10k")], settlements)
+    sections = [("t1", [], res, True)]
+    return live.pending_messages(DAY, sections, set(), {"t1_follow/10k"}), sections
+
+
+def _fev(eid, text, t, kind="new", msg=None):
+    from tests.books.test_followers import ev
+    return ev(eid, text, t, kind, msg)
+
+
+def test_follow_entry_working_then_filled_at_the_posted_credit():
+    msgs, sections = _follow_msgs([_fev(1, ENTRY, at(10, 0))],
+                                  spread(7410, 7430, at(10, 0), at(10, 1), 7.30, 7.40))
+    assert [t for _, t in msgs] == [
+        "[t1_follow/10k] entry SPX 7410/7430C working at 7.30 10:00 ET",
+        "[t1_follow/10k] filled SPX 7410/7430C at 7.30 (posted 7.30) 10:00 ET"]
+    keys = [k for k, _ in msgs]
+    assert keys[0].startswith("2026-12-04|t1_follow/10k|T1:1:1:0|decision|")
+    assert keys[1].startswith("2026-12-04|t1_follow/10k|T1:1:1:0|fill|")
+    assert not any("collect" in k or "Sell" in k for k in keys)     # no channel text in keys
+    # already sent: nothing again
+    assert live.pending_messages(DAY, sections, set(keys), {"t1_follow/10k"}) == []
+
+
+def test_follow_skip_and_market_fill_after_the_wait_messages():
+    ran, _ = _follow_msgs([_fev(1, ENTRY, at(10, 0))],
+                          spread(7410, 7430, at(10, 0), at(10, 6), 7.00, 7.40))
+    assert ran[-1][1] == ("[t1_follow/10k] skipped SPX 7410/7430C: market 7.00 vs posted 7.30 "
+                          "after the 5-min wait 10:05 ET")
+    assert "|T1:1:1:0|skipped|" in ran[-1][0]
+    took, _ = _follow_msgs([_fev(1, ENTRY, at(10, 0))],
+                           spread(7410, 7430, at(10, 0), at(10, 6), 7.10, 7.40))
+    assert took[-1][1] == ("[t1_follow/10k] filled SPX 7410/7430C at 7.10 (posted 7.30) at the "
+                           "market after the 5-min wait 10:05 ET")
+
+
+def test_follow_edit_replacing_a_working_entry_message():
+    from tests.books.test_followers import mon_spread
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 0, 20), 7.00, 7.20)
+              + mon_spread(at(10, 0, 10), at(10, 1), 7.30, 7.40))
+    events = [_fev(1, ENTRY.replace("today", "12/4"), at(10, 0), msg=7),
+              _fev(2, ENTRY.replace("today", "12/7"), at(10, 0, 10), kind="edit", msg=7)]
+    msgs, _ = _follow_msgs(events, quotes)
+    texts = [t for _, t in msgs]
+    assert texts[1] == ("[t1_follow/10k] working entry SPX 7410/7430C cancelled: the alert was "
+                        "edited, replaced 10:00 ET")
+    assert texts[2] == "[t1_follow/10k] entry SPX 7410/7430C working at 7.30 10:00 ET"
+    assert "|T1:7:1:0|replaced|" in msgs[1][0] and "|T1:7:2:0|decision|" in msgs[2][0]
+
+
+def test_follow_exit_messages_market_and_limit():
+    entry_q = spread(7410, 7430, at(10, 0), at(10, 1), 7.30, 7.40)
+    close = [_fev(1, ENTRY, at(10, 0)), _fev(2, "Close 7410/7430 bear calls", at(11, 0))]
+    mkt, _ = _follow_msgs(close, entry_q + spread(7410, 7430, at(11, 0), at(11, 1), 7.10, 7.15))
+    texts = [t for _, t in mkt]
+    assert "[t1_follow/10k] exit at market SPX 7410/7430C (natural 7.15) 11:00 ET" in texts
+    assert any(t.startswith("[t1_follow/10k] channel exit SPX 7410/7430C @7.15 11:00 ET")
+               for t in texts)
+    lim, _ = _follow_msgs(close, entry_q + spread(7410, 7430, at(11, 0), at(11, 1), 7.20, 7.25))
+    assert "[t1_follow/10k] exit limit 7.20 working SPX 7410/7430C 11:00 ET" in [t for _, t in lim]
+    assert "|T1:1:1:0|exit_limit|" in [k for k, t in lim if "exit limit" in t][0]
+    # blind at 11:00, +$30 at 11:00:20: the limit, then the market close, neither a correction
+    both, _ = _follow_msgs(close, entry_q + spread(7410, 7430, at(11, 0, 20), at(11, 1), 6.95, 7.00))
+    texts = [t for _, t in both]
+    assert "[t1_follow/10k] exit limit 7.20 working SPX 7410/7430C 11:00 ET" in texts
+    assert "[t1_follow/10k] exit at market SPX 7410/7430C (natural 7.00) 11:00 ET" in texts
+    assert not any("correction" in t for t in texts)
+
+
+def test_follow_exit_limit_fill_message():
+    entry_q = spread(7410, 7430, at(10, 0), at(10, 1), 7.30, 7.40)
+    close = [_fev(1, ENTRY, at(10, 0)), _fev(2, "Close 7410/7430 bear calls", at(11, 0))]
+    msgs, _ = _follow_msgs(close, entry_q + spread(7410, 7430, at(11, 0), at(11, 5), 7.20, 7.25)
+                           + spread(7410, 7430, at(11, 5, 1), at(11, 6), 7.10, 7.20))
+    assert any(t.startswith("[t1_follow/10k] channel exit (limit) SPX 7410/7430C @7.20 11:05 ET")
+               for _, t in msgs)

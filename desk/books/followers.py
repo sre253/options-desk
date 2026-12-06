@@ -4,6 +4,16 @@ rc_disciplined for RC). Pure logic, no I/O, no wall clock.
 A book sees only its own account (through a BookCtx) and the shared read-only replay inputs.
 Position refs are AlertKeys: "{channel}:{message_id}:{event_id}:{n}", n = the entry's index
 among the entries of its message.
+
+Follow books (owner ruling 2026-12-06, replacing R50's market entry): an entry with a credit is a
+credit limit at exactly the alert's credit, working FOLLOW_ENTRY_WAIT (5 min) from the decision
+and filling when the natural credit (combo bid) reaches it. Unfilled, the book looks at the
+market once (the first leg-complete live quote at or after the deadline, within LOOK_WAIT): a
+natural credit within TAKE_TOLERANCE of the posted credit fills there
+(filled_at_market_after_wait), else the entry is skipped (entry_price_ran). A channel exit closes
+at the market when that is worth more than EXIT_MARKET_PROFIT dollars, else it works a debit
+limit at entry - EXIT_LIMIT_EDGE until filled or settled. A material edit of a still-working
+entry (any channel book) cancels it and enters the edited alert afresh (edit_replaced_working).
 """
 from __future__ import annotations
 
@@ -30,10 +40,15 @@ TP_FRACTION = 0.60
 STOP_MULTIPLE = 2.0
 TP_WAIT = timedelta(seconds=60)
 URGENT_REPRICE = timedelta(seconds=10)
-FOLLOW_STEP = 0.05
-FOLLOW_REPRICE = timedelta(seconds=60)
-FOLLOW_EXIT_DEADLINE = timedelta(minutes=15)
+FOLLOW_STEP = 0.05                      # the own books' take-profit step (own.py)
+FOLLOW_REPRICE = timedelta(seconds=60)  # the own books' take-profit reprice interval (own.py)
 ENTRY_WINDOW = timedelta(minutes=10)
+FOLLOW_ENTRY_WAIT = timedelta(minutes=5)    # a follow entry's limit works this long
+TAKE_TOLERANCE = 0.25           # after the wait: fill at the market if within this of posted
+LOOK_WAIT = timedelta(seconds=60)   # the after-wait look gives up without a live quote by then
+EXIT_MARKET_PROFIT = 10.0       # $: a follow channel exit closes at the market above this
+EXIT_LIMIT_EDGE = 0.10          # else a debit limit at entry - this (+$10 per contract)
+EXIT_RECHECK = timedelta(seconds=60)    # no fresh quote at the exit: re-check this long
 ETFS = {"SPY", "QQQ", "IWM"}
 
 
@@ -61,6 +76,13 @@ class DecisionRow:
     key: AlertKey
     accepted: bool
     reasons: tuple[str, ...]
+    # price: an entry's limit (None: priced at the mid when live), the natural price of
+    # filled_at_market_after_wait / entry_price_ran / exit_at_market, or an exit limit;
+    # posted: what that price is measured against (the alert's credit, the mid at placement or
+    # the entry credit). legs: (symbol, side, qty) of the opening order, for the live messages.
+    price: float | None = None
+    posted: float | None = None
+    legs: tuple = ()
 
 
 @dataclass
@@ -86,9 +108,12 @@ class _Meta:
     priced_at: datetime
     mid_pending: bool = False
     window: int = 0             # R43 follower entry received out of hours: 1 receipt, 2 open
-    fallback: datetime | None = None    # window-2 deadline (next regular open + 10 min)
-    market: bool = False        # R50: unpriced until the first leg-complete live quote, then its bid
+    fallback: datetime | None = None    # window-2 deadline (next regular open + 5 min)
     alert_price: float | None = None
+    natural: bool = False       # fills on the natural price (f = 0), not the mid
+    look: bool = False          # follow entry: at the deadline, one look at the market
+    ref: float | None = None    # follow entry: the posted credit, or the mid at placement
+    recheck_until: datetime | None = None   # follow exit limit placed without a fresh quote
 
 
 @dataclass(frozen=True)
@@ -187,9 +212,10 @@ class BookCtx:
         return cq
 
     def fits_at(self, order: Order, price: float) -> bool:
-        """Ruling (Task 5 fix I-2): an R50 entry about to fill at `price` must fit the cash at
-        that price: collateral (width - price) x 100 plus its open fees, against the available
-        cash excluding the order's own reservation (cancel it first). No balance: always."""
+        """Ruling (Task 5 fix I-2): a follow entry about to fill at a market price `price` (after
+        its wait) must fit the cash at that price: collateral (width - price) x 100 plus its
+        open fees, against the available cash excluding the order's own reservation (cancel it
+        first). No balance: always."""
         cash = self.account.available_cash()
         if cash is None:
             return True
@@ -236,14 +262,15 @@ def close_legs(legs: list[Leg]) -> list[Leg]:
     return [Leg(l.symbol, "buy" if l.side == "sell" else "sell", l.qty) for l in legs]
 
 
-def urgent_close(key: AlertKey, reason: str, now: datetime, ctx: BookCtx) -> list[Order]:
+def urgent_close(key: AlertKey, reason: str, now: datetime, ctx: BookCtx,
+                 any_hours: bool = False) -> list[Order]:
     """An urgent close (stop, time, event, channel exit) at the natural debit, working until
     the settlement time; [] without fresh quotes on every leg (the caller retries)."""
     legs = close_legs(ctx.account.positions[key].legs)
     cq = ctx.fresh_combo(legs, now, credit=False)
     if cq is None:
         return []
-    order = ctx.new_order(key, legs, cq[1], False, now, ctx.shared.settle_at, "close")
+    order = ctx.new_order(key, legs, cq[1], False, now, ctx.shared.settle_at, "close", any_hours)
     return [ctx.place(order, _Meta(key, reason, now))]
 
 
@@ -264,10 +291,19 @@ def _ceil_cent(x: float) -> float:
     return math.ceil(round(x * 100, 6)) / 100
 
 
+def _floor_cent(x: float) -> float:
+    return math.floor(round(x * 100, 6)) / 100
+
+
+def _legs_tuple(legs: list[Leg]) -> tuple:
+    return tuple((l.symbol, l.side, l.qty) for l in legs)
+
+
 class _Book:
     NAME = ""
     ANY_HOURS = False       # R43: orders may fill outside regular hours
-    MARKET_ENTRY = False    # R50: entries sell at the market (the natural credit)
+    WAIT_THEN_LOOK = False  # follow entries: natural-price limit, then one market look
+    WINDOW = ENTRY_WINDOW   # an entry's working time (R43's second window too)
 
     def __init__(self, variant: str, *, name: str | None = None, limits: Limits | None = None):
         self.variant = variant
@@ -361,16 +397,20 @@ class _Book:
             key = alert_key(event.channel, event.message_id, event.id, n)
             slot = (event.channel, event.message_id, n)
             prev = ctx.slots.get(slot)
-            if (prev is None or prev in ctx.trades or ctx.working_for(prev, "open")
-                    or prev in ctx.channel_exited):
+            if prev is None or prev in ctx.trades or prev in ctx.channel_exited:
                 ctx.log(now, key, "edit_ignored")
                 continue
             # a cosmetic edit (same strikes, credit and expiry) never re-opens an alert, so it
-            # cannot undo a governor rejection or revive an unfilled entry
+            # cannot undo a governor rejection or revive an unfilled entry; it also leaves a
+            # still-working entry as it is
             old = ctx.slot_alerts.get(slot)
             if old is not None and _material(old) == _material(a):
                 ctx.log(now, key, "edit_ignored")
                 continue
+            working = ctx.working_for(prev, "open")
+            if working is not None:     # amend: cancel and enter the edited alert afresh
+                ctx.account.cancel(working.id)
+                ctx.log(now, prev, "edit_replaced_working")
             ctx.slots[slot] = key
             ctx.slot_alerts[slot] = a
             ctx.alias[prev] = key
@@ -406,26 +446,31 @@ class _Book:
         legs = [Leg(occ_schwab(root, expiry, a.right, a.short), "sell"),
                 Leg(occ_schwab(root, expiry, a.right, a.long), "buy")]
         width = abs(a.long - a.short)
+        mid = None
         if a.credit is not None:
             est = a.credit
         else:   # risk estimated at the current mid (else zero credit) until the limit is set
             cq = combo_quote(legs, ctx.latest([l.symbol for l in legs], now), credit=True)
-            est = (cq[0] + cq[1]) / 2 if cq else 0.0
+            mid = (cq[0] + cq[1]) / 2 if cq else None
+            est = mid if mid is not None else 0.0
         est = min(max(est, 0.0), width)
         collateral = (width - est) * 100
         max_loss = collateral + 2 * commission(root, 1, 2)
         prop = Proposal(key, a.underlying, a.right, a.short, a.long, expiry, legs, max_loss,
                         collateral, expiry == now.astimezone(ET).date())
         reasons = self.gate(prop, now, ctx)
-        ctx.decisions.append(DecisionRow(now, key, not reasons, reasons))
+        ctx.decisions.append(DecisionRow(now, key, not reasons, reasons, a.credit, None,
+                                         _legs_tuple(legs)))
         if reasons:
             return []
         deadline, fallback = self.entry_window(event, now)
         order = ctx.new_order(key, legs, a.credit if a.credit is not None else 0.0, True, now,
                               deadline, "open", self.ANY_HOURS)
-        market = self.MARKET_ENTRY
-        meta = _Meta(key, "entry", now, a.credit is None and not market, 1 if fallback else 0,
-                     fallback, market, a.credit)
+        follow = self.WAIT_THEN_LOOK
+        meta = _Meta(key, "entry", now, mid_pending=a.credit is None,
+                     window=1 if fallback else 0, fallback=fallback, alert_price=a.credit,
+                     natural=follow, look=follow,
+                     ref=(a.credit if a.credit is not None else mid) if follow else None)
         return [ctx.place(order, meta, max_loss, collateral)]
 
     def entry_window(self, event, now) -> tuple[datetime, datetime | None]:
@@ -459,6 +504,8 @@ class _Book:
     def on_tick(self, now: datetime, ctx: BookCtx) -> list[Order]:
         due = self._due_exits(now, ctx)
         for oid in sorted(ctx.account.working):
+            if oid not in ctx.account.working:
+                continue
             o = ctx.account.working[oid].order
             if o.purpose != "open":
                 continue
@@ -466,77 +513,149 @@ class _Book:
             if meta.window == 1 and now <= o.deadline and oid not in ctx.live_seen:
                 if legs_live(o, now, ctx.latest([l.symbol for l in o.legs], now)):
                     ctx.live_seen.add(oid)
-            if now > o.deadline:
+            # a follow entry looks at the market from its deadline tick (its limit had that
+            # tick's fill step); others expire after it
+            if not (now >= o.deadline if meta.look else now > o.deadline):
+                continue
+            if (meta.window == 1 and oid not in ctx.live_seen and meta.fallback is not None
+                    and meta.fallback > now):
+                # R43: no leg-complete live quote at all in the receipt window (that
+                # contract's market was shut): a second window at the next open + WINDOW
                 w = ctx.account.working[oid]
                 ctx.account.cancel(oid)
-                if (meta.window == 1 and oid not in ctx.live_seen and meta.fallback is not None
-                        and meta.fallback > now):
-                    # R43: no leg-complete live quote at all in receipt..receipt+10 min (that
-                    # contract's market was shut): a second window at the next open + 10 min
-                    start = max(meta.fallback - ENTRY_WINDOW, now)
-                    order = ctx.new_order(o.ref, o.legs, o.limit, o.is_credit, start,
-                                          meta.fallback, "open", o.any_hours)
-                    ctx.place(order, replace(meta, priced_at=start, window=2, fallback=None),
-                              w.max_loss, w.collateral)
-                    ctx.log(now, o.ref, "entry_second_window")
-                    continue
-                ctx.log(now, o.ref, "entry_unfilled")
+                start = max(meta.fallback - self.WINDOW, now)
+                order = ctx.new_order(o.ref, o.legs, o.limit, o.is_credit, start,
+                                      meta.fallback, "open", o.any_hours)
+                ctx.place(order, replace(meta, priced_at=start, window=2, fallback=None),
+                          w.max_loss, w.collateral)
+                ctx.log(now, o.ref, "entry_second_window")
+                continue
+            if meta.look:
+                self._look(o, meta, now, ctx)
+                continue
+            ctx.account.cancel(oid)
+            ctx.log(now, o.ref, "entry_unfilled")
         return due + self.manage(now, ctx)
+
+    def _look(self, o: Order, meta: _Meta, now: datetime, ctx: BookCtx) -> None:
+        """A follow entry unfilled at its deadline: one look at the market, at the first tick
+        with a leg-complete live quote (until deadline + LOOK_WAIT). A natural credit within
+        TAKE_TOLERANCE of the posted credit (or the mid at placement) fills there; else the
+        entry is skipped (entry_price_ran)."""
+        cq = ctx.fresh_combo(o.legs, now, credit=True)
+        if cq is None:
+            if now > o.deadline + LOOK_WAIT:
+                ctx.account.cancel(o.id)
+                ctx.log(now, o.ref, "entry_unfilled")
+            return
+        ctx.account.cancel(o.id)    # from here on the cash excludes this order's reservation
+        natural = round(cq[0], 6)
+        ref = meta.ref if meta.ref is not None else round((cq[0] + cq[1]) / 2, 6)
+        legs = _legs_tuple(o.legs)
+        if natural < ref - TAKE_TOLERANCE - EPS:
+            ctx.decisions.append(DecisionRow(now, o.ref, False, ("entry_price_ran",), natural,
+                                             ref, legs))
+            return
+        if not ctx.fits_at(o, natural):
+            ctx.log(now, o.ref, "unaffordable_at_fill")
+            return
+        ctx.decisions.append(DecisionRow(now, o.ref, False, ("filled_at_market_after_wait",),
+                                         natural, ref, legs))
+        ctx.meta[o.id] = replace(meta, look=False, mid_pending=False)
+        ctx.apply_fill(replace(o, limit=natural), natural, now)
 
     def manage(self, now: datetime, ctx: BookCtx) -> list[Order]:
         return []
 
 
 class FollowBook(_Book):
-    """Copies every alert: 1 contract, no governor, no cap, exits only on the channel. Entries
-    sell at the market (R50): the limit is the combo bid of the first leg-complete live quote
-    observed at least 2 s after receipt; the alert's credit only sizes affordability and is
-    reported as alert_price."""
+    """Copies every alert: 1 contract, no governor, no cap, exits only on the channel.
+
+    Entry (owner ruling 2026-12-06): a credit limit at exactly the alert's credit, working
+    FOLLOW_ENTRY_WAIT from the decision at any hour and filling at that limit when the natural
+    credit (combo bid) reaches it. Unfilled, one look at the market (_Book._look): within
+    TAKE_TOLERANCE of the posted credit it fills at the natural credit
+    (filled_at_market_after_wait, subject to fits_at), else entry_price_ran. An alert without a
+    credit fills at the mid of the first leg-complete live quote, else the same look against
+    the mid at placement.
+
+    Exit: a channel exit closes at the market (an urgent close, repriced every URGENT_REPRICE,
+    reason channel_exit) when (entry - natural debit) x 100 x qty > EXIT_MARKET_PROFIT; else a
+    debit limit at entry - EXIT_LIMIT_EDGE (reason channel_exit_limit), never repriced, working
+    to the settlement time (cancelled there). Placed without a fresh quote, the limit is
+    re-checked each tick for EXIT_RECHECK and replaced by a market close at the first fresh
+    quote worth more than EXIT_MARKET_PROFIT."""
     NAME = "t1_follow"
     ANY_HOURS = True        # R43: fills as and when the alerts appear, pre and after market too
-    MARKET_ENTRY = True     # R50
+    WAIT_THEN_LOOK = True
+    WINDOW = FOLLOW_ENTRY_WAIT
 
     def entry_window(self, event, now):
-        """Receipt + 10 min at any hour; received outside regular hours, a second window at the
-        next regular open + 10 min if the first never had a live quote on every leg."""
+        """Decision + 5 min at any hour; received outside regular hours, a second window at the
+        next regular open + 5 min if the first never had a live quote on every leg."""
         if is_regular_hours(event.read_at):
-            return entry_deadline(event.read_at), None
-        return now + ENTRY_WINDOW, entry_deadline(event.read_at)
+            return now + self.WINDOW, None
+        minutes = int(self.WINDOW.total_seconds() // 60)
+        return now + self.WINDOW, entry_deadline(event.read_at, minutes=minutes)
 
     def gate(self, prop, now, ctx):
         if self.limits.balance is not None and not ctx.account.can_afford(prop.collateral):
             return ("unaffordable",)
         return ()
 
+    @staticmethod
+    def _profit(pos, debit: float) -> float:
+        return round((pos.entry_credit - debit) * 100 * pos.qty, 6)
+
+    def _market_exit(self, key, debit, now, ctx) -> list[Order]:
+        pos = ctx.account.positions[key]
+        out = urgent_close(key, "channel_exit", now, ctx, self.ANY_HOURS)
+        if out:
+            ctx.decisions.append(DecisionRow(now, key, False, ("exit_at_market",), debit,
+                                             pos.entry_credit, _legs_tuple(pos.legs)))
+        return out
+
     def channel_close(self, key, now, ctx):
-        legs = close_legs(ctx.account.positions[key].legs)
+        if ctx.working_for(key, "close") is not None:
+            ctx.log(now, key, "exit_already_working")
+            return []
+        pos = ctx.account.positions[key]
+        legs = close_legs(pos.legs)
         cq = ctx.fresh_combo(legs, now, credit=False)
-        limit = (cq[0] + cq[1]) / 2 if cq else 0.0
-        order = ctx.new_order(key, legs, limit, False, now, now + FOLLOW_EXIT_DEADLINE, "close",
+        if cq is not None and self._profit(pos, cq[1]) > EXIT_MARKET_PROFIT:
+            return self._market_exit(key, cq[1], now, ctx)
+        limit = _floor_cent(pos.entry_credit - EXIT_LIMIT_EDGE)
+        # X4 will carry positions across days; until then this day's settlement ends it
+        order = ctx.new_order(key, legs, limit, False, now, ctx.shared.settle_at, "close",
                               self.ANY_HOURS)
-        return [ctx.place(order, _Meta(key, "channel_exit", now, cq is None))]
+        meta = _Meta(key, "channel_exit_limit", now, natural=True,
+                     recheck_until=now + EXIT_RECHECK if cq is None else None)
+        ctx.decisions.append(DecisionRow(now, key, False, ("exit_limit_working",), limit,
+                                         pos.entry_credit, _legs_tuple(pos.legs)))
+        return [ctx.place(order, meta)]
 
     def manage(self, now, ctx):
         out = []
         for oid in sorted(ctx.account.working):
+            if oid not in ctx.account.working:
+                continue
             o = ctx.account.working[oid].order
             if o.purpose != "close":
                 continue
             meta = ctx.meta[oid]
-            if now > o.deadline:
-                ctx.account.cancel(oid)
-                ctx.log(now, o.ref, "exit_unfilled")
+            if meta.reason != "channel_exit_limit":
+                out += reprice_urgent(o, now, ctx)
                 continue
-            if meta.mid_pending or now - meta.priced_at < FOLLOW_REPRICE:
+            if meta.recheck_until is None:
+                continue
+            if now > meta.recheck_until:
+                meta.recheck_until = None
                 continue
             cq = ctx.fresh_combo(o.legs, now, credit=False)
-            if cq is None:
-                continue
-            limit = min(round(o.limit + FOLLOW_STEP, 6), cq[1])
-            if limit > o.limit + EPS:
-                out.append(ctx.reprice(o, limit, now))
-            else:
-                meta.priced_at = now
+            if cq is not None and self._profit(ctx.account.positions[o.ref], cq[1]) \
+                    > EXIT_MARKET_PROFIT:
+                ctx.account.cancel(oid)
+                out += self._market_exit(o.ref, cq[1], now, ctx)
         return out
 
 

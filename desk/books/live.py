@@ -27,6 +27,10 @@ On session days (ET):
     paper replay stops at today's close);
   - fills, take profit / stop / time / event / channel exits and settlements (one short line);
     an own entry not filled by its deadline;
+  - a channel book's entry when decided ("working at {limit}", or the mid without a credit),
+    its fill ("filled ... at {price}"), a follow entry skipped after its wait ("skipped: market
+    {x} vs posted {y}", entry_price_ran), a working entry replaced by a material edit, and a
+    follow channel exit when placed ("exit at market" or "exit limit {limit} working");
   - a correction line when an already-sent event of the same trade changes (I2).
   Every other account appears only in the scorecard.
 - 16:20 ET (13:20 on early closes), once: the full replay; data/reports/books-YYYY-MM-DD.md
@@ -35,7 +39,7 @@ On session days (ET):
   one log line says it was not delivered.
 
 Keys (alerts_sent): "{day}|{account}|{trade or entry key}|{kind}|{hash}", kind decision / fill /
-exit / unfilled; hash: a short digest of the event's legs, sides and exit reason (no price or
+exit / unfilled (and, channel books, skipped / replaced / exit_market / exit_limit); hash: a short digest of the event's legs, sides and exit reason (no price or
 time). A re-run never re-sends an event; an event whose content changes under the same
 "{day}|{account}|{key}|{kind}" sends one "[account] correction: ..." line. Also "{date}|login", "{day}|preopen",
 "{day}|final", "{day}|scorecard|{chunk}", "{day}|scorecard", "{day}|undelivered". A key is
@@ -100,9 +104,12 @@ SCREEN_BUDGET_S = 90.0  # no new screenshot read starts after this much of the r
 DB_TIMEOUT = 30.0
 DEFAULT_ALERT_ACCOUNTS = "rc_fade/1k,premium/1k,t1_follow/10k,rc_follow/10k"
 LABELS = ("t1", "rc", OWN)
-KINDS = {"decision": 0, "fill": 1, "exit": 2, "unfilled": 3}
+KINDS = {"replaced": 0, "decision": 1, "fill": 2, "exit_limit": 3, "exit_market": 4,
+         "exit": 5, "unfilled": 6, "skipped": 7}
 EXIT_WORDS = {"take_profit": "take profit", "stop": "stop", "time_exit": "time exit",
-              "event_exit": "event exit", "channel_exit": "channel exit", "settled": "settled"}
+              "event_exit": "event exit", "channel_exit": "channel exit",
+              "channel_exit_limit": "channel exit (limit)", "settled": "settled"}
+EXIT_ORDERS = {"exit_at_market": "exit_market", "exit_limit_working": "exit_limit"}
 PREOPEN_SYMBOLS = ("SPY",)
 MULTI_DAY = "Multi-day: paper replay stops at today's close; no follow-ups after today."
 MAIN, OWN_CHAT = "main", "own"       # the two Telegram chats (OWN_CHAT only when its id is set)
@@ -182,12 +189,17 @@ def entry_summary(key: str, e: dict) -> str:
             f"{e['expiry'].isoformat()}: {_legs_text(e['spreads'])} limit ${e['limit']:.2f}")
 
 
-def fill_summary(account: str, t, day: date) -> str:
+def fill_summary(account: str, t, day: date, after_wait: bool = False) -> str:
+    book = _OWN_BOOKS.get(account)
+    if book is None:        # a channel book: at the posted credit, or the market after the wait
+        return (f"filled {spread_text(t.legs, t.key)} at {t.entry:.2f}"
+                + (f" (posted {t.alert_price:.2f})" if t.alert_price is not None else "")
+                + (" at the market after the 5-min wait" if after_wait else "")
+                + f" {_et(t.opened_at, day)}")
     s = (f"filled {spread_text(t.legs, t.key)} @{t.entry:.2f}"
          + (f" (alert {t.alert_price:.2f})" if t.alert_price is not None else "")
          + f" {_et(t.opened_at, day)}")
-    book = _OWN_BOOKS.get(account)
-    if book is not None and t.legs:
+    if t.legs:
         expiry = parse_occ_schwab(t.legs[0][0])[1]
         te = book.time_exit(expiry, t.opened_at).astimezone(ET)
         s += (f" · TP {_ceil_cent((1 - book.tp_keep) * t.entry):.2f} · stop "
@@ -201,8 +213,31 @@ def exit_summary(t, day: date) -> str:
     return f"{EXIT_WORDS[t.reason]} {spread_text(t.legs, t.key)}{px} {_et(t.closed_at, day)}{pnl}"
 
 
-def fill_text(account: str, t, day: date) -> str:
-    return f"[{account}] {fill_summary(account, t, day)}"
+def fill_text(account: str, t, day: date, after_wait: bool = False) -> str:
+    return f"[{account}] {fill_summary(account, t, day, after_wait)}"
+
+
+def working_summary(d, day: date) -> str:
+    px = f"{d.price:.2f}" if d.price is not None else "the mid (no posted credit)"
+    return f"entry {spread_text(d.legs, d.key)} working at {px} {_et(d.ts, day)}"
+
+
+def skipped_summary(d, posted_credit: bool, day: date) -> str:
+    what = "posted" if posted_credit else "mid"
+    return (f"skipped {spread_text(d.legs, d.key)}: market {d.price:.2f} vs {what} "
+            f"{d.posted:.2f} after the 5-min wait {_et(d.ts, day)}")
+
+
+def replaced_summary(key: str, legs, ts, day: date) -> str:
+    return (f"working entry {spread_text(legs, key)} cancelled: the alert was edited, "
+            f"replaced {_et(ts, day)}")
+
+
+def exit_order_summary(d, day: date) -> str:
+    sp = spread_text(d.legs, d.key)
+    if d.reasons == ("exit_at_market",):
+        return f"exit at market {sp} (natural {d.price:.2f}) {_et(d.ts, day)}"
+    return f"exit limit {d.price:.2f} working {sp} {_et(d.ts, day)}"
 
 
 def exit_text(account: str, t, day: date) -> str:
@@ -230,14 +265,36 @@ def events_of(day: date, account: str, res) -> list[dict]:
         add(e["ts"], key, "decision", _digest(_legs_id(e["legs"]), e["underlying"], e["expiry"]),
             entry_text(account, key, e, day), entry_summary(key, e))
     filled = {t.key for t in res.trades}
+    channel = not is_own_account(account)
+    decided = {d.key: d for d in res.decisions if d.accepted}
+    after_wait = {d.key for d in res.decisions if d.reasons == ("filled_at_market_after_wait",)}
     for d in res.decisions:
         if d.key in res.entries and d.key not in filled and d.reasons == ("entry_unfilled",):
             msg = f"#{d.key} not filled by its deadline {_et(d.ts, day)}: cancelled"
             add(d.ts, d.key, "unfilled", _digest(_legs_id(res.entries[d.key]["legs"])),
                 f"[{account}] {msg}", msg)
+        if not channel or d.key in res.entries:
+            continue
+        if d.accepted and d.legs:
+            msg = working_summary(d, day)
+            add(d.ts, d.key, "decision", _digest(_legs_id(d.legs)), f"[{account}] {msg}", msg)
+        elif d.reasons == ("entry_price_ran",):
+            msg = skipped_summary(d, getattr(decided.get(d.key), "price", None) is not None, day)
+            add(d.ts, d.key, "skipped", _digest(_legs_id(d.legs), "skipped"),
+                f"[{account}] {msg}", msg)
+        elif d.reasons == ("edit_replaced_working",):
+            legs = decided[d.key].legs if d.key in decided else ()
+            msg = replaced_summary(d.key, legs, d.ts, day)
+            add(d.ts, d.key, "replaced", _digest(_legs_id(legs), "replaced"),
+                f"[{account}] {msg}", msg)
+        elif d.reasons and d.reasons[0] in EXIT_ORDERS:
+            kind = EXIT_ORDERS[d.reasons[0]]
+            msg = exit_order_summary(d, day)
+            add(d.ts, d.key, kind, _digest(_legs_id(d.legs), kind), f"[{account}] {msg}", msg)
     for t in res.trades:
-        add(t.opened_at, t.key, "fill", _digest(_legs_id(t.legs)), fill_text(account, t, day),
-            fill_summary(account, t, day))
+        w = t.key in after_wait
+        add(t.opened_at, t.key, "fill", _digest(_legs_id(t.legs)),
+            fill_text(account, t, day, w), fill_summary(account, t, day, w))
         if t.closed_at is not None and t.reason in EXIT_WORDS:
             add(t.closed_at, t.key, "exit", _digest(_legs_id(t.legs), t.reason),
                 exit_text(account, t, day), exit_summary(t, day))

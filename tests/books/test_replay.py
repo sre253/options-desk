@@ -13,7 +13,7 @@ from tests.books.test_followers import (BIG, DAY, ENTRY_A, ENTRY_B, at, codes, e
 
 
 def test_duplicate_alert_event_creates_one_position():
-    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.30, 7.40)
     events = [ev(1, ENTRY_A, at(10, 0), msg=50), ev(2, ENTRY_A, at(10, 0, 5), msg=50)]
     res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
     for name in ("t1_follow/unlimited", "t1_disciplined/10k"):
@@ -22,30 +22,30 @@ def test_duplicate_alert_event_creates_one_position():
 
 
 def test_later_edit_cannot_improve_original_fill():
-    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 6.00, 6.20)
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 6.10, 6.20)
     events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $610 for today", at(10, 0), msg=7),
               ev(2, "Sell SPX 7410C n Buy 7430C n collect $700 for today", at(10, 30),
                  kind="edit", msg=7)]
     res = run(events, quotes, [FollowBook("unlimited")])
     follow = res["t1_follow/unlimited"]
     [t] = follow.trades
-    assert t.key == "T1:7:1:0" and t.entry == pytest.approx(6.00)       # R50: the bid
+    assert t.key == "T1:7:1:0" and t.entry == pytest.approx(6.10)       # the posted credit
     assert ("T1:7:2:0", ("edit_ignored",)) in codes(follow)
 
 
 def test_edit_of_expired_unfilled_entry_becomes_new_entry():
-    quotes = spread(7410, 7430, at(10, 30), at(10, 31), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(10, 30), at(10, 31), 7.30, 7.40)
     events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $900 for today", at(10, 0), msg=7),
               ev(2, ENTRY_A, at(10, 30), kind="edit", msg=7)]
     res = run(events, quotes, [FollowBook("unlimited")])
     follow = res["t1_follow/unlimited"]
     [t] = follow.trades
-    assert t.key == "T1:7:2:0" and t.entry == pytest.approx(7.20)       # R50: the bid
+    assert t.key == "T1:7:2:0" and t.entry == pytest.approx(7.30)       # the posted credit
     assert ("T1:7:1:0", ("entry_unfilled",)) in codes(follow)
 
 
 def test_no_credit_alert_fills_at_mid_on_first_fresh_quotes():
-    # the disciplined book prices a no-credit alert at the mid; the follower (R50) at the bid
+    # both books price a no-credit alert at the mid
     quotes = spread(7410, 7430, at(10, 0, 5), at(10, 1), 2.00, 2.20)
     res = run([ev(1, "Sell SPX 7410C n Buy 7430C for today", at(10, 0))], quotes,
               [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
@@ -53,7 +53,7 @@ def test_no_credit_alert_fills_at_mid_on_first_fresh_quotes():
     assert t.entry == pytest.approx(2.10)
     assert t.opened_at == at(10, 0, 5)
     [f] = res["t1_follow/unlimited"].trades
-    assert f.entry == pytest.approx(2.00) and f.opened_at == at(10, 0, 5)
+    assert f.entry == pytest.approx(2.10) and f.opened_at == at(10, 0, 5)
 
 
 def test_unfilled_entry_cancelled_at_deadline():
@@ -63,18 +63,19 @@ def test_unfilled_entry_cancelled_at_deadline():
     follow = res["t1_follow/unlimited"]
     assert follow.trades == []
     unfilled = [d for d in follow.decisions if d.reasons == ("entry_unfilled",)]
-    assert [(d.ts, d.key) for d in unfilled] == [(at(10, 10, 1), "T1:1:1:0")]
+    # follow: the 5 min wait, then no usable quote for the look within 60 s
+    assert [(d.ts, d.key) for d in unfilled] == [(at(10, 6, 1), "T1:1:1:0")]
 
 
 def test_follow_unaffordable_only_with_a_balance():
-    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.30, 7.40)
     res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [FollowBook("1k"), FollowBook("unlimited")])
     assert codes(res["t1_follow/1k"]) == [("T1:1:1:0", ("unaffordable",))]
     assert len(res["t1_follow/unlimited"].trades) == 1
 
 
 def _scenario():
-    quotes = (spread(7410, 7430, at(10, 0), at(10, 2), 7.20, 7.40)
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 2), 7.30, 7.40)
               + [Quote(sym("C", 7425), at(10, 0, s), 2.0, 2.1) for s in range(60)]
               + spread(7410, 7430, at(11, 0), at(11, 1), 4.30, 4.40))
     events = [ev(1, ENTRY_A, at(10, 0)), ev(2, ENTRY_B, at(10, 0, 10)),
@@ -138,7 +139,7 @@ def test_load_replay_input_reads_day_window(tmp_path):
 
 
 def test_malformed_side_exit_expiry_is_unlinked_not_a_crash():
-    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.30, 7.40)
     events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Book gains on SPX bear calls 2/30", at(11, 0))]
     res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
     for name in ("t1_follow/unlimited", "t1_disciplined/10k"):
@@ -147,7 +148,7 @@ def test_malformed_side_exit_expiry_is_unlinked_not_a_crash():
 
 
 def test_exit_inside_an_edit_is_logged_and_ignored():
-    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.30, 7.40)
     events = [ev(1, ENTRY_A, at(10, 0), msg=7),
               ev(2, "Close 7410/7430 bear calls", at(10, 30), kind="edit", msg=7)]
     res = run(events, quotes, [FollowBook("unlimited")], settlements={"SPX": 7401.0})
@@ -158,7 +159,7 @@ def test_exit_inside_an_edit_is_logged_and_ignored():
 
 
 def test_edit_cannot_reopen_an_alert_the_channel_exited():
-    quotes = spread(7410, 7430, at(10, 30), at(10, 31), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(10, 30), at(10, 31), 7.30, 7.40)
     events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $900 for today", at(10, 0), msg=7),
               ev(2, "Close 7410/7430 bear calls", at(10, 20)),
               ev(3, ENTRY_A, at(10, 30), kind="edit", msg=7)]
@@ -176,7 +177,7 @@ def test_trade_pnl_and_equity_are_cent_rounded():
         for p in r.equity:
             assert p.equity == round(p.equity, 2)
     [t] = run([ev(1, ENTRY_A, at(10, 0)), ev(2, "Close 7410/7430 bear calls", at(11, 0))],
-              spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+              spread(7410, 7430, at(10, 0), at(10, 1), 7.30, 7.40)
               + spread(7410, 7430, at(11, 0), at(11, 1), 4.30, 4.40),
               [DisciplinedBook("10k", limits=BIG)])["t1_disciplined/10k"].trades
     assert t.pnl == 285.0                     # (7.30 - 4.40) x 100 - 5.00 commissions
@@ -205,7 +206,7 @@ def _screen_run(shot_at, received_at=None, exit_at=None):
     13:46:02-13:46:59, 3.00/3.10 from 13:47."""
     from desk.books.screenshots import ScreenSpread
     exit_at = exit_at or at(13, 45)
-    quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 1), 7.30, 7.40)
               + spread(7410, 7430, at(13, 45), at(13, 46, 1), 5.00, 5.10)
               + spread(7410, 7430, at(13, 46, 2), at(13, 46, 59), 4.00, 4.10)
               + spread(7410, 7430, at(13, 47), at(16, 20), 3.00, 3.10, step=30))
@@ -222,7 +223,7 @@ def test_generic_exit_acts_at_the_screenshot_receipt():
     # C1: posted 13:46:00, received 13:46:02: the close prices on quotes from 13:46:02 on,
     # never on the 13:45-13:46:01 quote (5.00/5.10)
     res = _screen_run(at(13, 46), received_at=at(13, 46, 2))
-    for name, price in (("t1_follow/unlimited", 4.05), ("t1_disciplined/10k", 4.10)):
+    for name, price in (("t1_follow/unlimited", 4.10), ("t1_disciplined/10k", 4.10)):
         [t] = res[name].trades
         assert (t.key, t.reason, t.inferred_link) == ("T1:1:1:0", "channel_exit", True)
         assert t.exit == pytest.approx(price)
@@ -233,13 +234,13 @@ def test_screenshot_receipt_falls_back_to_posted_at():
     res = _screen_run(at(13, 46))
     [t] = res["t1_follow/unlimited"].trades
     assert t.reason == "channel_exit" and t.closed_at > at(13, 46)
-    assert t.exit == pytest.approx(5.05)     # the quote observed at 13:46:00
+    assert t.exit == pytest.approx(5.10)     # the quote observed at 13:46:00 (market)
 
 
 def test_generic_exit_waits_for_a_late_screenshot_receipt():
     res = _screen_run(at(13, 46), received_at=at(13, 47))
     [t] = res["t1_follow/unlimited"].trades
-    assert (t.reason, t.exit) == ("channel_exit", pytest.approx(3.05))
+    assert (t.reason, t.exit) == ("channel_exit", pytest.approx(3.10))
     assert t.closed_at >= at(13, 47)
 
 
@@ -267,7 +268,7 @@ def test_entry_fill_screenshots_do_not_link_a_generic_exit():
     # exit link; the older trade it doesn't show is not touched either
     from desk.books.screenshots import ScreenSpread
     quotes = (spread(7450, 7470, at(9, 50), at(9, 51), 5.20, 5.40)
-              + spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40))
+              + spread(7410, 7430, at(10, 0), at(10, 1), 7.30, 7.40))
     sp = [ScreenSpread("SPX", "C", 7410, 7430, None)]
     for screens in ({3: (at(10, 0, 30).astimezone(timezone.utc), sp)},
                     {1: (at(10, 0).astimezone(timezone.utc), sp)}):
@@ -281,7 +282,7 @@ def test_entry_fill_screenshots_do_not_link_a_generic_exit():
 
 
 def test_generic_exit_without_screenshot_is_unlinked():
-    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(10, 0), at(10, 1), 7.30, 7.40)
     events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Pl book gains", at(11, 0))]
     res = run(events, quotes, [FollowBook("unlimited")])
     assert ("T1:2:2:0", ("exit_unlinked",)) in codes(res["t1_follow/unlimited"])
@@ -351,7 +352,7 @@ def test_sqlite_source_loads_only_requested_symbols(tmp_path):
 
 
 def test_sqlite_source_matches_list_source(tmp_path):
-    quotes = (spread(7410, 7430, at(10, 0), at(10, 2), 7.20, 7.40, step=7)
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 2), 7.30, 7.40, step=7)
               + [Quote(sym("C", 7425), at(10, 0, 3), 2.0, 2.1, seen_first=at(10, 0, 3),
                        seen_last=at(10, 1, 0))])
     _, src = _src(tmp_path, quotes)
@@ -391,7 +392,8 @@ def test_until_replay_equals_the_full_replay_up_to_until():
 
 def test_until_cuts_a_deferred_exit_due_after_until():
     from desk.books.screenshots import ScreenSpread
-    quotes = spread(7410, 7430, at(10, 0), at(10, 10), 7.20, 7.40)
+    quotes = (spread(7410, 7430, at(10, 0), at(10, 5, 59), 7.30, 7.40)
+              + spread(7410, 7430, at(10, 6), at(10, 10), 7.00, 7.10))     # +$20: market exit
     events = [ev(1, ENTRY_A, at(10, 0)), ev(2, "Take gains", at(10, 5))]
     sp = [ScreenSpread("SPX", "C", 7410, 7430, None)]
     # posted 10:05:30, received 10:06: the exit acts at 10:06
@@ -476,7 +478,7 @@ def test_chain_scale_replay_loads_few_symbols_in_bounded_memory(tmp_path):
 def test_quote_loader_uses_the_symbol_seen_last_index_when_present(tmp_path):
     from desk.books.store import QUOTE_INDEX, QUOTE_INDEX_SQL
     store = BooksStore(tmp_path / "b.db")
-    qs = spread(7410, 7430, at(10, 0), at(10, 0, 5), 7.20, 7.40)
+    qs = spread(7410, 7430, at(10, 0), at(10, 0, 5), 7.30, 7.40)
     store.add_quotes(qs, "schwab")
     lo, hi = at(9, 25), at(16, 15)
 

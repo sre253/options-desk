@@ -47,13 +47,18 @@ def pairs(label: str) -> tuple:
 SIGN = ("Sign convention: differences are disciplined minus follower. The follower-only group "
         "is the follower's raw P&L and enters the total as -(follower P&L).")
 NOTES = [
-    "- Ruling R50 (owner, 2026-12-03): the follow books sell at the market: the entry limit is "
-    "the combo bid of the first leg-complete live quote observed at least 2 s after receipt. The "
-    "alert's credit is reported as alert_price; slippage is entry - alert_price (negative: sold "
-    "below the alert). The disciplined books still use the alert's price.",
+    "- Ruling (owner, 2026-12-06, replacing R50's market entry): the follow books work a credit "
+    "limit at exactly the alert's credit for 5 minutes, filling when the natural credit (combo "
+    "bid) reaches it. Unfilled, they look at the market once: within 0.25 of the alert's credit "
+    "they fill at the natural credit (filled_at_market_after_wait), else skip (entry_price_ran). "
+    "A material edit of a still-working entry replaces it (edit_replaced_working). A channel "
+    "exit closes at the market when that is worth more than $10, else a debit limit at entry - "
+    "0.10 works until filled or settled. The alert's credit is reported as alert_price; "
+    "slippage is entry - alert_price (mostly 0; negative: filled below the alert after the "
+    "wait). The disciplined books use the alert's price.",
     "- Ruling R43 (owner, 2026-12-03): t1_follow acts on every alert as it is received, pre- and "
-    "after-market included, filling within 10 minutes on live quotes for every leg; if none "
-    "existed (that market was shut), it gets a second window at the next open + 10 minutes.",
+    "after-market included, on live quotes for every leg; if none existed in the 5-minute "
+    "window (that market was shut), it gets a second window at the next open + 5 minutes.",
     "- Ruling R42 (owner, 2026-12-03): t1_disciplined holds entries received before 09:45 ET "
     "(pre-open, the first 15 minutes, overnight) and decides them at 09:45 ET with a 09:55 "
     "deadline, so they are no longer rejected with first_15_min; a channel exit before then "
@@ -151,7 +156,7 @@ def _section(label: str, events, res: dict[str, BookResult], reproducible: bool,
     for name, r in sorted(res.items()):
         unsettled = sum(1 for t in r.trades if t.reason == "unsettled")
         stale = sum(1 for p in r.equity if p.stale)
-        # R50: a follow entry fills at the combo bid even when that natural credit is <= 0
+        # a follow entry may fill at a natural credit <= 0 (after its wait, or a posted <= 0)
         free = sum(1 for t in r.trades if t.entry <= 0) if f"{label}_follow/" in name else 0
         L.append(f"| {name} | {unsettled} | {stale} | {len(r.equity)} | {free} |")
     L += ["", f"{h} Coverage funnel", "",
@@ -161,7 +166,7 @@ def _section(label: str, events, res: dict[str, BookResult], reproducible: bool,
         f = funnel(r, events)
         L.append(f"| {name} | {f.received} | {f.supported} | {f.affordable} | {f.filled} | "
                  f"{f.closed} |")
-    L += ["", f"{h} Slippage vs alert price (R50)", "",
+    L += ["", f"{h} Slippage vs alert price", "",
           "Per follow book, over its filled trades with an alert price: total of entry - "
           "alert_price per spread, and in dollars (1 contract each).", "",
           "| account | trades | slippage per spread | slippage $ |", "|---|---|---|---|"]

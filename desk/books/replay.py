@@ -3,7 +3,8 @@
 Pure logic except load_replay_input (reads books.db and channels.db, the latter read-only).
 Clock: whole seconds from the earlier of 09:30 ET and the first alert's read_at to the settlement
 time (close + 15 min). Alerts are applied at their read_at, before that second's tick (R43:
-t1_follow acts on them at receipt at any hour; R42: t1_disciplined holds those received before
+t1_follow acts on them at receipt at any hour, working a limit at the posted credit for 5 min
+then looking at the market once; R42: t1_disciplined holds those received before
 09:45 ET and decides them at 09:45). Before 09:30, seconds when no book has a working order or a
 position are skipped to the next alert. Each tick: (1) try_fill every working
 order, (2) each book's on_tick, (3) settlement at the settlement time, (4) a mark on whole minutes
@@ -298,22 +299,23 @@ def _fill_step(ctx: BookCtx, now: datetime) -> None:
         order = acct.working[oid].order
         quotes = ctx.latest([l.symbol for l in order.legs], now)
         meta = ctx.meta[oid]
-        if meta.mid_pending or meta.market:
-            # unpriced until every leg has a live quote observed >= 2 s after submission; then
-            # the mid (no-credit alert) or, R50, the natural credit (combo bid), which fills
+        if meta.mid_pending:
+            # a no-credit alert is unpriced until every leg has a live quote observed >= 2 s
+            # after submission; then the mid, which fills
             probe = replace(order, limit=-PROBE if order.is_credit else PROBE)
             if try_fill(probe, now, quotes) is None:
                 continue
             bid, ask = combo_quote(order.legs, quotes, credit=order.is_credit)
-            acct.cancel(oid)        # from here on the cash excludes this order's reservation
-            if meta.market and not ctx.fits_at(order, bid):
-                ctx.log(now, order.ref, "unaffordable_at_fill")
-                continue
-            order = replace(order, limit=bid if meta.market else (bid + ask) / 2)
-            ctx.meta[order.id] = replace(meta, mid_pending=False, market=False)
+            acct.cancel(oid)
+            order = replace(order, limit=(bid + ask) / 2)
+            ctx.meta[order.id] = replace(meta, mid_pending=False)
             ctx.apply_fill(order, order.limit, now)
             continue
-        price = try_fill(order, now, quotes)
+        if meta.recheck_until is not None and now <= meta.recheck_until:
+            continue    # a follow exit limit placed blind: FollowBook.manage decides first
+        # follow entries and exit limits fill on the natural price (f = 0: the combo bid
+        # reaches a credit limit, the combo ask a debit limit); the rest at the mid
+        price = try_fill(order, now, quotes, f=0.0 if meta.natural else 0.5)
         if price is not None:
             ctx.apply_fill(order, price, now)
 
@@ -324,6 +326,11 @@ def _settle(ctx: BookCtx, now: datetime, settlements: dict, day: date) -> None:
         pos = acct.positions[key]
         if pos.expiry != day:
             continue
+        wc = ctx.working_for(key, "close")
+        if wc is not None:      # a follow exit limit still working ends at settlement
+            acct.cancel(wc.id)
+            if ctx.meta[wc.id].reason == "channel_exit_limit":
+                ctx.log(now, key, "exit_limit_cancelled")
         # recorded settlements are PM values; an AM-settled SPX monthly stays unsettled
         value = None if pos.root == "SPX" else settlements.get(underlying(pos.root))
         t = ctx.trades[key]

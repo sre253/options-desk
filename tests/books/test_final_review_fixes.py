@@ -59,7 +59,7 @@ def test_recorder_and_followers_resolve_the_same_contract(tmp_path):
     assert not any("261204" in s for s in watched(store))
 
     legs = [occ_schwab("SPXW", thu, "C", 7410), occ_schwab("SPXW", thu, "C", 7430)]
-    quotes = [Quote(legs[0], et(2026, 12, 3, 9, 30, s), 8.20, 8.45) for s in range(5, 35)]
+    quotes = [Quote(legs[0], et(2026, 12, 3, 9, 30, s), 8.35, 8.45) for s in range(5, 35)]
     quotes += [Quote(legs[1], et(2026, 12, 3, 9, 30, s), 1.00, 1.05) for s in range(5, 35)]
     res = replay(thu, [row(1, text, posted, read)], quotes, [FollowBook("unlimited")])
     [t] = res["t1_follow/unlimited"].trades
@@ -134,7 +134,7 @@ def test_quiet_leg_reobserved_every_poll_fills():
     from tests.books.test_followers import DAY, at, ev, run, sym
     # the long leg's quote last changed at 09:00 but is seen again on every poll
     quiet = Quote(sym("C", 7430), at(9, 0), 1.00, 1.05, seen_first=at(9, 30), seen_last=at(10, 1))
-    active = [Quote(sym("C", 7410), at(10, 0, s), 8.20, 8.45) for s in range(60)]
+    active = [Quote(sym("C", 7410), at(10, 0, s), 8.35, 8.45) for s in range(60)]
     res = run([ev(1, "Sell SPX 7410C n Buy 7430C n collect $730 for today", at(10, 0))],
               active + [quiet], [FollowBook("unlimited")])
     [t] = res["t1_follow/unlimited"].trades
@@ -202,7 +202,7 @@ def test_identical_edit_of_governor_rejection_is_ignored():
     # rejection used here is 0dte_after_1500)
     from tests.books.test_followers import at, ev, run, spread
     text = "Sell SPX 7410C n Buy 7430C n collect $730 for today"
-    quotes = spread(7410, 7430, at(15, 30), at(15, 32), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(15, 30), at(15, 32), 7.30, 7.40)
     events = [ev(1, text, at(15, 5), msg=7), ev(2, text, at(15, 30), kind="edit", msg=7)]
     res = run(events, quotes, [FollowBook("unlimited"), DisciplinedBook("10k", limits=BIG)])
     d = res["t1_disciplined/10k"]
@@ -216,7 +216,7 @@ def test_identical_edit_of_governor_rejection_is_ignored():
 def test_identical_edit_of_held_entry_that_went_unfilled_is_ignored():
     from tests.books.test_followers import at, ev, run, spread
     text = "Sell SPX 7410C n Buy 7430C n collect $730 for today"
-    quotes = spread(7410, 7430, at(10, 30), at(10, 32), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(10, 30), at(10, 32), 7.30, 7.40)
     events = [ev(1, text, at(9, 35), msg=7), ev(2, text, at(10, 30), kind="edit", msg=7)]
     res = run(events, quotes, [DisciplinedBook("10k", limits=BIG)])
     d = res["t1_disciplined/10k"]
@@ -228,7 +228,7 @@ def test_identical_edit_of_held_entry_that_went_unfilled_is_ignored():
 
 def test_edit_changing_credit_is_re_evaluated():
     from tests.books.test_followers import at, ev, run, spread
-    quotes = spread(7410, 7430, at(10, 30), at(10, 32), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(10, 30), at(10, 32), 7.30, 7.40)
     events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $730 for today", at(9, 35), msg=7),
               ev(2, "Sell SPX 7410C n Buy 7430C n collect $725 for today", at(10, 30),
                  kind="edit", msg=7)]
@@ -278,7 +278,7 @@ def _third_friday_run(text, settlements):
     root = "SPX" if "monthly" in text else "SPXW"
     legs = [occ_schwab(root, third, "C", 7410), occ_schwab(root, third, "C", 7430)]
     t = lambda s: et(2026, 12, 18, 10, 0, s)
-    quotes = [Quote(legs[0], t(s), 8.20, 8.45) for s in range(3, 30)]
+    quotes = [Quote(legs[0], t(s), 8.35, 8.45) for s in range(3, 30)]
     quotes += [Quote(legs[1], t(s), 1.00, 1.05) for s in range(3, 30)]
     return replay(third, [row(1, text, t(0), t(0))], quotes, [FollowBook("unlimited")],
                   settlements)["t1_follow/unlimited"]
@@ -308,7 +308,7 @@ def test_event_exit_due_when_spot_unknown():
     quotes = []
     for s in range(0, 600):
         t = t0 + timedelta(seconds=s)
-        quotes += [Quote(legs[0], t, 8.20, 8.45), Quote(legs[1], t, 1.00, 1.05)]
+        quotes += [Quote(legs[0], t, 8.35, 8.45), Quote(legs[1], t, 1.00, 1.05)]
     ev = row(1, "Sell SPX 7410C n Buy 7430C n collect $730 for Friday", t0, t0)
     inp = ReplayInput(thu, [ev], ListQuoteSource(quotes), {}, {},
                       (Event(fri, time(8, 30), "NFP"),))       # no $SPX quotes at all
@@ -384,7 +384,7 @@ def test_report_notes_rulings_placeholder_and_data_quality_counts():
     from desk.books.report import build_report
     from tests.books.test_followers import DAY, at, ev, run, spread
     # quotes stop at 10:02: the open trade is marked stale from then on and left unsettled
-    quotes = spread(7410, 7430, at(10, 0), at(10, 2), 7.20, 7.40)
+    quotes = spread(7410, 7430, at(10, 0), at(10, 2), 7.30, 7.40)
     events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $730 for today", at(10, 0))]
     res = run(events, quotes, [FollowBook("unlimited")])
     inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {}, {})
