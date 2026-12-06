@@ -7,14 +7,15 @@ among the entries of its message.
 
 Follow books (owner ruling 2026-12-06, replacing R50's market entry): an entry with a credit is a
 credit limit at exactly the alert's credit, working FOLLOW_ENTRY_WAIT (5 min) from the decision
-and filling when the natural credit (combo bid) reaches it. Unfilled, the book looks at the
+and filling at that limit when the combo midpoint reaches it (owner ruling 2026-12-06: follow
+limits fill at the midpoint, not the natural price). Unfilled, the book looks at the
 market once (the first leg-complete live quote at or after the deadline, within LOOK_WAIT): a
 natural credit within TAKE_TOLERANCE of the posted credit fills there
 (filled_at_market_after_wait), else the entry is skipped (entry_price_ran). A channel exit closes
 at the market when that is worth more than EXIT_MARKET_PROFIT dollars, else it works a debit
-limit at entry - EXIT_LIMIT_EDGE until filled or settled (carried across days with its position,
-X4). A material edit of a still-working
-entry (any channel book) cancels it and enters the edited alert afresh (edit_replaced_working).
+limit at entry - EXIT_LIMIT_EDGE, filled when the combo midpoint reaches it, or until settled
+(carried across days with its position, X4). A material edit of a still-working entry (any
+channel book) cancels it and enters the edited alert afresh (edit_replaced_working).
 """
 from __future__ import annotations
 
@@ -115,7 +116,6 @@ class _Meta:
     window: int = 0             # R43 follower entry received out of hours: 1 receipt, 2 open
     fallback: datetime | None = None    # window-2 deadline (next regular open + 5 min)
     alert_price: float | None = None
-    natural: bool = False       # fills on the natural price (f = 0), not the mid
     look: bool = False          # follow entry: at the deadline, one look at the market
     ref: float | None = None    # follow entry: the posted credit, or the mid at placement
     recheck_until: datetime | None = None   # follow exit limit placed without a fresh quote
@@ -313,7 +313,7 @@ def _legs_tuple(legs: list[Leg]) -> tuple:
 class _Book:
     NAME = ""
     ANY_HOURS = False       # R43: orders may fill outside regular hours
-    WAIT_THEN_LOOK = False  # follow entries: natural-price limit, then one market look
+    WAIT_THEN_LOOK = False  # follow entries: a limit (mid fill), then one market look
     WINDOW = ENTRY_WINDOW   # an entry's working time (R43's second window too)
 
     def __init__(self, variant: str, *, name: str | None = None, limits: Limits | None = None):
@@ -480,7 +480,7 @@ class _Book:
         follow = self.WAIT_THEN_LOOK
         meta = _Meta(key, "entry", now, mid_pending=a.credit is None,
                      window=1 if fallback else 0, fallback=fallback, alert_price=a.credit,
-                     natural=follow, look=follow,
+                     look=follow,
                      ref=(a.credit if a.credit is not None else mid) if follow else None)
         return [ctx.place(order, meta, max_loss, collateral)]
 
@@ -583,8 +583,9 @@ class FollowBook(_Book):
     """Copies every alert: 1 contract, no governor, no cap, exits only on the channel.
 
     Entry (owner ruling 2026-12-06): a credit limit at exactly the alert's credit, working
-    FOLLOW_ENTRY_WAIT from the decision at any hour and filling at that limit when the natural
-    credit (combo bid) reaches it. Unfilled, one look at the market (_Book._look): within
+    FOLLOW_ENTRY_WAIT from the decision at any hour and filling at that limit when the combo
+    midpoint reaches it (owner ruling 2026-12-06; the look below is a market order, at the
+    natural credit). Unfilled, one look at the market (_Book._look): within
     TAKE_TOLERANCE of the posted credit it fills at the natural credit
     (filled_at_market_after_wait, subject to fits_at), else entry_price_ran. An alert without a
     credit fills at the mid of the first leg-complete live quote, else the same look against
@@ -592,8 +593,8 @@ class FollowBook(_Book):
 
     Exit: a channel exit closes at the market (an urgent close, repriced every URGENT_REPRICE,
     reason channel_exit) when (entry - natural debit) x 100 x qty > EXIT_MARKET_PROFIT; else a
-    debit limit at entry - EXIT_LIMIT_EDGE (reason channel_exit_limit), never repriced, working
-    to the position's settlement (carried across days with it; cancelled there). Placed
+    debit limit at entry - EXIT_LIMIT_EDGE (reason channel_exit_limit), never repriced, filling
+    at that limit when the combo midpoint reaches it, working to the position's settlement (carried across days with it; cancelled there). Placed
     without a fresh quote, the limit is re-checked each tick for EXIT_RECHECK and replaced by a
     market close at the first fresh quote worth more than EXIT_MARKET_PROFIT (the recheck does
     not carry to the next day)."""
@@ -640,7 +641,7 @@ class FollowBook(_Book):
         # works until filled or the position settles (carried across days until then, X4)
         order = ctx.new_order(key, legs, limit, False, now, settlement_of(pos.expiry), "close",
                               self.ANY_HOURS)
-        meta = _Meta(key, "channel_exit_limit", now, natural=True,
+        meta = _Meta(key, "channel_exit_limit", now,
                      recheck_until=now + EXIT_RECHECK if cq is None else None)
         ctx.decisions.append(DecisionRow(now, key, False, ("exit_limit_working",), limit,
                                          pos.entry_credit, _legs_tuple(pos.legs)))

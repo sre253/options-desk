@@ -339,9 +339,9 @@ def _fill_step(ctx: BookCtx, now: datetime) -> None:
             continue
         if meta.recheck_until is not None and now <= meta.recheck_until:
             continue    # a follow exit limit placed blind: FollowBook.manage decides first
-        # follow entries and exit limits fill on the natural price (f = 0: the combo bid
-        # reaches a credit limit, the combo ask a debit limit); the rest at the mid
-        price = try_fill(order, now, quotes, f=0.0 if meta.natural else 0.5)
+        # every limit fills at its limit once the combo mid reaches it (owner ruling
+        # 2026-12-06: follow entry and exit limits too)
+        price = try_fill(order, now, quotes, f=0.5)
         if price is not None:
             ctx.apply_fill(order, price, now)
 
@@ -432,7 +432,7 @@ def _carry_row(ctx: BookCtx, t, pos: Position, pnl: float | None) -> dict:
         m = ctx.meta[wc.id]
         close = dict(purpose=wc.purpose, limit=wc.limit, is_credit=wc.is_credit,
                      reason=m.reason, deadline=_utc(wc.deadline), created_at=_utc(wc.created_at),
-                     priced_at=_utc(m.priced_at), natural=m.natural, any_hours=wc.any_hours,
+                     priced_at=_utc(m.priced_at), any_hours=wc.any_hours,
                      legs=_legs_json(wc.legs))
     book = dict(ctx.carried_state.get(t.key, {}))
     book.update(pending_urgent=ctx.pending_urgent.get(t.key),
@@ -526,7 +526,7 @@ def _restore(ctx: BookCtx, rows: list[dict], now: datetime, day: date, past: dic
             legs = [Leg(s, side, q) for s, side, q in c["legs"]]
             order = ctx.new_order(key, legs, c["limit"], c["is_credit"], _iso(c["created_at"]),
                                   settlement_time(pos.expiry), "close", c["any_hours"])
-            ctx.place(order, _Meta(key, c["reason"], _iso(c["priced_at"]), natural=c["natural"]))
+            ctx.place(order, _Meta(key, c["reason"], _iso(c["priced_at"])))
 
 
 def run_replay(inp: ReplayInput, books: list,

@@ -427,8 +427,8 @@ def rows(result, code):
     return [d for d in result.decisions if d.reasons == (code,)]
 
 
-def test_follow_limit_fills_when_the_natural_credit_reaches_the_posted_credit():
-    # natural 7.10 (mid 7.25) for 90 s, then 7.30: the limit fills there at the posted 7.30
+def test_follow_limit_fills_when_the_mid_reaches_the_posted_credit():
+    # mid 7.25 (natural 7.10) for 90 s, then mid 7.35: the limit fills there at the posted 7.30
     quotes = (spread(7410, 7430, at(10, 0), at(10, 1, 29), 7.10, 7.40)
               + spread(7410, 7430, at(10, 1, 30), at(10, 2), 7.30, 7.40))
     res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [FollowBook("unlimited")])
@@ -441,8 +441,18 @@ def test_follow_limit_fills_when_the_natural_credit_reaches_the_posted_credit():
     assert rows(f, "filled_at_market_after_wait") == []
 
 
-def test_follow_mid_at_the_limit_with_the_natural_below_does_not_fill():
+def test_follow_entry_fills_at_the_limit_when_the_mid_reaches_it_and_the_natural_does_not():
+    # owner ruling 2026-12-06: follow limits fill at the midpoint
     quotes = spread(7410, 7430, at(10, 0), at(10, 4, 50), 7.20, 7.50)     # mid 7.35 >= 7.30
+    res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [FollowBook("unlimited")])
+    f = res["t1_follow/unlimited"]
+    [t] = f.trades
+    assert t.entry == pytest.approx(7.30) and t.opened_at == at(10, 0, 2)
+    assert rows(f, "filled_at_market_after_wait") == [] and rows(f, "entry_unfilled") == []
+
+
+def test_follow_mid_below_the_limit_does_not_fill():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 4, 50), 7.20, 7.38)     # mid 7.29 < 7.30
     res = run([ev(1, ENTRY_A, at(10, 0))], quotes, [FollowBook("unlimited")])
     f = res["t1_follow/unlimited"]
     assert f.trades == []
@@ -658,6 +668,15 @@ def test_follow_exit_with_5_dollars_profit_works_a_limit_that_fills_when_the_ask
     assert (t.reason, t.closed_at) == ("channel_exit_limit", at(11, 10, 1))
     assert t.exit == pytest.approx(7.20)
     assert rows(f, "exit_at_market") == []
+
+
+def test_follow_exit_limit_fills_when_the_mid_reaches_it_and_the_natural_does_not():
+    quotes = spread(7410, 7430, at(11, 0), at(11, 1), 7.10, 7.25)   # natural +$5, mid 7.175
+    f = follow_exit(quotes)
+    [d] = rows(f, "exit_limit_working")
+    assert d.price == pytest.approx(7.20)
+    [t] = f.trades
+    assert (t.reason, t.exit, t.closed_at) == ("channel_exit_limit", 7.20, at(11, 0, 2))
 
 
 def test_follow_exit_limit_never_filled_is_cancelled_at_settlement():

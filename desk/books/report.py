@@ -56,14 +56,16 @@ SIGN = ("Sign convention: differences are disciplined minus follower. The follow
         "is the follower's raw P&L and enters the total as -(follower P&L).")
 NOTES = [
     "- Ruling (owner, 2026-12-06, replacing R50's market entry): the follow books work a credit "
-    "limit at exactly the alert's credit for 5 minutes, filling when the natural credit (combo "
-    "bid) reaches it. Unfilled, they look at the market once: within 0.25 of the alert's credit "
-    "they fill at the natural credit (filled_at_market_after_wait), else skip (entry_price_ran). "
-    "A material edit of a still-working entry replaces it (edit_replaced_working). A channel "
-    "exit closes at the market when that is worth more than $10, else a debit limit at entry - "
-    "0.10 works until filled or settled. The alert's credit is reported as alert_price; "
-    "slippage is entry - alert_price (mostly 0; negative: filled below the alert after the "
-    "wait). The disciplined books use the alert's price.",
+    "limit at exactly the alert's credit for 5 minutes, filling (at the limit) when the combo "
+    "midpoint reaches it (ruling 2026-12-06: follow limits fill at the midpoint). Unfilled, "
+    "they look at the market once: within 0.25 of the alert's credit they fill at the natural "
+    "credit (filled_at_market_after_wait), else skip (entry_price_ran). A material edit of a "
+    "still-working entry replaces it (edit_replaced_working). A channel exit closes at the "
+    "market when that is worth more than $10 at the natural debit, else a debit limit at "
+    "entry - 0.10 works until the combo midpoint reaches it or the position settles. The "
+    "alert's credit is reported as alert_price; slippage is entry - alert_price (mostly 0; "
+    "negative: filled below the alert after the wait). The disciplined books use the alert's "
+    "price.",
     "- Ruling R43 (owner, 2026-12-03): t1_follow acts on every alert as it is received, pre- and "
     "after-market included, on live quotes for every leg; if none existed in the 5-minute "
     "window (that market was shut), it gets a second window at the next open + 5 minutes.",
