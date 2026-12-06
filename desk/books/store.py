@@ -1,9 +1,13 @@
 """books.db: recorded quotes, watched contracts, settlements, alert cursors and recorder events.
 Timestamps are UTC ISO-8601 text; expiry/day are ISO dates.
 
+book_carry (X4): the open positions each account carries out of a day's final replay, one JSON
+row per position (desk.books.replay carry rows), read by the next session's replay.
+
 quotes (Ruling R33): one row per distinct quote (symbol, ts, bid, ask, last), where ts is the
 exchange quoteTime. seen_first/seen_last are the poll times it was first and last observed: a
 repeat poll of an unchanged quote moves seen_last instead of inserting."""
+import json
 import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -40,6 +44,9 @@ create table if not exists alerts_sent (
 create table if not exists book_days (
     account text not null, day text not null, pnl real, trades int, wins int, losses int,
     worst_loss real, breach int, realised real, marked real, primary key (account, day));
+create table if not exists book_carry (
+    day text not null, account text not null, key text not null, json text not null,
+    primary key (day, account, key));
 create table if not exists paper_outbox (
     day text not null, seq int not null, key text not null, text text not null,
     primary key (day, seq));
@@ -330,6 +337,26 @@ class BooksStore:
                 [{"realised": r.get("pnl"), "marked": 0.0, **r,
                   "day": r["day"].isoformat() if isinstance(r["day"], date) else r["day"]}
                  for r in rows])
+
+    def put_carry(self, day: date, account: str, rows: list[dict]) -> None:
+        """The positions `account` carries out of `day` (desk.books.replay carry rows, each with
+        a "key"): replaces that (day, account)'s earlier copy, so a re-run is idempotent."""
+        with self.conn:
+            self.conn.execute("delete from book_carry where day=? and account=?",
+                              (day.isoformat(), account))
+            self.conn.executemany(
+                "insert into book_carry (day, account, key, json) values (?, ?, ?, ?)",
+                [(day.isoformat(), account, r["key"], json.dumps(r, sort_keys=True))
+                 for r in rows])
+
+    def carry(self, day: date) -> dict[str, list[dict]]:
+        """account -> the rows carried out of `day`, by key."""
+        out: dict[str, list[dict]] = {}
+        for r in self.conn.execute(
+                "select account, json from book_carry where day=? order by account, key",
+                (day.isoformat(),)):
+            out.setdefault(r[0], []).append(json.loads(r[1]))
+        return out
 
     def has_quote_index(self) -> bool:
         return self.conn.execute("select 1 from sqlite_master where type='index' and name=?",

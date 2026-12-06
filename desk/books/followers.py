@@ -12,7 +12,8 @@ market once (the first leg-complete live quote at or after the deadline, within 
 natural credit within TAKE_TOLERANCE of the posted credit fills there
 (filled_at_market_after_wait), else the entry is skipped (entry_price_ran). A channel exit closes
 at the market when that is worth more than EXIT_MARKET_PROFIT dollars, else it works a debit
-limit at entry - EXIT_LIMIT_EDGE until filled or settled. A material edit of a still-working
+limit at entry - EXIT_LIMIT_EDGE until filled or settled (carried across days with its position,
+X4). A material edit of a still-working
 entry (any channel book) cancels it and enters the edited alert afresh (edit_replaced_working).
 """
 from __future__ import annotations
@@ -68,6 +69,9 @@ class TradeRecord:
     inferred_link: bool
     alert_price: float | None = None    # the alert's own credit (both books; None if absent)
     legs: tuple = ()        # the opening order's legs: (symbol, side, qty), for the live alerts
+    # X4: a trade carried in from an earlier day: its P&L at that day's end (pnl stays the full
+    # P&L since entry; the day's share is pnl - prev_pnl). None: entered in this replay.
+    prev_pnl: float | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +103,7 @@ class _Trade:
     inferred: bool = False
     alert_price: float | None = None
     legs: tuple = ()
+    prev_pnl: float | None = None   # carried in (X4): the trade's P&L at the previous day's end
 
 
 @dataclass
@@ -158,6 +163,7 @@ class BookCtx:
     live_seen: set[str] = field(default_factory=set)              # window-1 orders that saw live quotes
     deferred: list[tuple] = field(default_factory=list)          # (act_at, keys, inferred), C1
     own: dict = field(default_factory=dict)                       # own books' per-day state
+    carried_state: dict = field(default_factory=dict)             # X4: key -> carried book state
     seq: int = 0
 
     def latest(self, symbols, now: datetime) -> dict:
@@ -256,6 +262,11 @@ class BookCtx:
 def _material(a: EntryAlert) -> tuple:
     """What an edit must change to be a new decision: contract, strikes, credit, expiry."""
     return (a.underlying, a.right, a.short, a.long, a.credit, a.expiry_rule)
+
+
+def settlement_of(day: date) -> datetime:
+    """A day's settlement time: its close (early close honoured) + 15 min."""
+    return datetime.combine(day, early_close(day) or CLOSE, ET) + timedelta(minutes=15)
 
 
 def close_legs(legs: list[Leg]) -> list[Leg]:
@@ -582,9 +593,10 @@ class FollowBook(_Book):
     Exit: a channel exit closes at the market (an urgent close, repriced every URGENT_REPRICE,
     reason channel_exit) when (entry - natural debit) x 100 x qty > EXIT_MARKET_PROFIT; else a
     debit limit at entry - EXIT_LIMIT_EDGE (reason channel_exit_limit), never repriced, working
-    to the settlement time (cancelled there). Placed without a fresh quote, the limit is
-    re-checked each tick for EXIT_RECHECK and replaced by a market close at the first fresh
-    quote worth more than EXIT_MARKET_PROFIT."""
+    to the position's settlement (carried across days with it; cancelled there). Placed
+    without a fresh quote, the limit is re-checked each tick for EXIT_RECHECK and replaced by a
+    market close at the first fresh quote worth more than EXIT_MARKET_PROFIT (the recheck does
+    not carry to the next day)."""
     NAME = "t1_follow"
     ANY_HOURS = True        # R43: fills as and when the alerts appear, pre and after market too
     WAIT_THEN_LOOK = True
@@ -625,8 +637,8 @@ class FollowBook(_Book):
         if cq is not None and self._profit(pos, cq[1]) > EXIT_MARKET_PROFIT:
             return self._market_exit(key, cq[1], now, ctx)
         limit = _floor_cent(pos.entry_credit - EXIT_LIMIT_EDGE)
-        # X4 will carry positions across days; until then this day's settlement ends it
-        order = ctx.new_order(key, legs, limit, False, now, ctx.shared.settle_at, "close",
+        # works until filled or the position settles (carried across days until then, X4)
+        order = ctx.new_order(key, legs, limit, False, now, settlement_of(pos.expiry), "close",
                               self.ANY_HOURS)
         meta = _Meta(key, "channel_exit_limit", now, natural=True,
                      recheck_until=now + EXIT_RECHECK if cq is None else None)

@@ -134,7 +134,7 @@ def test_own_section_separates_marked_open_trades_from_realised_pnl():
     assert "| rc_fade/10k | rc_fade:20261204:1 |" in marked and "-21.30" in marked
 
 
-def test_premium_note_states_governor_effects_of_no_carry():
+def test_premium_note_states_governor_effects_of_the_carry():
     from desk.books.report import PREMIUM_NOTE
     assert "position_open" in PREMIUM_NOTE and "open-risk cap" in PREMIUM_NOTE
-    assert "daily-cap reserve" in PREMIUM_NOTE and "upper bounds" in PREMIUM_NOTE
+    assert "daily-cap reserve" in PREMIUM_NOTE and "carried into the next session" in PREMIUM_NOTE

@@ -10,9 +10,22 @@ position are skipped to the next alert. Each tick: (1) try_fill every working
 order, (2) each book's on_tick, (3) settlement at the settlement time, (4) a mark on whole minutes
 (before 09:30 only refreshing an open position's last mark; no ledger point). Every book gets its own fresh account;
 books share only read-only inputs.
+
+Carry (X4, owner ruling 2026-12-06): positions open at a day's end are carried until exited or
+expired. Each BookResult lists them as JSON-ready `carry` rows (position, trade, working close
+order, book state, last mark and the trade's P&L then, prev_pnl); books.db keeps them in
+book_carry and the next session's ReplayInput.carried restores them at its first tick at or after
+the previous settlement time (a day's events read before then were that day's). Carried positions
+are marked, risk-counted and settle as any other, keep their book's exit rules and their working
+close (its deadline the position's own settlement), and a channel exit links to them (OpenRef);
+they make no new entry or fill rows. The day's e0 is the balance plus their previous P&L. One
+whose expiry is before the day settles at that expiry's recorded value (settled_late), else is
+dropped (expired_unsettled). Before 09:30, seconds with positions but no working order are
+stepped a minute at a time.
 """
 from __future__ import annotations
 
+import logging
 import sqlite3
 from bisect import bisect_right
 from dataclasses import dataclass, field, replace
@@ -21,17 +34,20 @@ from typing import Protocol
 
 from desk.alerts_rc import (EntryAlert, OpenRef, _norm_symbol, link_exit, parse,
                             resolve_alert_expiry)
-from desk.books.account import DayRecord, EquityPoint, SimAccount
+from desk.books.account import DayRecord, EquityPoint, Position, SimAccount, parse_occ_schwab
 from desk.books.calendar import early_close, is_session, load_events
-from desk.books.followers import (AlertKey, BookCtx, DecisionRow, Shared, TradeRecord,
-                                  alert_key)
+from desk.books.followers import (AlertKey, BookCtx, DecisionRow, Shared, TradeRecord, _Meta,
+                                  _Trade, alert_key)
 from desk.books.governor import underlying
 from desk.books.model import Quote
-from desk.books.sim import CLOSE, ET, OPEN, combo_quote, try_fill
+from desk.books.sim import CLOSE, ET, OPEN, Leg, combo_quote, try_fill
+
+log = logging.getLogger(__name__)
+CARRIED = "carried"     # _shared owner code of a carried position's key
 
 __all__ = ["AlertKey", "BookResult", "ChannelEventRow", "DecisionRow", "ListQuoteSource",
            "QuoteSource", "ReplayInput", "SqliteQuoteSource", "TradeRecord", "load_replay_input",
-           "run_replay", "settlement_time"]
+           "load_carry", "run_replay", "settlement_time"]
 
 DAILY_SYMBOLS = ("$XSP", "SPY")    # daily bars loaded for the own books (rc_fade, premium)
 DAILY_BARS = 60
@@ -171,6 +187,10 @@ class ReplayInput:
     screens: dict = field(default_factory=dict)
     # daily bars before the day, oldest first: symbol -> [DailyBar] (own books; "$XSP", "SPY")
     daily: dict = field(default_factory=dict)
+    # X4: account -> carry rows of the previous session (BookResult.carry, book_carry)
+    carried: dict = field(default_factory=dict)
+    # recorded settlements of the carried positions' expiries before the day: date -> values
+    past_settlements: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -183,6 +203,7 @@ class BookResult:
     open_marks: dict = field(default_factory=dict)  # AlertKey -> per-spread cost_to_close at the final mark (open trades)
     open_qty: dict = field(default_factory=dict)    # AlertKey -> contracts of each open trade
     entries: dict = field(default_factory=dict)     # own books: key -> the accepted entry (own.py)
+    carry: list = field(default_factory=list)       # X4: rows of the positions open at the end
 
 
 def settlement_time(day: date) -> datetime:
@@ -229,13 +250,17 @@ def _exit_screens(screens: dict, events: list[ChannelEventRow], parsed: dict) ->
     return out
 
 
-def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Shared:
-    """Duplicates and channel-level exit links, computed once for every book."""
+def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict,
+            carried_refs: list[OpenRef] = ()) -> Shared:
+    """Duplicates and channel-level exit links, computed once for every book. carried_refs:
+    the carried positions, open before the day's events; an exit linking one is this day's when
+    read at or after the previous settlement time (before it, the previous day applied it)."""
     seen, dups, links = set(), set(), {}
-    open_refs: list[OpenRef] = []
+    open_refs: list[OpenRef] = list(carried_refs)
     prev = prev_session(inp.day)
     close_at, prev_close, prev_settle = close_time(inp.day), close_time(prev), settlement_time(prev)
-    owners: dict[AlertKey, str | None] = {}     # entry key -> None (this day) or the owner code
+    # entry key -> None (this day), CARRIED, or the owner code
+    owners: dict[AlertKey, str | None] = {r.key: CARRIED for r in carried_refs}
     skipped: dict = {}
     end = settlement_time(inp.day)
     screens = _exit_screens(inp.screens, events, parsed)
@@ -276,7 +301,8 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict) -> Sh
             open_refs = [r for r in open_refs if r.key not in keys]
             # an exit belongs to the replay owning the entry it links to; unlinked and read
             # before the previous settlement time, it is the previous session's
-            mine = tuple(k for k in keys if owners.get(k) is None)
+            mine = tuple(k for k in keys if owners.get(k) is None
+                         or (owners.get(k) == CARRIED and ev.read_at >= prev_settle))
             if not mine and keys:
                 skipped[(ev.id, j)] = ("exit_next_session"
                                        if all(owners.get(k) == "entry_next_session" for k in keys)
@@ -320,6 +346,11 @@ def _fill_step(ctx: BookCtx, now: datetime) -> None:
             ctx.apply_fill(order, price, now)
 
 
+def _settle_value(pos, settlements: dict) -> float | None:
+    """Recorded settlements are PM values; an AM-settled SPX monthly stays unsettled."""
+    return None if pos.root == "SPX" else settlements.get(underlying(pos.root))
+
+
 def _settle(ctx: BookCtx, now: datetime, settlements: dict, day: date) -> None:
     acct = ctx.account
     for key in sorted(acct.positions):
@@ -331,8 +362,7 @@ def _settle(ctx: BookCtx, now: datetime, settlements: dict, day: date) -> None:
             acct.cancel(wc.id)
             if ctx.meta[wc.id].reason == "channel_exit_limit":
                 ctx.log(now, key, "exit_limit_cancelled")
-        # recorded settlements are PM values; an AM-settled SPX monthly stays unsettled
-        value = None if pos.root == "SPX" else settlements.get(underlying(pos.root))
+        value = _settle_value(pos, settlements)
         t = ctx.trades[key]
         if value is None:
             t.reason = "unsettled"
@@ -361,27 +391,142 @@ def _result(ctx: BookCtx, day: date) -> BookResult:
     """Recorded money figures (trade P&L, equity, day record) are rounded to the cent; the
     account keeps its own unrounded arithmetic."""
     acct = ctx.account
-    trades = []
+    trades, carry = [], []
     open_marks, open_qty = {}, {}
     for t in sorted(ctx.trades.values(), key=lambda t: (t.opened_at, t.key)):
-        if t.closed_at is None:          # still open: report at the last mark
+        if t.closed_at is None and t.key in acct.positions:     # open: at the last mark
             pos = acct.positions[t.key]
             cost = pos.last_cost if pos.last_cost is not None else pos.entry_credit
             pnl = (pos.entry_credit - cost) * 100 * pos.qty - t.open_commission
             open_marks[t.key], open_qty[t.key] = cost, pos.qty
             trades.append(TradeRecord(t.key, t.opened_at, t.entry, None, cost,
                                       t.reason or "open", _cents(pnl), t.inferred,
-                                      t.alert_price, t.legs))
-        else:
+                                      t.alert_price, t.legs, t.prev_pnl))
+            carry.append(_carry_row(ctx, t, pos, _cents(pnl)))
+        else:       # closed, or a carried position dropped unsettled (expired_unsettled)
             trades.append(TradeRecord(t.key, t.opened_at, t.entry, t.closed_at, t.exit,
                                       t.reason, _cents(t.pnl), t.inferred, t.alert_price,
-                                      t.legs))
+                                      t.legs, t.prev_pnl))
     equity = [replace(p, equity=_cents(p.equity)) for p in acct.equity_ledger]
     d = acct.day_record(day)
     d = replace(d, e0=_cents(d.e0), worst_marked_loss=_cents(d.worst_marked_loss),
                 worst_with_working=_cents(d.worst_with_working))
     return BookResult(acct.name, trades, equity, list(ctx.decisions), d, open_marks, open_qty,
-                      dict(ctx.own.get("entries", {})))
+                      dict(ctx.own.get("entries", {})), sorted(carry, key=lambda r: r["key"]))
+
+
+# --- carry (X4) ----------------------------------------------------------------------------
+def _utc(ts: datetime) -> str:
+    return ts.astimezone(timezone.utc).isoformat()
+
+
+def _legs_json(legs) -> list:
+    return [[l.symbol, l.side, l.qty] for l in legs]
+
+
+def _carry_row(ctx: BookCtx, t, pos: Position, pnl: float | None) -> dict:
+    """One open position as a JSON-ready book_carry row."""
+    wc = ctx.working_for(t.key, "close")
+    close = None
+    if wc is not None:      # e.g. the follow exit limit; its recheck does not carry
+        m = ctx.meta[wc.id]
+        close = dict(purpose=wc.purpose, limit=wc.limit, is_credit=wc.is_credit,
+                     reason=m.reason, deadline=_utc(wc.deadline), created_at=_utc(wc.created_at),
+                     priced_at=_utc(m.priced_at), natural=m.natural, any_hours=wc.any_hours,
+                     legs=_legs_json(wc.legs))
+    book = dict(ctx.carried_state.get(t.key, {}))
+    book.update(pending_urgent=ctx.pending_urgent.get(t.key),
+                channel_exited=t.key in ctx.channel_exited)
+    entry = ctx.own.get("entries", {}).get(t.key)
+    if entry is not None:   # own books: the exit plan as accepted (their rules re-derive it)
+        book["own"] = dict(take_profit=entry["take_profit"], stop=entry["stop"],
+                           time_exit=_utc(entry["time_exit"]))
+    return dict(key=t.key, legs=_legs_json(pos.legs), width=pos.width,
+                entry_credit=pos.entry_credit, opened_at=_utc(pos.opened_at),
+                expiry=pos.expiry.isoformat(), root=pos.root, style=pos.style, qty=pos.qty,
+                last_cost=pos.last_cost,
+                trade=dict(entry=t.entry, open_commission=t.open_commission, side=list(t.side),
+                           alert_price=t.alert_price, legs=[list(l) for l in t.legs],
+                           inferred=t.inferred),
+                close=close, book=book, prev_pnl=pnl)
+
+
+def _row_dropped(r: dict, day: date, past: dict) -> bool:
+    """A carried row whose expiry is before the day with no recorded settlement."""
+    expiry = date.fromisoformat(r["expiry"])
+    if expiry >= day:
+        return False
+    return _settle_value(_position(r), past.get(expiry, {})) is None
+
+
+def _position(r: dict) -> Position:
+    return Position(r["key"], [Leg(s, side, q) for s, side, q in r["legs"]], r["width"],
+                    r["entry_credit"], _iso(r["opened_at"]), date.fromisoformat(r["expiry"]),
+                    r["root"], r["style"], r["qty"], r["last_cost"])
+
+
+def _carried_refs(rows_by_account: dict) -> list[OpenRef]:
+    """One OpenRef per carried two-leg spread (any account), unless a channel exit already
+    linked it."""
+    rows, exited = {}, set()
+    for acct in sorted(rows_by_account):
+        for r in rows_by_account[acct]:
+            if r.get("book", {}).get("channel_exited"):
+                exited.add(r["key"])
+            if len(r["legs"]) == 2:
+                rows.setdefault(r["key"], r)
+    refs = []
+    for key, r in sorted(rows.items(), key=lambda kv: (kv[1]["opened_at"], kv[0])):
+        if key in exited:
+            continue
+        sides = {side: parse_occ_schwab(sym) for sym, side, _ in r["legs"]}
+        if set(sides) != {"sell", "buy"}:
+            continue
+        root, expiry, right, short = sides["sell"]
+        refs.append(OpenRef(key, underlying(root), right, short, sides["buy"][3], expiry,
+                            _iso(r["opened_at"])))
+    return refs
+
+
+def _restore(ctx: BookCtx, rows: list[dict], now: datetime, day: date, past: dict) -> None:
+    """Re-open the carried positions in this day's account (before its first tick)."""
+    acct = ctx.account
+    for r in sorted(rows, key=lambda r: r["key"]):
+        key, pos, tr = r["key"], _position(r), r["trade"]
+        t = _Trade(key, pos.opened_at, tr["entry"], tr["open_commission"], tuple(tr["side"]),
+                   inferred=tr["inferred"], alert_price=tr["alert_price"],
+                   legs=tuple(tuple(l) for l in tr["legs"]), prev_pnl=r["prev_pnl"])
+        ctx.trades[key] = t
+        book = r.get("book", {})
+        ctx.carried_state[key] = {k: v for k, v in book.items()
+                                  if k not in ("pending_urgent", "channel_exited")}
+        if book.get("channel_exited"):
+            ctx.channel_exited.add(key)
+        if pos.expiry < day:
+            value = _settle_value(pos, past.get(pos.expiry, {}))
+            if value is None:
+                t.reason, t.exit, t.pnl = "expired_unsettled", pos.last_cost, r["prev_pnl"]
+                ctx.log(now, key, "expired_unsettled")
+                log.warning("carried position expired_unsettled, dropped: %s %s (expiry %s)",
+                            acct.name, key, pos.expiry.isoformat())
+                continue
+            acct.positions[key] = pos
+            acct.realised -= t.open_commission      # paid on the entry day: equity continues
+            at = settlement_time(pos.expiry)
+            pnl = acct.settle(key, value, at)
+            t.closed_at, t.reason, t.pnl = at, "settled_late", pnl - t.open_commission
+            t.exit = round(pos.entry_credit - pnl / (100 * pos.qty), 6)
+            continue
+        acct.positions[key] = pos
+        acct.realised -= t.open_commission
+        if book.get("pending_urgent"):
+            ctx.pending_urgent[key] = book["pending_urgent"]
+        c = r.get("close")
+        if c is not None:
+            legs = [Leg(s, side, q) for s, side, q in c["legs"]]
+            order = ctx.new_order(key, legs, c["limit"], c["is_credit"], _iso(c["created_at"]),
+                                  settlement_time(pos.expiry), "close", c["any_hours"])
+            ctx.place(order, _Meta(key, c["reason"], _iso(c["priced_at"]), natural=c["natural"]))
 
 
 def run_replay(inp: ReplayInput, books: list,
@@ -397,25 +542,42 @@ def run_replay(inp: ReplayInput, books: list,
     events = sorted((e for e in inp.events if e.read_at <= end), key=lambda e: (e.read_at, e.id))
     start = min([open_] + [e.read_at.astimezone(ET).replace(microsecond=0) for e in events[:1]])
     parsed = {e.id: (parse(e.text) if e.kind != "delete" else []) for e in events}
-    shared = _shared(inp, events, parsed)
-
-    runs = []
     names = [b.account_name for b in books]
     if len(set(names)) != len(names):
         raise ValueError(f"duplicate account names: {names}")
+    carried = {n: list(inp.carried[n]) for n in names if inp.carried.get(n)}
+    shared = _shared(inp, events, parsed, _carried_refs(carried))
+
+    runs = []
     for book in books:
         acct = SimAccount(book.account_name, book.limits)
-        acct.start_day(inp.prev_close.get(acct.name, float(book.limits.balance or 0.0)))
+        rows = carried.get(acct.name, [])
+        # carried: the day starts from the previous day's end (balance + carried P&L then)
+        e0 = float(book.limits.balance or 0.0) + sum(
+            r["prev_pnl"] or 0.0 for r in rows
+            if not _row_dropped(r, inp.day, inp.past_settlements))
+        acct.start_day(inp.prev_close.get(acct.name, e0))
         runs.append((book, BookCtx(acct, shared)))
+    # restored at the first tick at/after the previous settlement (the previous replay's end)
+    carry_at = max(start, settlement_time(prev_session(inp.day))) if carried else None
 
     i, now = 0, start
     while now <= stop:
+        if carry_at is not None and now >= carry_at:
+            for _, ctx in runs:
+                if ctx.account.name in carried:
+                    _restore(ctx, carried[ctx.account.name], now, inp.day, inp.past_settlements)
+            carry_at = None
         # held R42 alerts are decided at 09:45, so they never need a pre-open tick; a pending
         # deferred (screenshot-linked) exit does, so overdue exits keep their time order
-        if now < open_ and not any(ctx.account.working or ctx.account.positions or ctx.deferred
-                                   for _, ctx in runs):
+        if now < open_ and not any(ctx.account.working or ctx.deferred for _, ctx in runs):
             nxt = events[i].read_at.astimezone(ET).replace(microsecond=0) if i < len(events) \
                 else open_
+            if carry_at is not None:
+                nxt = min(nxt, carry_at)
+            if any(ctx.account.positions for _, ctx in runs):
+                # positions alone: a minute at a time (their pre-open marks), else every second
+                nxt = min(nxt, now.replace(second=0, microsecond=0) + timedelta(minutes=1))
             if nxt > now:
                 now = min(nxt, open_)
                 continue
@@ -437,6 +599,10 @@ def run_replay(inp: ReplayInput, books: list,
                 if now >= open_ or ctx.account.positions:
                     _mark(ctx, now, pre_open=now < open_)
         now += timedelta(seconds=1)
+    if carry_at is not None:        # stopped before the previous settlement: restore anyway
+        for _, ctx in runs:
+            if ctx.account.name in carried:
+                _restore(ctx, carried[ctx.account.name], stop, inp.day, inp.past_settlements)
     return {ctx.account.name: _result(ctx, inp.day) for _, ctx in runs}
 
 
@@ -450,8 +616,25 @@ def _aware(d: datetime) -> datetime:
     return d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d
 
 
+def load_carry(store, day: date) -> tuple[dict, dict]:
+    """(carried, past_settlements) for `day`: book_carry rows of the previous session (empty
+    without the table or rows) and the recorded settlements of their expiries before `day`."""
+    from desk.books.store import BooksStore
+    try:        # unbound: works for any store with a .conn (the report's read-only handle too)
+        carried = BooksStore.carry(store, prev_session(day))
+    except sqlite3.OperationalError:    # a books.db from before the book_carry table
+        return {}, {}
+    past: dict = {}
+    for d in sorted({r["expiry"] for rows in carried.values() for r in rows
+                     if r["expiry"] < day.isoformat()}):
+        past[date.fromisoformat(d)] = {r[0]: float(r[1]) for r in store.conn.execute(
+            "select underlying, value from settlements where day=? order by underlying", (d,))}
+    return carried, past
+
+
 def load_replay_input(store, channels_db: str, day: date,
-                      channel: str | None = None) -> ReplayInput:
+                      channel: str | None = None, carry: bool = True) -> ReplayInput:
+    """carry: restore the previous session's book_carry rows (X4)."""
     if channel is None:
         from desk.books.settings import BooksSettings
         channel = BooksSettings.model_fields["FOLLOW_CHANNEL"].default
@@ -487,5 +670,6 @@ def load_replay_input(store, channels_db: str, day: date,
             bars = []
         if bars:
             daily[sym] = bars
+    carried, past = load_carry(store, day) if carry else ({}, {})
     return ReplayInput(day, events, quotes, settlements, {},
-                       tuple(load_events()), screens, daily)
+                       tuple(load_events()), screens, daily, carried, past)

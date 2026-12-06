@@ -470,13 +470,13 @@ def test_replay_reports_the_position_open_at_day_end():
     assert run_replay(inp, [PremiumBook("10k")]) == run_replay(inp, [PremiumBook("10k")])
 
 
-def test_report_premium_section_states_no_carry():
+def test_report_premium_section_states_the_carry():
     from desk.books.report import render
     inp = ReplayInput(DAY, [], ListQuoteSource(base(t1=END)), {"XSP": H}, {}, daily=daily())
     res = run_replay(inp, [PremiumBook("10k")])
     text = render(DAY, [("own", [], res, True)])
     sec = text[text.index("## Own books: premium"):]
-    assert "not carried across days" in sec and "marked, unrealised" in sec
+    assert "Positions carry across days" in sec and "marked, unrealised" in sec
     marked = sec[sec.index("### Open at replay end"):sec.index("### Decisions")]
     assert "| premium/10k | premium:20261207:0 |" in marked
 
@@ -616,6 +616,5 @@ def test_entry_record_carries_the_spec_why_line():
                         "exp 2026-12-11")
     assert lines[1] == "SELL 673P / BUY 672P   qty 1"
     assert lines[4].endswith("Time exit: 12/10 15:30 ET")
-    assert lines[5] == ("Multi-day: paper replay stops at today's close; no follow-ups after "
-                        "today.")
+    assert lines[5] == "Multi-day: carried to later days until its exit or expiry."
     assert lines[6] == "Why: " + e["why"]

@@ -43,8 +43,9 @@ class Funnel:
 
 
 def _pnls(res: BookResult, cutoff_marks: dict | None) -> dict[AlertKey, float]:
-    """Per-trade P&L. An open trade is (entry - mark) x 100 x qty minus commissions already
-    paid; the mark is the cutoff mark, else the result's own final mark."""
+    """Per-trade P&L of the day. An open trade is (entry - mark) x 100 x qty minus commissions
+    already paid; the mark is the cutoff mark, else the result's own final mark. A trade carried
+    in from an earlier day counts only its day's share (less its P&L at that day's end)."""
     marks = res.open_marks if cutoff_marks is None else cutoff_marks
     out = {}
     for t in res.trades:
@@ -54,7 +55,7 @@ def _pnls(res: BookResult, cutoff_marks: dict | None) -> dict[AlertKey, float]:
             last = res.open_marks.get(t.key, t.exit if t.exit is not None else t.entry)
             paid = (t.entry - last) * 100 * qty - pnl       # commissions already paid
             pnl = (t.entry - marks[t.key]) * 100 * qty - paid
-        out[t.key] = round(pnl, 2)
+        out[t.key] = round(pnl - (t.prev_pnl or 0.0), 2)
     return out
 
 
@@ -78,6 +79,10 @@ def attribute(follow: BookResult, disc: BookResult,
 
 
 def equity_change(res: BookResult) -> float:
+    """The day's equity change: from the first mark, or from e0 (the previous day's end) when
+    the book carried positions in."""
+    if any(t.prev_pnl is not None for t in res.trades) and res.equity:
+        return res.equity[-1].equity - res.day.e0
     if len(res.equity) >= 2:
         return res.equity[-1].equity - res.equity[0].equity
     return 0.0
@@ -117,5 +122,6 @@ def funnel(result: BookResult, events, channel: str | None = None) -> Funnel:
                 continue
             entries.add(key)
     accepted = {r.key for r in result.decisions if r.accepted}
-    return Funnel(received, len(entries), len(entries & accepted), len(result.trades),
-                  sum(1 for t in result.trades if t.closed_at is not None))
+    new = [t for t in result.trades if t.prev_pnl is None]     # carried-in trades: not today's
+    return Funnel(received, len(entries), len(entries & accepted), len(new),
+                  sum(1 for t in new if t.closed_at is not None))

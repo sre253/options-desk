@@ -390,7 +390,7 @@ def test_report_notes_rulings_placeholder_and_data_quality_counts():
     inp = ReplayInput(DAY, events, ListQuoteSource(quotes), {}, {})
     text = build_report(DAY, inp, res, True)
     assert "R42" in text and "R43" in text and "09:45" in text and "R24" not in text
-    assert "positions are not carried across days" in text
+    assert "positions carry across days" in text
     assert "EM_FRACTION" in text and "1% of spot" in text and "not the ATM straddle" in text
     r = res["t1_follow/unlimited"]
     stale = sum(1 for p in r.equity if p.stale)

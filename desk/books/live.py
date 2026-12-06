@@ -23,8 +23,8 @@ On session days (ET):
   watch table (reason own:<account>, 3 s quotes), send one message per new event of the
   PAPER_ALERT_ACCOUNTS accounts, then read up to SCREEN_READS_PER_RUN pending screenshots
   (when ANTHROPIC_API_KEY is set and the SDK installed), so alerts never wait on Claude:
-  - an own book's accepted entry, in the spec 6.7 format with a "Why" line (premium adds that the
-    paper replay stops at today's close);
+  - an own book's accepted entry, in the spec 6.7 format with a "Why" line (premium adds that it
+    is carried to later days until its exit or expiry);
   - fills, take profit / stop / time / event / channel exits and settlements (one short line);
     an own entry not filled by its deadline;
   - a channel book's entry when decided ("working at {limit}", or the mid without a credit),
@@ -34,7 +34,10 @@ On session days (ET):
   - a correction line when an already-sent event of the same trade changes (I2).
   Every other account appears only in the scorecard.
 - 16:20 ET (13:20 on early closes), once: the full replay; data/reports/books-YYYY-MM-DD.md
-  (beside books.db) and its CSVs; book_days upserted; the day's remaining event messages and the
+  (beside books.db) and its CSVs; book_days upserted (per-day P&L: a carried trade counts
+  pnl - prev_pnl); book_carry written for the day (the positions still open, X4; every later
+  pass of the next session replays with them; without them it warns once "carry missing");
+  the day's remaining event messages and the
   scorecard text saved in paper_outbox. Later runs only retry the outbox, until 23:59 ET; then
   one log line says it was not delivered.
 
@@ -79,8 +82,8 @@ from desk.books.calendar import is_session
 from desk.books.followers import _ceil_cent
 from desk.books.governor import underlying
 from desk.books.replay import close_time, prev_session, settlement_time
-from desk.books.report import (OWN, is_own_account, make_own_books, render, replay_sections,
-                               write_csvs)
+from desk.books.report import (OWN, is_own_account, make_own_books, put_carry, render,
+                               replay_sections, write_csvs)
 from desk.books.scorecard import money
 from desk.books.sim import ET, OPEN
 from desk.books.store import BooksStore
@@ -108,10 +111,11 @@ KINDS = {"replaced": 0, "decision": 1, "fill": 2, "exit_limit": 3, "exit_market"
          "exit": 5, "unfilled": 6, "skipped": 7}
 EXIT_WORDS = {"take_profit": "take profit", "stop": "stop", "time_exit": "time exit",
               "event_exit": "event exit", "channel_exit": "channel exit",
-              "channel_exit_limit": "channel exit (limit)", "settled": "settled"}
+              "channel_exit_limit": "channel exit (limit)", "settled": "settled",
+              "settled_late": "settled late"}
 EXIT_ORDERS = {"exit_at_market": "exit_market", "exit_limit_working": "exit_limit"}
 PREOPEN_SYMBOLS = ("SPY",)
-MULTI_DAY = "Multi-day: paper replay stops at today's close; no follow-ups after today."
+MULTI_DAY = "Multi-day: carried to later days until its exit or expiry."
 MAIN, OWN_CHAT = "main", "own"       # the two Telegram chats (OWN_CHAT only when its id is set)
 CHAT_SETTING = {MAIN: "BOOKS_TELEGRAM_CHAT_ID", OWN_CHAT: "BOOKS_TELEGRAM_OWN_CHAT_ID"}
 _OWN_BOOKS = {b.account_name: b for b in make_own_books()}
@@ -293,8 +297,9 @@ def events_of(day: date, account: str, res) -> list[dict]:
             add(d.ts, d.key, kind, _digest(_legs_id(d.legs), kind), f"[{account}] {msg}", msg)
     for t in res.trades:
         w = t.key in after_wait
-        add(t.opened_at, t.key, "fill", _digest(_legs_id(t.legs)),
-            fill_text(account, t, day, w), fill_summary(account, t, day, w))
+        if t.prev_pnl is None:      # a carried trade's fill was its entry day's (X4)
+            add(t.opened_at, t.key, "fill", _digest(_legs_id(t.legs)),
+                fill_text(account, t, day, w), fill_summary(account, t, day, w))
         if t.closed_at is not None and t.reason in EXIT_WORDS:
             add(t.closed_at, t.key, "exit", _digest(_legs_id(t.legs), t.reason),
                 exit_text(account, t, day), exit_summary(t, day))
@@ -323,19 +328,31 @@ def pending_messages(day: date, sections, sent: set[str], accounts: set[str]) ->
     return out
 
 
+def day_share(t) -> float | None:
+    """A trade's P&L on this day: its full P&L, less the previous day's end P&L when it was
+    carried in (X4), so a trade's daily shares sum to its final P&L."""
+    if t.pnl is None:
+        return None
+    return round(t.pnl - (t.prev_pnl or 0.0), 2)
+
+
 def day_rows(day: date, sections) -> list[dict]:
-    """book_days rows: realised (closed trades), marked (open at their last mark), pnl = both."""
+    """book_days rows, per DAY: realised (the day's share of trades closed today), marked (of
+    trades open at their last mark), pnl = both. trades counts the day's new trades; wins and
+    losses the trades closed today (on their full P&L)."""
     rows = []
     for _, _, res, _ in sections:
         for name, r in sorted(res.items()):
-            pnls = [t.pnl for t in r.trades if t.pnl is not None]
-            done = [t.pnl for t in r.trades if t.closed_at is not None and t.pnl is not None]
-            marked = [t.pnl for t in r.trades if t.closed_at is None and t.pnl is not None]
-            rows.append(dict(account=name, day=day, pnl=round(sum(pnls), 2),
+            shares = [day_share(t) for t in r.trades if t.pnl is not None]
+            done = [day_share(t) for t in r.trades if t.closed_at is not None and t.pnl is not None]
+            marked = [day_share(t) for t in r.trades if t.closed_at is None and t.pnl is not None]
+            full = [t.pnl for t in r.trades if t.closed_at is not None and t.pnl is not None]
+            rows.append(dict(account=name, day=day, pnl=round(sum(shares), 2),
                              realised=round(sum(done), 2), marked=round(sum(marked), 2),
-                             trades=len(r.trades), wins=sum(1 for x in done if x > 0),
-                             losses=sum(1 for x in done if x < 0),
-                             worst_loss=round(min([0.0] + pnls), 2), breach=int(r.day.breach)))
+                             trades=sum(1 for t in r.trades if t.prev_pnl is None),
+                             wins=sum(1 for x in full if x > 0),
+                             losses=sum(1 for x in full if x < 0),
+                             worst_loss=round(min([0.0] + shares), 2), breach=int(r.day.breach)))
     return rows
 
 
@@ -552,6 +569,18 @@ def _check_prev_day(store, day: date, now: datetime) -> None:
     store.mark_sent(key, now, status="marker")
 
 
+def _check_carry(store, day: date, now: datetime) -> None:
+    """Once per day: warn when the previous session's final step (which writes its book_carry
+    rows) has not run, so this pass replays without its carried positions."""
+    prev = prev_session(day)
+    key = f"{day.isoformat()}|carry_missing"
+    if store.was_sent(f"{prev.isoformat()}|final") or store.was_sent(key):
+        return
+    log.warning("carry missing for %s: its final step has not run, so %s replays without "
+                "positions carried from it", prev.isoformat(), day.isoformat())
+    store.mark_sent(key, now, status="marker")
+
+
 def _scorecard_key(day: date, chat: str) -> str:
     return f"{day.isoformat()}|scorecard" if chat == MAIN else f"{day.isoformat()}|{chat}|scorecard"
 
@@ -591,7 +620,8 @@ def _undelivered(store, day: date, now: datetime) -> None:
 
 def _final(now, day: date, settings, store, channels_db: str, accounts,
            own_on: bool = False) -> None:
-    """The day's final step, once: report, CSVs, book_days and the outbox."""
+    """The day's final step, once: report, CSVs, book_days, book_carry (the positions carried
+    into the next session) and the outbox."""
     d = day.isoformat()
     sections = replay_sections(store, channels_db, day, settings, LABELS, until=None,
                                reproduce=True)
@@ -601,6 +631,7 @@ def _final(now, day: date, settings, store, channels_db: str, accounts,
         write_csvs(res, out)
     out.write_text(render(day, sections))
     store.put_book_days(day_rows(day, sections))
+    put_carry(store, day, sections)
     items = pending_messages(day, sections, store.sent_keys(f"{d}|"), accounts)
     chunks = split(scorecard.build(store, day))
     items += [(f"{d}|scorecard|{i}", c) for i, c in enumerate(chunks)]
@@ -663,6 +694,7 @@ def _live_pass(now, et, day: date, settings, store, channels_db: str, telegram, 
     """Replay `day` to now - SETTLE_LAG, watch the own legs, send the new events, read screens."""
     d = day.isoformat()
     _check_prev_day(store, day, now)
+    _check_carry(store, day, now)
     sections = replay_sections(store, channels_db, day, settings, LABELS,
                                until=now - SETTLE_LAG, reproduce=False)
     watched = _watch_own(store, sections, now, day)

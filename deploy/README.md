@@ -237,6 +237,18 @@ fill, exit or correction of the `PAPER_ALERT_ACCOUNTS` accounts (default
 scorecard), at most 18 a run, 1.1 s apart, and a 09:00 ET pre-open note (SPY). At 16:20 ET (13:20
 on early closes) it writes, once, `data/reports/books-YYYY-MM-DD.md` (with CSVs) and the
 `book_days` rows, and saves the scorecard; sending is retried each minute until 23:59 ET.
+Carry (owner ruling 2026-12-06): the same 16:20 step writes the day's `book_carry` rows, the
+positions still open (overnight, weekend, 1-7 DTE premium) with their working closes. Every
+pass of the next session day (the 20:15 overnight pass included) replays with them, so they keep
+their exit rules until they exit or expire; `book_days` counts a carried trade's P&L per day
+(its P&L less its P&L at the previous day's end). When the previous day's final step has not
+run, the pass replays without them and logs `carry missing for YYYY-MM-DD` once a day.
+`python -m desk.books.report --day D` uses the stored carry of the previous session
+(`--no-carry` to replay the day alone). For a local multi-day backtest,
+`python -m desk.books.report --chain FROM TO --books-db copy.db --out dir/x.md` replays each
+session day in order and writes `book_carry` after each day (and `dir/books-YYYY-MM-DD.md`): it
+WRITES the db, so run it only on a copied books.db on your machine, never by hand on the
+droplet (it would replace the live runner's carry rows).
 Optional second group for the desk's own books (rc_fade*, premium*): create it, add the same
 bot, find its id with `--find-chat`, and set `BOOKS_TELEGRAM_OWN_CHAT_ID=<chat_id>` in `.env`
 (restart the unit). Then own-book entries, fills, exits and corrections go to that group, the

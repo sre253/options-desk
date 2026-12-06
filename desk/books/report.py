@@ -2,7 +2,14 @@
 follow vs disciplined.
 
     python -m desk.books.report --day YYYY-MM-DD [--out path.md] [--books-db P] [--channels-db P]
-                                [--channels t1,rc,own]
+                                [--channels t1,rc,own] [--no-carry]
+    python -m desk.books.report --chain FROM TO [--out dir/x.md] [--books-db P] ...
+
+Carry (X4): a day's replay restores the positions the previous session carried out (book_carry,
+written by the paper runner's final step); --no-carry replays the day without them. --chain
+replays every session day FROM..TO in order, writing book_carry after each day (WRITES the
+books db: for local backtests on a copied db, never on the droplet by hand), and writes each
+day's report beside --out as books-YYYY-MM-DD.md.
 
 Channels: t1 (FOLLOW_CHANNEL, books t1_*) and rc (RC_CHANNEL, books rc_*); one section each.
 "own" adds the desk's own books (rc_fade, premium and their variants), replayed on the same
@@ -19,7 +26,7 @@ import csv
 import sqlite3
 from collections import Counter
 from dataclasses import replace
-from datetime import date, timezone
+from datetime import date, timedelta, timezone
 from pathlib import Path
 
 from desk.books.attribution import attribute, funnel, reconcile
@@ -32,12 +39,13 @@ CHANNELS = {"t1": "FOLLOW_CHANNEL", "rc": "RC_CHANNEL"}    # label -> BooksSetti
 OWN = "own"         # the own-books label
 PREMIUM = "premium"     # own-book accounts named premium* get their own section
 PREMIUM_NOTE = (
-    "Known limitation: positions are not carried across days. The replay ends each day, so a "
-    "1-7 DTE premium position still open at the day's end is reported marked, unrealised (at "
-    "its last natural-price mark), and its later take profit, stop or day-before-expiry close "
-    "is not simulated. Carried positions also don't count toward position_open, the open-risk "
-    "cap or the daily-cap reserve on later days, so premium's trade counts are upper bounds "
-    "(most of all on 1k) and its risk use is understated until positions carry across days.")
+    "Positions carry across days (owner ruling 2026-12-06): a 1-7 DTE premium position still "
+    "open at the day's end is reported marked, unrealised (at its last natural-price mark), and "
+    "is carried into the next session's replay, where its take profit, stop and "
+    "day-before-expiry close keep working until it exits or settles. Carried positions count "
+    "toward position_open, the open-risk cap and the daily-cap reserve on later days. A carried "
+    "trade's P&L is its full P&L since entry; the day's share is that less its P&L at the "
+    "previous day's end.")
 
 
 def pairs(label: str) -> tuple:
@@ -63,8 +71,10 @@ NOTES = [
     "(pre-open, the first 15 minutes, overnight) and decides them at 09:45 ET with a 09:55 "
     "deadline, so they are no longer rejected with first_15_min; a channel exit before then "
     "cancels the held entry (exited_before_decision). It fills in regular hours only.",
-    "- Known limitation: positions are not carried across days, so a follower exit read after "
-    "16:15 ET (the settlement time) on the entry day is not applied.",
+    "- Ruling (owner, 2026-12-06): positions carry across days (overnight and weekends) until "
+    "exited (channel exit, the book's own exit rules) or expired, with their working closes "
+    "(e.g. a follow exit limit). A carried trade keeps its entry and full P&L; the day's share "
+    "is its P&L less its P&L at the previous day's end (carried_in counts them).",
     f"- Expected move for event exits is a placeholder: EM_FRACTION = {EM_FRACTION:.0%} of spot, "
     "not the ATM straddle (no implied-move source yet).",
     "- Unsettled trades expired with no recorded settlement value (or are AM-settled); they are "
@@ -142,6 +152,31 @@ def write_csvs(res: dict[str, BookResult], base: Path) -> list[Path]:
     return paths
 
 
+def _carried(res: dict[str, BookResult], h: str) -> list:
+    """X4: per account, the positions carried in from the previous session, how many of them
+    closed today, the positions open at the end (carried out) and their marked P&L."""
+    L = ["", f"{h} Carried positions", "",
+         "| account | carried_in | closed today | open at end | marked P&L of open |",
+         "|---|---|---|---|---|"]
+    for name, r in sorted(res.items()):
+        cin = [t for t in r.trades if t.prev_pnl is not None]
+        closed = sum(1 for t in cin if t.closed_at is not None)
+        marked = round(sum(c["prev_pnl"] or 0.0 for c in r.carry), 2)
+        L.append(f"| {name} | {len(cin)} | {closed} | {len(r.carry)} | {marked:.2f} |")
+    return L
+
+
+def carry_rows(sections) -> dict[str, list[dict]]:
+    """account -> its carry rows, over every section."""
+    return {name: list(r.carry) for _, _, res, _ in sections for name, r in res.items()}
+
+
+def put_carry(store, day, sections) -> None:
+    """Write the day's book_carry rows for every replayed account (none: its old rows go)."""
+    for name, rows in sorted(carry_rows(sections).items()):
+        store.put_carry(day, name, rows)
+
+
 def _section(label: str, events, res: dict[str, BookResult], reproducible: bool, h: str) -> list:
     L = [f"reproducible: {'yes' if reproducible else 'no'}", "", f"{h} Day records", "",
          "| account | e0 | entry halts | worst marked loss | worst with working | breach |",
@@ -150,6 +185,7 @@ def _section(label: str, events, res: dict[str, BookResult], reproducible: bool,
         d = r.day
         L.append(f"| {name} | {d.e0:.2f} | {d.entry_halts} | {d.worst_marked_loss:.2f} | "
                  f"{d.worst_with_working:.2f} | {'yes' if d.breach else 'no'} |")
+    L += _carried(res, h)
     L += ["", f"{h} Data quality", "",
           "| account | unsettled trades | stale mark points | mark points | non-positive entries |",
           "|---|---|---|---|---|"]
@@ -157,7 +193,8 @@ def _section(label: str, events, res: dict[str, BookResult], reproducible: bool,
         unsettled = sum(1 for t in r.trades if t.reason == "unsettled")
         stale = sum(1 for p in r.equity if p.stale)
         # a follow entry may fill at a natural credit <= 0 (after its wait, or a posted <= 0)
-        free = sum(1 for t in r.trades if t.entry <= 0) if f"{label}_follow/" in name else 0
+        free = sum(1 for t in r.trades if t.entry <= 0 and t.prev_pnl is None) \
+            if f"{label}_follow/" in name else 0
         L.append(f"| {name} | {unsettled} | {stale} | {len(r.equity)} | {free} |")
     L += ["", f"{h} Coverage funnel", "",
           "| account | received | supported | affordable | filled | closed |",
@@ -173,7 +210,7 @@ def _section(label: str, events, res: dict[str, BookResult], reproducible: bool,
     for name, r in sorted(res.items()):
         if not name.startswith(f"{label}_follow/"):
             continue
-        priced = [t for t in r.trades if t.alert_price is not None]
+        priced = [t for t in r.trades if t.alert_price is not None and t.prev_pnl is None]
         slip = round(sum(t.entry - t.alert_price for t in priced), 6)
         L.append(f"| {name} | {len(priced)} | {slip:.2f} | {slip * 100:.2f} |")
     for fname, dname in pairs(label):
@@ -208,7 +245,8 @@ def _own_section(res: dict[str, BookResult], reproducible: bool, h: str) -> list
     replay end (marked, unrealised: open or unsettled), and decision counts by code."""
     L = [f"reproducible: {'yes' if reproducible else 'no'}", "", f"{h} P&L", "",
          "Realised P&L sums closed trades only; trades open at the replay end are marked "
-         "(unrealised) and listed separately. Equity includes both.", "",
+         "(unrealised) and listed separately. Equity includes both. A trade carried in from an "
+         "earlier day shows its full P&L since entry.", "",
          "| account | trades | closed | realised P&L | open (marked) | marked P&L | e0 | "
          "entry halts | worst marked loss | breach |",
          "|---|---|---|---|---|---|---|---|---|---|"]
@@ -221,6 +259,7 @@ def _own_section(res: dict[str, BookResult], reproducible: bool, h: str) -> list
         L.append(f"| {name} | {len(r.trades)} | {len(done)} | {real:.2f} | {len(marked)} | "
                  f"{unreal:.2f} | {d.e0:.2f} | {d.entry_halts} | {d.worst_marked_loss:.2f} | "
                  f"{'yes' if d.breach else 'no'} |")
+    L += _carried(res, h)
     L += ["", f"{h} Trades (realised)", "",
           "| account | key | opened_at | entry | closed_at | exit | reason | pnl |",
           "|---|---|---|---|---|---|---|---|"]
@@ -271,15 +310,16 @@ def build_report(day: date, inp, res: dict[str, BookResult], reproducible: bool,
 
 
 def replay_sections(store, channels_db: str, day: date, cfg, labels,
-                    until=None, reproduce: bool = True) -> list[tuple]:
+                    until=None, reproduce: bool = True, carry: bool = True) -> list[tuple]:
     """(label, events, results, reproducible) per label, replayed to `until` (None: the whole
-    day). reproduce: replay twice and compare (else reproducible is None). Only one channel's
-    input (its quote source and cache) is resident at a time; store.conn must stay open."""
+    day). reproduce: replay twice and compare (else reproducible is None). carry: restore the
+    previous session's book_carry rows. Only one channel's input (its quote source and cache)
+    is resident at a time; store.conn must stay open."""
     sections = []
     for label in labels:
         if label == OWN:
             # no channel events or screenshots: the own books decide on quotes alone
-            inp = replace(load_replay_input(store, channels_db, day, ""), events=[],
+            inp = replace(load_replay_input(store, channels_db, day, "", carry), events=[],
                           screens={})
             first = run_replay(inp, make_own_books(), until)
             reproducible = (first == run_replay(inp, make_own_books(), until)
@@ -290,7 +330,7 @@ def replay_sections(store, channels_db: str, day: date, cfg, labels,
         channel = getattr(cfg, CHANNELS[label])
         if not channel:         # "" disables the channel
             continue
-        inp = load_replay_input(store, channels_db, day, channel)
+        inp = load_replay_input(store, channels_db, day, channel, carry)
         first = run_replay(inp, make_books(label), until)
         reproducible = (first == run_replay(inp, make_books(label), until)
                         if reproduce else None)
@@ -303,7 +343,12 @@ def replay_sections(store, channels_db: str, day: date, cfg, labels,
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python -m desk.books.report")
-    ap.add_argument("--day", required=True)
+    ap.add_argument("--day")
+    ap.add_argument("--chain", nargs=2, metavar=("FROM", "TO"),
+                    help="replay each session day FROM..TO in order, writing book_carry after "
+                         "each (writes the books db: a copied db, never the droplet's)")
+    ap.add_argument("--carry", action=argparse.BooleanOptionalAction, default=True,
+                    help="restore the previous session's carried positions (default on)")
     ap.add_argument("--out")
     ap.add_argument("--books-db")
     ap.add_argument("--channels-db")
@@ -315,22 +360,56 @@ def main(argv=None) -> int:
     unknown = [x for x in labels if x not in CHANNELS and x != OWN]
     if unknown or not labels:
         ap.error(f"--channels: unknown label(s) {unknown}; use {sorted(CHANNELS) + [OWN]}")
-    day = date.fromisoformat(args.day)
+    if (args.day is None) == (args.chain is None):
+        ap.error("give exactly one of --day or --chain FROM TO")
     cfg = BooksSettings()
     books_db = args.books_db or cfg.BOOKS_DB_PATH
     channels_db = args.channels_db or cfg.CHANNELS_DB_PATH
+    if args.chain is not None:
+        lo, hi = (date.fromisoformat(x) for x in args.chain)
+        base = Path(args.out or "reports/chain.md")
+        return chain(books_db, channels_db, lo, hi, cfg, labels, base.parent, args.carry)
+    day = date.fromisoformat(args.day)
     out = Path(args.out or f"reports/books-{day.isoformat()}.md")
 
     out.parent.mkdir(parents=True, exist_ok=True)
     store = _RoStore(books_db)
     try:        # quotes load lazily during the replay: the store stays open until it ends
-        sections = replay_sections(store, channels_db, day, cfg, labels)
+        sections = replay_sections(store, channels_db, day, cfg, labels, carry=args.carry)
     finally:
         store.conn.close()
     for _, _, res, _ in sections:
         write_csvs(res, out)
     out.write_text(render(day, sections))
     print(f"wrote {out}")
+    return 0
+
+
+def chain(books_db: str, channels_db: str, lo: date, hi: date, cfg, labels, out_dir: Path,
+          carry: bool = True) -> int:
+    """Replay each session day lo..hi in order, writing its book_carry rows after it (the
+    paper runner's hand-over), and each day's report and CSVs into out_dir. carry False: the
+    first day ignores any stored carry of the session before it."""
+    from desk.books.calendar import is_session
+    from desk.books.store import BooksStore
+    out_dir.mkdir(parents=True, exist_ok=True)
+    store = BooksStore(books_db)
+    try:
+        d, first = lo, True
+        while d <= hi:
+            if is_session(d):
+                sections = replay_sections(store, channels_db, d, cfg, labels,
+                                           carry=carry or not first)
+                put_carry(store, d, sections)
+                out = out_dir / f"books-{d.isoformat()}.md"
+                for _, _, res, _ in sections:
+                    write_csvs(res, out)
+                out.write_text(render(d, sections))
+                print(f"wrote {out}")
+                first = False
+            d += timedelta(days=1)
+    finally:
+        store.conn.close()
     return 0
 
 
