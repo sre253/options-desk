@@ -215,3 +215,13 @@ def test_a_skip_fixed_by_a_material_edit_says_so_on_the_entry():
     assert "skipped: expiry 12/04 already past" in texts[0]
     assert texts[1] == ("[t1_follow/10k] entry SPX 7290/7275P working at 5.00 10:00 ET "
                         "(the alert was edited: the earlier skip no longer applies)")
+
+
+def test_a_rolled_entry_counts_in_the_funnel_and_filled_never_exceeds_affordable():
+    from desk.books.attribution import funnel
+    quotes = put_spread(7290, 7275, SUN_2208, SUN_2208 + timedelta(minutes=1), 4.90, 5.10)
+    events = [ev(1, ROLL, SUN_2208)]
+    r = run(events, quotes, [FollowBook("10k")])["t1_follow/10k"]
+    f = funnel(r, events)
+    assert (f.received, f.supported, f.affordable, f.filled) == (1, 1, 1, 1)
+    assert f.filled <= f.affordable <= f.supported

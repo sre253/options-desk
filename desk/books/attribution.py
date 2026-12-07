@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from desk.alerts_rc import EntryAlert, parse, resolve_alert_expiry
+from desk.alerts_rc import EntryAlert, parse
+from desk.books.expiry import resolve_books_expiry
 from desk.books.followers import AlertKey, alert_key
 from desk.books.replay import BookResult
 
@@ -117,7 +118,7 @@ def funnel(result: BookResult, events, channel: str | None = None) -> Funnel:
             if "credit_implausible" in a.flags:     # skipped by every book (R37)
                 continue
             try:
-                resolve_alert_expiry(a.expiry_rule, ev.posted_at, ev.read_at)
+                resolve_books_expiry(a.expiry_rule, ev.posted_at, ev.read_at)   # rolled (X5)
             except ValueError:
                 continue
             entries.add(key)
