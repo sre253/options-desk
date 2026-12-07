@@ -609,3 +609,42 @@ def test_recorder_opens_books_db_with_a_5s_timeout(tmp_path, monkeypatch):
     sc.last_error = "RefreshExpired"
     assert recorder.main(settings=s, schwab=sc, sleep=lambda x: None) == 3
     assert got == [5.0]
+
+
+# --- watch-only single options (owner 2026-12-07: record MK option prices until Dec 17) --------
+
+MK = "buy  ABCD 100C at 2.5 for 12/9 Targets $3/3.9/5 SL 1.25  -XX"
+
+
+def test_single_option_alert_watched_not_traded(tmp_path):
+    rec, ch, store, sc = make(tmp_path)
+    ch.save_event("-1001431432035", 5, "new", et(2026, 12, 7, 9, 36), MK)
+    rec.tick(et(2026, 12, 7, 9, 37))
+    assert watched(store) == {"ABCD  261209C00100000"}
+    assert store.active_underlyings(date(2026, 12, 7)) == ["ABCD"]
+    [ev] = store.events("watch_only")
+    assert ev["detail"] == "event 1 ABCD"
+    rec.tick(et(2026, 12, 7, 9, 38))                     # polled with the stock itself
+    assert any("ABCD  261209C00100000" in c and "ABCD" in c for c in sc.calls)
+
+
+def test_single_option_only_rc_channel_and_until_dec17(tmp_path):
+    rec, ch, store, _ = make(tmp_path)
+    ch.save_event("OptionT1", 1, "new", et(2026, 12, 7, 9, 36), MK)
+    ch.save_event("-1001431432035", 2, "new", et(2026, 12, 18, 9, 36),
+                  MK.replace("12/9", "12/21"))
+    rec.tick(et(2026, 12, 18, 9, 37))
+    assert watched(store) == set()
+
+
+def test_parse_single_options_dates():
+    from desk.books.watch_only import parse_single_options
+    [o] = parse_single_options(MK, et(2026, 12, 7, 9, 36))
+    assert (o.ticker, o.strike, o.right, o.price, o.expiry, o.targets, o.stop) == (
+        "ABCD", 100.0, "C", 2.5, date(2026, 12, 9), (3.0, 3.9, 5.0), 1.25)
+    assert parse_single_options(MK.replace("12/9", "1/8"), et(2026, 12, 7, 9, 36))[0].expiry == \
+        date(2027, 1, 8)
+    assert parse_single_options(MK.replace("12/9", "12/12"), et(2026, 12, 7, 9, 36)) == []  # Sat
+    assert parse_single_options(MK.replace("12/9", "12/4"), et(2026, 12, 7, 9, 36)) == []   # past
+    assert parse_single_options("Sell SPX 7400C n Buy 7415C n collect $750 for Friday",
+                                et(2026, 12, 7, 9, 36)) == []

@@ -15,6 +15,7 @@ from desk.books.schwab import (MAX_SYMBOLS, SUPPORTED_UNDERLYINGS, SchwabData, i
                                option_root)
 from desk.books.settings import BooksSettings
 from desk.books.store import BooksStore
+from desk.books.watch_only import WATCH_ONLY_UNTIL, parse_single_options
 
 log = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
@@ -147,6 +148,11 @@ class Recorder:
 
     def _watch_alert(self, channel: str, eid: int, posted_at: datetime, text: str,
                      now: datetime) -> None:
+        if channel == self.s.RC_CHANNEL and posted_at.astimezone(ET).date() <= WATCH_ONLY_UNTIL:
+            for o in parse_single_options(text, posted_at):     # recorded only, never traded
+                if self.store.add_watch(occ_schwab(o.ticker, o.expiry, o.right, o.strike), o.ticker,
+                                        o.expiry, now, f"watch_only:{channel}:{eid}"):
+                    self.store.add_event(now, "watch_only", f"event {eid} {o.ticker}")
         for a in parse(text):
             if not isinstance(a, EntryAlert):
                 continue
