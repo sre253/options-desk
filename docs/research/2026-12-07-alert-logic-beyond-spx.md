@@ -52,17 +52,32 @@ the session scratchpad, not in the repo. No channel message text is reproduced h
 - Held to the close: win rate 62%, average +$92 per fly against ~$985 max risk. Positive but a small,
   rough sample.
 
-## 4. 5K-to-10K challenge group (recorded since 2026-12-03 only)
+## 4. "10kto50kchallenge 2026" group (full 2026 history, exported 2026-12-07)
 
-No "10K to 50K" group is recorded; this is the closest (cash Webull account; account target since
-raised to $33K). Four days only, so this is a description, not a verdict.
-- Buys single puts (one strangle), 1-2 contracts, 1.4-6% out of the money, 1-12 days to expiry,
-  usually late afternoon, held overnight and sold at the 07:30 ET extended-hours open.
-- Posted closes: NVDA put +112%, SPY puts +19%, +20%, +11%; one SPY put from before the recording
-  was closed "recovering" (entry unknown, likely a loss); one NVDA put closed without a price.
-- "400% up" posts referred to prices after the alert had already been closed.
-- The thesis is directional (bearish all week, "puts regardless of the trend"); SPY fell ~2.5% and
-  NVDA ~13% over these days, which explains the wins.
-- 28 older messages were deleted at once on 2026-12-04 22:54 ET, just before a free-pass intake;
-  their content was never recorded, so the pre-Dec-3 record can't be checked.
-- 2026-12-07: SPY FOMC strangle (put ~2% OTM, call ~1.6% OTM, 12/11), open.
+Source: the group's full history (5,613 posts, 647 screenshots, 2025-12-30 to 2026-12-07), exported
+with the desk's Telegram login; kept in rc-archive, not in the repo. The group posted rules for a new
+"5k to 10k" challenge on Dec 5 (the next one being advertised), which is why it was first mislabelled.
+
+- **Account:** a $10K cash account (Webull) from 2026-01-02. Target $50K, cut by every withdrawal.
+  Every cut matches a posted withdrawal: 12 withdrawals, $17,000 in total. Balance 2026-12-04: $5,132.
+- **Self-reported result:** $5,132 now + $17,000 withdrawn - $10,000 start = **+$12,132 in 11 months**
+  (balances are the poster's own "cash balance" posts; no broker statements checked).
+
+| Month | Jan | Feb | Mar | Apr | May | Jun | Jul | Aug | Sep | Oct | Nov | Dec (4 days) |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| P&L $ | +148 | +1,458 | +2,157 | -533 | +2,454 | +1,414 | +2,232 | +680 | +1,272 | -907 | +625 | +1,132 |
+
+  10 of 12 months positive; worst month -$907. Within months the balance swings ~25-30%
+  (May 9,963 -> 7,386; Oct 6,456 -> 4,689; Nov 5,505 -> 3,670).
+- **Style (603 entries, ~2.5 per trading day):** single long calls/puts, about evenly split
+  (290 calls / 313 puts); SPY 47%, then TSLA, NVDA, QQQ, BABA, MU, MSFT; strike median 1.7% out of
+  the money (p25 0.6%, p75 4.6%); expiry median 4 days (2-7); median 1 contract, ~$260 per trade.
+  Entries are spread through the day, a third in the last hour (15:00-16:00 ET) and held overnight,
+  usually closed at or before the next open (Webull trades options from 07:30 ET). Direction comes from
+  SPY levels posted in the morning (premarket high/low, support/resistance, 50-day EMA) and an
+  earnings "lotto" now and then; no fixed target or stop formula (stops posted occasionally).
+- **Deleted posts:** 28 older posts were deleted at once on 2026-12-04 22:54 ET. In the export they sit
+  between an entry and an "open position" post, i.e. most likely position screenshots; no sign that
+  trade alerts were removed, but their content can't be checked.
+- **Last week (Dec 3-7):** bearish puts that paid as SPY fell ~2.5% and NVDA ~13%; "400% up" posts
+  were prices after the poster had closed. 2026-12-07: SPY FOMC strangle, open.
