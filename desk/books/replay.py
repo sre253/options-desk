@@ -33,10 +33,10 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Protocol
 
-from desk.alerts_rc import (EntryAlert, OpenRef, _norm_symbol, link_exit, parse,
-                            resolve_alert_expiry)
+from desk.alerts_rc import EntryAlert, OpenRef, _norm_symbol, link_exit, parse
 from desk.books.account import DayRecord, EquityPoint, Position, SimAccount, parse_occ_schwab
 from desk.books.calendar import early_close, is_session, load_events
+from desk.books.expiry import resolve_books_expiry
 from desk.books.followers import (LOOK_WAIT, MAX_AGE_S, TP_WAIT, AlertKey, BookCtx,
                                   DecisionRow, Shared, TradeRecord, _Meta, _Trade, alert_key)
 from desk.books.governor import underlying
@@ -306,7 +306,7 @@ def _shared(inp: ReplayInput, events: list[ChannelEventRow], parsed: dict,
                 owners[key] = ("entry_next_session" if ev.read_at >= close_at else
                                "entry_prev_session" if ev.read_at < prev_close else None)
                 try:
-                    expiry = resolve_alert_expiry(a.expiry_rule, ev.posted_at, ev.read_at)
+                    expiry, _ = resolve_books_expiry(a.expiry_rule, ev.posted_at, ev.read_at)
                 except ValueError:
                     continue
                 open_refs.append(OpenRef(key, a.underlying, a.right, a.short, a.long, expiry,

@@ -31,6 +31,11 @@ On session days (ET):
     its fill ("filled ... at {price}"), a follow entry skipped after its wait ("skipped: market
     {x} vs posted {y}", entry_price_ran), a working entry replaced by a material edit, and a
     follow channel exit when placed ("exit at market" or "exit limit {limit} working");
+  - a channel book's entry alert skipped before or at its order (X5: unresolvable,
+    unsupported_underlying, credit_implausible, unaffordable, unaffordable_at_fill, governor
+    rejections), once, kind "skip": the parsed spread and "skipped: {reason}" in plain words;
+    a weekend/holiday date rolled to the next session says "date 12/06 read as 12/07" on its
+    working message;
   - a correction line when an already-sent event of the same trade changes (I2).
   Every other account appears only in the scorecard.
 - 16:20 ET (13:20 on early closes), once: the full replay; data/reports/books-YYYY-MM-DD.md
@@ -42,7 +47,7 @@ On session days (ET):
   one log line says it was not delivered.
 
 Keys (alerts_sent): "{day}|{account}|{trade or entry key}|{kind}|{hash}", kind decision / fill /
-exit / unfilled (and, channel books, skipped / replaced / exit_market / exit_limit); hash: a short digest of the event's legs, sides and exit reason (no price or
+exit / unfilled (and, channel books, skipped / skip / replaced / exit_market / exit_limit); hash: a short digest of the event's legs, sides and exit reason (no price or
 time). A re-run never re-sends an event; an event whose content changes under the same
 "{day}|{account}|{key}|{kind}" sends one "[account] correction: ..." line. Also "{date}|login", "{day}|preopen",
 "{day}|final", "{day}|scorecard|{chunk}", "{day}|scorecard", "{day}|undelivered". A key is
@@ -108,7 +113,7 @@ DB_TIMEOUT = 30.0
 DEFAULT_ALERT_ACCOUNTS = "rc_fade/1k,premium/1k,t1_follow/10k,rc_follow/10k"
 LABELS = ("t1", "rc", OWN)
 KINDS = {"replaced": 0, "decision": 1, "fill": 2, "exit_limit": 3, "exit_market": 4,
-         "exit": 5, "unfilled": 6, "skipped": 7}
+         "exit": 5, "unfilled": 6, "skipped": 7, "skip": 1}
 EXIT_WORDS = {"take_profit": "take profit", "stop": "stop", "time_exit": "time exit",
               "event_exit": "event exit", "channel_exit": "channel exit",
               "channel_exit_limit": "channel exit (limit)", "settled": "settled",
@@ -221,9 +226,67 @@ def fill_text(account: str, t, day: date, after_wait: bool = False) -> str:
     return f"[{account}] {fill_summary(account, t, day, after_wait)}"
 
 
-def working_summary(d, day: date) -> str:
+def working_summary(d, day: date, note: str = "") -> str:
     px = f"{d.price:.2f}" if d.price is not None else "the mid (no posted credit)"
-    return f"entry {spread_text(d.legs, d.key)} working at {px} {_et(d.ts, day)}"
+    return (f"entry {spread_text(d.legs, d.key)} working at {px} {_et(d.ts, day)}"
+            + (f" ({note})" if note else ""))
+
+
+# X5: entry codes whose alert never got (or lost) its working order, each with one message;
+# any other rejected entry decision (a governor rejection) is "skipped: {reasons}"
+SKIP_WORDS = {"unsupported_underlying": None, "unresolvable": None,
+              "credit_implausible": "credit looks wrong", "unaffordable": "not enough cash",
+              "unaffordable_at_fill": "not enough cash"}
+
+
+def _written(rule) -> str | None:
+    """An expiry rule as written, a date zero-padded ("12/06")."""
+    if rule is None:
+        return None
+    if "/" in rule:
+        try:
+            mo, dd = (int(x) for x in rule.split("/"))
+            return f"{mo:02d}/{dd:02d}"
+        except ValueError:
+            return rule
+    return rule
+
+
+def rolled_note(code: str) -> str:
+    """'expiry_rolled:2026-12-06->2026-12-07' -> 'date 12/06 read as 12/07'."""
+    a, b = (date.fromisoformat(x) for x in code.split(":", 1)[1].split("->"))
+    return f"date {a:%m/%d} read as {b:%m/%d}"
+
+
+def alert_words(alert) -> str:
+    """The parsed alert in plain words: 'SPX bear call 7410/7430C exp 12/06 credit 7.30'."""
+    und, right, short, long_, rule, credit = alert
+    kind = "bull put" if right == "P" else "bear call"
+    w = _written(rule)
+    return (f"{und} {kind} {short:g}/{long_:g}{right}" + (f" exp {w}" if w else "")
+            + (f" credit {credit:.2f}" if credit is not None else " no credit"))
+
+
+def skip_reason(d, alert) -> str:
+    code = d.reasons[0]
+    if code == "unsupported_underlying":
+        return f"{alert[0]} not supported"
+    if code == "unresolvable":
+        w = _written(alert[4])
+        return f"expiry {w} already past" if d.detail == "past" and w else "cannot read the expiry"
+    if len(d.reasons) == 1 and SKIP_WORDS.get(code):
+        return SKIP_WORDS[code]
+    return ", ".join(SKIP_WORDS.get(r) or r.replace("_", " ") for r in d.reasons)
+
+
+def skip_summary(d, alert, day: date) -> str:
+    return f"{alert_words(alert)} skipped: {skip_reason(d, alert)} {_et(d.ts, day)}"
+
+
+def _slot(key: str) -> tuple:
+    """'CH:msg:event:n' -> (CH, msg, n): the alert's place in its message, across edits."""
+    ch, msg, _, n = key.rsplit(":", 3)
+    return ch, msg, n
 
 
 def skipped_summary(d, posted_credit: bool, day: date) -> str:
@@ -272,6 +335,10 @@ def events_of(day: date, account: str, res) -> list[dict]:
     channel = not is_own_account(account)
     decided = {d.key: d for d in res.decisions if d.accepted}
     after_wait = {d.key for d in res.decisions if d.reasons == ("filled_at_market_after_wait",)}
+    alerts = {d.key: d.alert for d in res.decisions if d.alert}
+    rolled = {d.key: rolled_note(d.reasons[0]) for d in res.decisions
+              if d.reasons and d.reasons[0].startswith("expiry_rolled:")}
+    skipped_slots: dict = {}
     for d in res.decisions:
         if d.key in res.entries and d.key not in filled and d.reasons == ("entry_unfilled",):
             msg = f"#{d.key} not filled by its deadline {_et(d.ts, day)}: cancelled"
@@ -280,8 +347,18 @@ def events_of(day: date, account: str, res) -> list[dict]:
         if not channel or d.key in res.entries:
             continue
         if d.accepted and d.legs:
-            msg = working_summary(d, day)
+            notes = [rolled[d.key]] if d.key in rolled else []
+            if skipped_slots.get(_slot(d.key), d.key) != d.key:
+                notes.append("the alert was edited: the earlier skip no longer applies")
+            msg = working_summary(d, day, "; ".join(notes))
             add(d.ts, d.key, "decision", _digest(_legs_id(d.legs)), f"[{account}] {msg}", msg)
+        elif not d.accepted and d.reasons and (
+                d.alert or d.reasons == ("unaffordable_at_fill",)) and d.key in alerts:
+            alert = alerts[d.key]
+            msg = skip_summary(d, alert, day)
+            skipped_slots[_slot(d.key)] = d.key
+            add(d.ts, d.key, "skip", _digest(alert[:5], "skip", d.reasons, d.detail),
+                f"[{account}] {msg}", msg)
         elif d.reasons == ("entry_price_ran",):
             msg = skipped_summary(d, getattr(decided.get(d.key), "price", None) is not None, day)
             add(d.ts, d.key, "skipped", _digest(_legs_id(d.legs), "skipped"),

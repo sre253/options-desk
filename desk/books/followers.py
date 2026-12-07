@@ -23,10 +23,11 @@ import math
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
-from desk.alerts_rc import EntryAlert, resolve_alert_expiry
+from desk.alerts_rc import EntryAlert
 from desk.books.account import VARIANTS, Limits, SimAccount, parse_occ_schwab
 from desk.books.calendar import early_close
 from desk.books.costs import commission
+from desk.books.expiry import resolve_books_expiry
 from desk.books.governor import Proposal, check_entry, event_exit_due, underlying
 from desk.books.model import is_live
 from desk.books.schwab import SUPPORTED_UNDERLYINGS, index_symbol, occ_schwab, option_root
@@ -89,6 +90,11 @@ class DecisionRow:
     price: float | None = None
     posted: float | None = None
     legs: tuple = ()
+    # X5: the entry alert as parsed (underlying, right, short, long, expiry rule as written,
+    # credit), on an entry's decision row and on its skip codes, for the live skip messages;
+    # detail: "past" or "unreadable" on an unresolvable row
+    alert: tuple = ()
+    detail: str = ""
 
 
 @dataclass
@@ -437,19 +443,27 @@ class _Book:
     def _enter(self, key, a: EntryAlert, event, now, ctx: BookCtx) -> list[Order]:
         if self._next_session(key, event, now, ctx):
             return []
+        alert = (a.underlying, a.right, a.short, a.long, a.expiry_rule, a.credit)
         if a.underlying not in SUPPORTED_UNDERLYINGS:
-            ctx.log(now, key, "unsupported_underlying")
+            ctx.decisions.append(DecisionRow(now, key, False, ("unsupported_underlying",),
+                                             alert=alert))
             return []
         try:
-            # the rule is read on the posted time; receipt only rejects an expired contract
-            expiry = resolve_alert_expiry(a.expiry_rule, event.posted_at, event.read_at)
+            # the rule is read on the posted time; receipt only rejects an expired contract;
+            # a dated expiry on a weekend or holiday rolls to the next session (X5)
+            expiry, written = resolve_books_expiry(a.expiry_rule, event.posted_at, event.read_at)
             root, _ = option_root(a.underlying, expiry, am="am_settled" in a.flags)
-        except (ValueError, KeyError):
-            ctx.log(now, key, "unresolvable")
+        except (ValueError, KeyError) as e:
+            past = isinstance(e, ValueError) and ("past" in str(e) or "expired" in str(e))
+            ctx.decisions.append(DecisionRow(now, key, False, ("unresolvable",), alert=alert,
+                                             detail="past" if past else "unreadable"))
             return []
         if "credit_implausible" in a.flags:     # R37: the alert's numbers are suspect: skip
-            ctx.log(now, key, "credit_implausible")
+            ctx.decisions.append(DecisionRow(now, key, False, ("credit_implausible",),
+                                             alert=alert))
             return []
+        if written is not None:
+            ctx.log(now, key, f"expiry_rolled:{written.isoformat()}->{expiry.isoformat()}")
         legs = [Leg(occ_schwab(root, expiry, a.right, a.short), "sell"),
                 Leg(occ_schwab(root, expiry, a.right, a.long), "buy")]
         width = abs(a.long - a.short)
@@ -467,7 +481,7 @@ class _Book:
                         collateral, expiry == now.astimezone(ET).date())
         reasons = self.gate(prop, now, ctx)
         ctx.decisions.append(DecisionRow(now, key, not reasons, reasons, a.credit, None,
-                                         _legs_tuple(legs)))
+                                         _legs_tuple(legs), alert=alert))
         if reasons:
             return []
         deadline, fallback = self.entry_window(event, now)
