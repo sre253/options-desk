@@ -304,7 +304,7 @@ def test_live_final_writes_carry_and_the_next_days_pass_uses_it(tmp_path, caplog
     assert [r["key"] for r in rows["t1_follow/10k"]] == [LKEY]
     assert rows["t1_follow/10k"][0]["prev_pnl"] == pytest.approx(27.50)
     card = "\n".join(t for k, t in store.outbox(FRI) if "|scorecard|" in k)
-    assert "t1_follow/10k carried: 1 open, marked +$27.50" in card
+    assert "t1_follow: 1 open, +$27.50" in card
     go(cfg, store, tg, at(16, 20))                   # idempotent re-run
     assert store.carry(FRI) == rows
     n0 = len(tg.sent)

@@ -200,7 +200,7 @@ def test_final_report_and_scorecard_once(desk, tmp_path):
     t0 = _time.perf_counter()
     go(cfg, store, tg, at(16, 20))
     print(f"final run_once took {_time.perf_counter() - t0:.2f}s")
-    cards = [m for m in tg.sent if m.startswith("options-desk books scorecard 2026-12-04")]
+    cards = [m for m in tg.sent if m.startswith("📊 Books · Fri Dec 4")]
     assert len(cards) == 1
     assert "[t1_follow/10k] settled SPX 7410/7430C" in "\n".join(tg.sent)  # before the card
     assert tg.sent.index(cards[0]) == len(tg.sent) - 1
@@ -212,7 +212,7 @@ def test_final_report_and_scorecard_once(desk, tmp_path):
     assert days["t1_follow/10k"]["realised"] == days["t1_follow/10k"]["pnl"]
     # an unlisted account sent nothing in real time but is in the scorecard
     assert not any(m.startswith("[rc_fade/10k]") for m in tg.sent)
-    assert "rc_fade/10k:" in cards[0] and "t1_follow/10k:" in cards[0]
+    assert "rc_fade  " in cards[0] and "t1_follow  " in cards[0]
     assert go(cfg, store, tg, at(16, 21)) == 0
     assert go(cfg, store, tg, at(18, 0)) == 0
 
@@ -230,7 +230,7 @@ def test_final_is_computed_once_and_retries_send_the_saved_text(desk, monkeypatc
     tg.fail = 0
     n = go(cfg, store, tg, at(17, 0))
     assert len(calls) == 1 and n == len(tg.sent)
-    assert tg.sent[-1].startswith("options-desk books scorecard 2026-12-04")
+    assert tg.sent[-1].startswith("📊 Books · Fri Dec 4")
     assert go(cfg, store, tg, at(17, 1)) == 0
 
 
@@ -255,7 +255,7 @@ def test_early_close_scorecard_at_1320(tmp_path):
     xmas = date(2026, 12, 24)
     assert go(cfg, store, tg, at(13, 19, day=xmas)) == 0
     assert go(cfg, store, tg, at(13, 20, day=xmas)) == 1
-    assert tg.sent[0].startswith("options-desk books scorecard 2026-12-24")
+    assert tg.sent[0].startswith("📊 Books · Thu Dec 24")
     assert (tmp_path / "reports" / "books-2026-12-24.md").exists()
     assert go(cfg, store, tg, at(16, 20, day=xmas)) == 0
 
@@ -514,7 +514,7 @@ def test_a_failed_outbox_row_means_the_scorecard_was_not_delivered(desk, caplog)
     tg.refuse = {"[t1_follow/10k] settled SPX 7410/7430C @0.00 16:15 ET, net P&L +$727.50"}
     go(cfg, store, tg, at(16, 10))
     go(cfg, store, tg, at(16, 20))
-    assert any(m.startswith("options-desk books scorecard") for m in tg.sent)
+    assert any(m.startswith("📊 Books") for m in tg.sent)
     assert not store.was_sent("2026-12-04|scorecard")
     with caplog.at_level(logging.WARNING):
         go(cfg, store, tg, at(23, 59))
