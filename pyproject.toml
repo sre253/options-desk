@@ -10,6 +10,7 @@ dependencies = [
   "pydantic-settings>=2,<3",
   "APScheduler>=3.10,<4",
   "requests>=2.31",
+  "Pillow>=10.1",  # the end-of-day trade card (desk.books.card)
 ]
 
 [project.optional-dependencies]

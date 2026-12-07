@@ -34,6 +34,17 @@ class FakeTelegram:
         self.refuse_all = None  # "permanent" or "fault": every message
         self.calls = 0
         self.last_code = None
+        self.photos: list[bytes] = []
+
+    def deliver_photo(self, png, caption=""):
+        self.calls += 1
+        if self.fail:
+            self.fail -= 1
+            return "retry"
+        if self.refuse_all:
+            return self.refuse_all
+        self.photos.append(png)
+        return "ok"
 
     def deliver(self, text):
         self.calls += 1
@@ -229,7 +240,7 @@ def test_final_is_computed_once_and_retries_send_the_saved_text(desk, monkeypatc
     assert len(calls) == 1 and store.was_sent("2026-12-04|final")
     tg.fail = 0
     n = go(cfg, store, tg, at(17, 0))
-    assert len(calls) == 1 and n == len(tg.sent)
+    assert len(calls) == 1 and n == len(tg.sent) + len(tg.photos) and len(tg.photos) == 1
     assert tg.sent[-1].startswith("📊 Books · Fri Dec 4")
     assert go(cfg, store, tg, at(17, 1)) == 0
 
@@ -254,7 +265,7 @@ def test_early_close_scorecard_at_1320(tmp_path):
     tg = FakeTelegram()
     xmas = date(2026, 12, 24)
     assert go(cfg, store, tg, at(13, 19, day=xmas)) == 0
-    assert go(cfg, store, tg, at(13, 20, day=xmas)) == 1
+    assert go(cfg, store, tg, at(13, 20, day=xmas)) == 2          # scorecard + picture
     assert tg.sent[0].startswith("📊 Books · Thu Dec 24")
     assert (tmp_path / "reports" / "books-2026-12-24.md").exists()
     assert go(cfg, store, tg, at(16, 20, day=xmas)) == 0
@@ -592,7 +603,7 @@ def test_an_overnight_entry_is_sent_at_that_run_and_not_again_at_the_open(tmp_pa
         in "\n".join(tg.sent)
     keys = store.sent_keys("2026-12-04|")
     # Thursday's scorecard, then Friday's overnight entry decision and its fill
-    assert len(keys) == 2 and n == 3
+    assert len(keys) == 2 and n == 4                # + the scorecard picture
     assert "[t1_follow/10k] entry SPX 7410/7430C working at 7.30 12/03 21:35 ET" in tg.sent
     assert any("overnight=True day=2026-12-04" in r.getMessage() for r in caplog.records)
     sent = list(tg.sent)
@@ -1070,3 +1081,21 @@ def test_follow_exit_limit_fill_message():
                            + spread(7410, 7430, at(11, 5, 1), at(11, 6), 7.10, 7.20))
     assert any(t.startswith("[t1_follow/10k] channel exit (limit) SPX 7410/7430C @7.20 11:05 ET")
                for _, t in msgs)
+
+
+def test_trade_card_sent_after_the_scorecard_and_never_blocks_it(desk, monkeypatch):
+    cfg, store = desk
+    tg = FakeTelegram()
+    go(cfg, store, tg, at(16, 20))
+    assert len(tg.photos) == 1 and tg.photos[0][:4] == b"\x89PNG"
+    assert store.was_sent("2026-12-04|scorecard") and store.was_sent("2026-12-04|scorecard|card")
+
+
+def test_trade_card_failure_still_delivers_the_scorecard(desk, monkeypatch, caplog):
+    cfg, store = desk
+    tg = FakeTelegram()
+    monkeypatch.setattr(live.card, "build_png", lambda *a: 1 / 0)
+    with caplog.at_level(logging.WARNING):
+        go(cfg, store, tg, at(16, 20))
+    assert tg.photos == [] and store.was_sent("2026-12-04|scorecard")
+    assert "trade card not made: ZeroDivisionError" in caplog.text

@@ -43,14 +43,20 @@ class BooksTelegram:
         message too long: this message cannot be delivered). Never raises; logs the status
         code only (never the description, the token or the text). last_code: the last HTTP
         or Telegram error code."""
+        return self._post("sendMessage", dict(json={"chat_id": self.chat_id, "text": text[:MAX_CHARS],
+                                                    "disable_web_page_preview": True}))
+
+    def deliver_photo(self, png: bytes, caption: str = "") -> str:
+        """sendPhoto (multipart); same statuses as deliver."""
+        return self._post("sendPhoto", dict(data={"chat_id": self.chat_id, "caption": caption[:1000]},
+                                            files={"photo": ("card.png", png, "image/png")}))
+
+    def _post(self, method: str, kw: dict) -> str:
         self.last_code = None
         if not self.configured:
             return RETRY
         try:
-            r = self.http.post(API.format(token=self.token, method="sendMessage"),
-                               json={"chat_id": self.chat_id, "text": text[:MAX_CHARS],
-                                     "disable_web_page_preview": True},
-                               timeout=TIMEOUT)
+            r = self.http.post(API.format(token=self.token, method=method), timeout=TIMEOUT, **kw)
             code = r.status_code
             try:
                 body = r.json() or {}

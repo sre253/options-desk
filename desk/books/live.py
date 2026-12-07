@@ -81,7 +81,7 @@ from collections import deque
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
-from desk.books import scorecard
+from desk.books import card, scorecard
 from desk.books.account import parse_occ_schwab
 from desk.books.calendar import is_session
 from desk.books.followers import _ceil_cent
@@ -465,7 +465,20 @@ def preopen_text(store, day: date, now: datetime) -> str:
 
 
 # --- sending -------------------------------------------------------------------------------
+PHOTO = "PHOTO:"        # an outbox row whose text is PHOTO:<png path> is sent as a picture
+
+
 def _deliver(telegram, text: str) -> str:
+    if text.startswith(PHOTO):
+        f = getattr(telegram, "deliver_photo", None)
+        if f is None:
+            return PERMANENT
+        try:
+            png = Path(text[len(PHOTO):]).read_bytes()
+        except OSError as e:
+            log.warning("trade card unreadable: %s", type(e).__name__)
+            return PERMANENT
+        return f(png)
     f = getattr(telegram, "deliver", None)
     if f is not None:
         return f(text)
@@ -689,7 +702,8 @@ def _undelivered(store, day: date, now: datetime) -> None:
     box = store.outbox(day)
     routed = _own_routed(store, day)
     for chat in _lacking(store, day) or [MAIN]:
-        left = sum(1 for k, _ in box if k not in sent and chat_of(k, routed) == chat)
+        left = sum(1 for k, _ in box if k not in sent and chat_of(k, routed) == chat
+                   and not k.endswith("|card"))
         log.warning("scorecard %s not delivered: %d final messages unsent (%s chat)",
                     day.isoformat(), left, chat)
     store.mark_sent(f"{day.isoformat()}|undelivered", now, status="marker")
@@ -714,6 +728,14 @@ def _final(now, day: date, settings, store, channels_db: str, accounts,
     items += [(f"{d}|scorecard|{i}", c) for i, c in enumerate(chunks)]
     if own_on:      # the scorecard goes to both chats
         items += [(f"{d}|{OWN_CHAT}|scorecard|{i}", c) for i, c in enumerate(chunks)]
+    png = out.parent / f"books-{d}-card.png"
+    try:            # the picture never blocks the text scorecard
+        png.write_bytes(card.build_png(store, day, sections))
+        items.append((f"{d}|scorecard|card", PHOTO + str(png)))
+        if own_on:
+            items.append((f"{d}|{OWN_CHAT}|scorecard|card", PHOTO + str(png)))
+    except Exception as e:      # noqa: BLE001
+        log.warning("trade card not made: %s", type(e).__name__)
     store.put_outbox(day, items)
     store.mark_sent(f"{d}|final", now)
 
@@ -808,7 +830,8 @@ def _final_step(now, et, day: date, settings, store, channels_db: str, telegram,
                         budget, sleep)
     delivered = store.sent_keys(f"{d}|", statuses=("sent",))
     for chat in channels:
-        if all(k in delivered for k, _ in store.outbox(day) if chat_of(k, routed) == chat):
+        if all(k in delivered for k, _ in store.outbox(day)      # the picture never blocks it
+               if chat_of(k, routed) == chat and not k.endswith("|card")):
             store.mark_sent(_scorecard_key(day, chat), now)
     _lacking(store, day, now)           # settles a day with nothing more to deliver
     # else: a row ended failed (or more are pending): the 23:59 line reports it
