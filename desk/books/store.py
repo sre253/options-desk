@@ -12,6 +12,7 @@ import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+from desk.books.calendar import is_session
 from desk.books.model import DailyBar, Quote
 
 SCHEMA = """
@@ -213,7 +214,10 @@ class BooksStore:
         return [dict(r) for r in self.conn.execute(q, (kind,) if kind else ())]
 
     def add_daily_bars(self, symbol: str, bars: list[DailyBar]) -> int:
-        """Insert or replace one row per (symbol, day); returns the number of bars written."""
+        """Insert or replace one row per (symbol, day); returns the number of bars written.
+        A bar dated on a non-session day (the broker's weekend row, flat at Friday's close) is
+        dropped: it would add a zero range to the ATR."""
+        bars = [b for b in bars if is_session(b.day)]
         with self.conn:
             self.conn.executemany(
                 "insert or replace into daily_bars (symbol, day, open, high, low, close)"
@@ -222,12 +226,20 @@ class BooksStore:
         return len(bars)
 
     def daily_bars(self, symbol: str, before: date, n: int) -> list[DailyBar]:
-        """The latest n bars with day < before, oldest first."""
+        """The latest n session-day bars with day < before, oldest first (a stored weekend or
+        holiday row is skipped)."""
         rows = self.conn.execute(
             "select day, open, high, low, close from daily_bars where symbol = ? and day < ?"
-            " order by day desc limit ?", (symbol, before.isoformat(), n)).fetchall()
-        return [DailyBar(date.fromisoformat(r["day"]), r["open"], r["high"], r["low"], r["close"])
-                for r in reversed(rows)]
+            " order by day desc", (symbol, before.isoformat()))
+        out = []
+        for r in rows:
+            d = date.fromisoformat(r["day"])
+            if not is_session(d):
+                continue
+            out.append(DailyBar(d, r["open"], r["high"], r["low"], r["close"]))
+            if len(out) == n:
+                break
+        return out[::-1]
 
     # --- screenshot reads (desk.books.screenshots) -------------------------------------------
     def screen_read_row(self, channel: str, message_id: int) -> sqlite3.Row | None:

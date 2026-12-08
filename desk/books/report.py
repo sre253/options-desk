@@ -103,7 +103,10 @@ def make_own_books() -> list:
     """The pre-registered own-book variants (R56), each in 10k and 1k."""
     variants = (("rc_fade", dict(tp_keep=0.40, stop_mult=2.0, max_hold_min=60)),
                 ("rc_fade_tp30", dict(tp_keep=0.30, stop_mult=2.0, max_hold_min=60)),
-                ("rc_fade_hold", dict(tp_keep=0.40, stop_mult=2.0, max_hold_min=None)))
+                ("rc_fade_hold", dict(tp_keep=0.40, stop_mult=2.0, max_hold_min=None)),
+                # owner 2026-12-08: "far" against the last 5 sessions (the 14-day ATR still
+                # held the late-November selloff); added after the freeze, compared from Dec 9
+                ("rc_fade_atr5", dict(tp_keep=0.40, stop_mult=2.0, max_hold_min=60, atr_days=5)))
     # 10k on SPX 10-wide with no per-trade/daily/open-risk cap (as rc_follow); 1k stays on XSP
     # (owner 2026-12-08)
     spx = dict(product="SPX", limits=SPX_FADE_LIMITS)

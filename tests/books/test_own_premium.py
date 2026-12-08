@@ -498,7 +498,8 @@ def test_load_replay_input_reads_spy_daily_bars(tmp_path):
     cdb = str(tmp_path / "channels.db")
     ChannelStore(cdb).conn.close()
     store = BooksStore(str(tmp_path / "books.db"))
-    bars = [DailyBar(date(2026, 9, 1) + timedelta(days=i), 1, 2, 0, 1) for i in range(70)]
+    from tests.books.test_own_rc_fade import sessions_from
+    bars = [DailyBar(d, 1, 2, 0, 1) for d in sessions_from(date(2026, 8, 1), 70)]
     store.add_daily_bars("SPY", bars)
     store.add_daily_bars("$XSP", bars)
     inp = load_replay_input(store, cdb, DAY)

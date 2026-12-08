@@ -322,9 +322,10 @@ class RcFadeBook(OwnBook):
 
     def __init__(self, variant: str, *, name: str = "rc_fade", tp_keep: float = 0.40,
                  stop_mult: float = 2.0, max_hold_min: int | None = 60, limits=None,
-                 product: str = "XSP"):
+                 product: str = "XSP", atr_days: int = 14):
         if product not in ("XSP", "SPX"):
             raise ValueError(f"rc_fade product {product!r}")
+        self.atr_days = atr_days    # the ATR window; rc_fade_atr5: the last 5 sessions
         super().__init__(variant, name=name, tp_keep=tp_keep, stop_mult=stop_mult,
                          max_hold_min=max_hold_min, limits=limits, products=(product,))
         self.product = product
@@ -352,7 +353,8 @@ class RcFadeBook(OwnBook):
     def _atr(self, ctx: BookCtx) -> float | None:
         st = self._state(ctx)
         if "atr" not in st:
-            st["atr"] = atr(ctx.shared.daily.get(underlying_symbol(self.product), []), 14)
+            st["atr"] = atr(ctx.shared.daily.get(underlying_symbol(self.product), []),
+                            self.atr_days)
         return st["atr"]
 
     def decide(self, u: str, now: datetime, spot: float, ctx: BookCtx):
@@ -396,7 +398,8 @@ class RcFadeBook(OwnBook):
 
     def _why(self, side, move, extreme, extreme_at, retrace, open_, a, spot, strike) -> str:
         name = "high" if side == "up" else "low"
-        return (f"{side} move {move:.2f} from open {open_:.2f} = {move / a:.2f}x ATR "
+        n = "" if self.atr_days == 14 else str(self.atr_days)
+        return (f"{side} move {move:.2f} from open {open_:.2f} = {move / a:.2f}x ATR{n} "
                 f"{a:.2f} (>= {self.MOVE_ATR:.2f}); {name} {extreme:.2f} at "
                 f"{extreme_at.astimezone(ET):%H:%M} ET, retraced {retrace:.2f} = "
                 f"{retrace / a:.2f}x ATR (>= {self.TURN_ATR:.2f}); spot {spot:.2f}, {strike}")

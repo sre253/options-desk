@@ -16,7 +16,17 @@ from desk.books.sim import ET
 DAY = date(2026, 12, 4)         # Friday; next session Mon Dec 7
 NEXT = date(2026, 12, 7)
 SPOT = "$XSP"
-BARS = [DailyBar(date(2026, 11, 1) + timedelta(days=i), 100, 104, 96, 100) for i in range(15)]
+def sessions_from(start: date, n: int) -> list[date]:
+    from desk.books.calendar import is_session
+    out, d = [], start
+    while len(out) < n:
+        if is_session(d):
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+BARS = [DailyBar(d, 100, 104, 96, 100) for d in sessions_from(date(2026, 11, 2), 15)]
 
 
 def at(h, m, s=0, day=DAY):
@@ -477,7 +487,7 @@ def test_load_replay_input_reads_xsp_daily_bars(tmp_path):
     cdb = str(tmp_path / "channels.db")
     ChannelStore(cdb).conn.close()
     store = BooksStore(str(tmp_path / "books.db"))
-    bars = [DailyBar(date(2026, 9, 1) + timedelta(days=i), 1, 2, 0, 1) for i in range(70)]
+    bars = [DailyBar(d, 1, 2, 0, 1) for d in sessions_from(date(2026, 8, 1), 70)]
     store.add_daily_bars("$XSP", bars + [DailyBar(DAY, 1, 2, 0, 1)])
     inp = load_replay_input(store, cdb, DAY)
     assert inp.daily["$XSP"] == bars[-60:]
@@ -515,8 +525,7 @@ def test_report_has_an_own_books_section(tmp_path, monkeypatch):
 
 
 # --- SPX (the pre-registered 10k accounts, owner 2026-12-08) ---------------------------------
-SPX_BARS = [DailyBar(date(2026, 11, 1) + timedelta(days=i), 1000, 1040, 960, 1000)
-            for i in range(15)]        # ATR(14) 80: 0.25 x ATR = 20, 0.05 x ATR = 4
+SPX_BARS = [DailyBar(d, 1000, 1040, 960, 1000) for d in sessions_from(date(2026, 11, 2), 15)]        # ATR(14) 80: 0.25 x ATR = 20, 0.05 x ATR = 4
 
 
 def spx_path(points):
@@ -592,3 +601,38 @@ def test_make_own_books_10k_fade_on_spx_1k_on_xsp():
             assert (b.limits.per_trade, b.limits.daily_cap, b.limits.open_risk) == (None,) * 3
         else:
             assert b.products == ("XSP",) and b.width() == 1 and b.limits.per_trade == 100
+
+
+# --- rc_fade_atr5 and session-only daily bars (owner 2026-12-08) -------------------------------
+def test_atr5_triggers_on_a_move_the_14_day_atr_calls_too_small():
+    # 10 wide days (range 20) then 5 quiet ones (range 4): ATR14 ~ 15.7 (0.25x = 3.9),
+    # ATR5 = 4 (0.25x = 1.0, turn 0.2). XSP up 2.10 from the open, back 0.40.
+    wide = [DailyBar(date(2026, 11, 2) + timedelta(days=i), 100, 110, 90, 100) for i in range(10)]
+    calm = [DailyBar(date(2026, 11, 12) + timedelta(days=i), 100, 102, 98, 100) for i in range(5)]
+    daily = {SPOT: wide + calm}
+    quotes = xsp_path(UP_TURN) + chain(DAY, OPEN, CLOSE)
+    for book, n in ((RcFadeBook("10k"), 0), (RcFadeBook("10k", name="rc_fade_atr5", atr_days=5), 1)):
+        ctx = BookCtx(SimAccount(book.account_name, book.limits),
+                      shared(quotes, daily=daily))
+        ctx.account.start_day(float(book.limits.balance))
+        _, orders = drive(book, quotes, OPEN, at(10, 26), ctx=ctx)
+        assert len(opens(orders)) == n, book.account_name
+    assert "x ATR5 4.00" in ctx.own["entries"]["rc_fade_atr5:20261204:0"]["why"]
+
+
+def test_make_own_books_adds_rc_fade_atr5_on_spx_and_xsp():
+    from desk.books.report import make_own_books
+    books = [b for b in make_own_books() if b.account_name.startswith("rc_fade_atr5")]
+    assert [b.account_name for b in books] == ["rc_fade_atr5/10k", "rc_fade_atr5/1k"]
+    assert [(b.products, b.atr_days, b.tp_keep, b.stop_mult, b.max_hold_min) for b in books] == [
+        (("SPX",), 5, 0.40, 2.0, 60), (("XSP",), 5, 0.40, 2.0, 60)]
+
+
+def test_daily_bars_skip_weekend_rows(tmp_path):
+    from desk.books.store import BooksStore
+    store = BooksStore(str(tmp_path / "b.db"))
+    fri, sat, mon = date(2026, 12, 4), date(2026, 12, 5), date(2026, 12, 7)
+    bars = [DailyBar(d, 1, 2, 0, 1) for d in (fri, sat, mon)]
+    assert store.add_daily_bars("$SPX", bars) == 2          # the Saturday row is not stored
+    store.conn.execute("insert into daily_bars values ('$SPX', '2026-12-06', 1, 1, 1, 1)")
+    assert [b.day for b in store.daily_bars("$SPX", date(2026, 12, 8), 2)] == [fri, mon]

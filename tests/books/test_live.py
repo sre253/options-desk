@@ -955,7 +955,7 @@ def test_undelivered_at_2359_names_the_chat(desk, caplog):
 def test_is_own_account_covers_every_own_book_and_no_follow_book():
     from desk.books.report import is_own_account, make_own_books
     names = {b.account_name for b in make_own_books()}
-    assert len(names) == 10 and all(is_own_account(n) for n in names)
+    assert len(names) == 12 and all(is_own_account(n) for n in names)
     assert not any(is_own_account(a) for a in
                    ("t1_follow/10k", "rc_follow/1k", "t1_disciplined/10k", "scorecard", "own"))
 
