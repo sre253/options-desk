@@ -715,3 +715,33 @@ def test_follow_exit_without_a_fresh_quote_keeps_the_limit_after_60_s():
     assert rows(f, "exit_at_market") == []
     [t] = f.trades
     assert (t.reason, t.exit) == ("channel_exit_limit", pytest.approx(7.20))
+
+
+# --- 2026-12-08: a picture posted with no text, the alert text added by an edit ---------------
+def caption_edit(eid, text, posted, read, msg):
+    return ChannelEventRow(eid, CH, msg, "edit", posted.astimezone(timezone.utc), text,
+                           read.astimezone(timezone.utc))
+
+
+def test_edit_giving_a_textless_post_its_alert_is_entered_as_new():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 10), 7.30, 7.40)
+    events = [caption_edit(5, ENTRY_A, at(10, 0), at(10, 0, 20), msg=9)]
+    res = run(events, quotes, [FollowBook("10k")])
+    [t] = res["t1_follow/10k"].trades
+    assert t.key == "T1:9:5:0" and t.entry == pytest.approx(7.30)
+
+
+def test_a_late_edit_of_an_unseen_post_is_still_ignored():
+    quotes = spread(7410, 7430, at(10, 0), at(10, 30), 7.30, 7.40)
+    events = [caption_edit(5, ENTRY_A, at(10, 0), at(10, 5, 1), msg=9)]    # > 5 min after
+    res = run(events, quotes, [FollowBook("10k")])
+    assert res["t1_follow/10k"].trades == []
+    assert ("T1:9:5:0", ("edit_ignored",)) in codes(res["t1_follow/10k"])
+
+
+def test_only_the_first_caption_edit_is_new_later_edits_amend_it():
+    from desk.books.replay import caption_edits_as_new
+    evs = [caption_edit(5, ENTRY_A, at(10, 0), at(10, 0, 20), msg=9),
+           caption_edit(6, ENTRY_B, at(10, 0), at(10, 1), msg=9),
+           ev(7, ENTRY_A, at(10, 2), msg=11), caption_edit(8, ENTRY_B, at(10, 2), at(10, 3), msg=11)]
+    assert [e.kind for e in caption_edits_as_new(evs)] == ["new", "edit", "new", "edit"]

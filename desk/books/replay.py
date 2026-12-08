@@ -51,12 +51,31 @@ PREOPEN_EVENT_DRIVEN = True
 
 __all__ = ["AlertKey", "BookResult", "ChannelEventRow", "DecisionRow", "ListQuoteSource",
            "QuoteSource", "ReplayInput", "SqliteQuoteSource", "TradeRecord", "load_replay_input",
-           "load_carry", "run_replay", "settlement_time"]
+           "caption_edits_as_new", "load_carry", "run_replay", "settlement_time"]
 
 DAILY_SYMBOLS = ("$SPX", "$XSP", "SPY")    # daily bars for the own books (rc_fade, premium)
 DAILY_BARS = 60
 PROBE = 1e18     # limit that passes any price check: used to test only freshness and hours
 SCREEN_WINDOW = timedelta(seconds=120)  # R51: a screenshot this close to a generic exit names it
+CAPTION_EDIT_WINDOW = timedelta(minutes=5)  # a text-less post given its text by an edit (below)
+
+
+def caption_edits_as_new(events: list[ChannelEventRow]) -> list[ChannelEventRow]:
+    """RC sometimes posts a picture with no text and adds the alert text by an edit seconds
+    later (2026-12-08: 2 entries missed). The channel reader stores no row for a text-less post,
+    so the edit is the first row of its message. The first edit of a message with no `new` row,
+    read within CAPTION_EDIT_WINDOW of the message's post time, is that message's `new` event.
+    An edit of an older message (posted_at its original time) is never relabelled. Order kept."""
+    has_new = {(e.channel, e.message_id) for e in events if e.kind == "new"}
+    out = []
+    for e in events:
+        k = (e.channel, e.message_id)
+        if (e.kind == "edit" and k not in has_new
+                and timedelta(0) <= e.read_at - e.posted_at <= CAPTION_EDIT_WINDOW):
+            e = replace(e, kind="new")
+            has_new.add(k)
+        out.append(e)
+    return out
 
 
 @dataclass(frozen=True)
@@ -568,7 +587,8 @@ def run_replay(inp: ReplayInput, books: list,
     open_ = datetime.combine(inp.day, OPEN, ET)
     end = settlement_time(inp.day)
     stop = end if until is None else min(end, until)
-    events = sorted((e for e in inp.events if e.read_at <= end), key=lambda e: (e.read_at, e.id))
+    events = caption_edits_as_new(sorted((e for e in inp.events if e.read_at <= end),
+                                         key=lambda e: (e.read_at, e.id)))
     start = min([open_] + [e.read_at.astimezone(ET).replace(microsecond=0) for e in events[:1]])
     parsed = {e.id: (parse(e.text) if e.kind != "delete" else []) for e in events}
     names = [b.account_name for b in books]
@@ -727,7 +747,8 @@ def load_replay_input(store, channels_db: str, day: date,
     finally:
         conn.close()
     events = [ChannelEventRow(r[0], r[1], r[2], r[3], _iso(r[4]), r[5], _iso(r[6])) for r in rows]
-    events = sorted((e for e in events if lo <= e.read_at <= hi), key=lambda e: (e.read_at, e.id))
+    events = caption_edits_as_new(sorted((e for e in events if lo <= e.read_at <= hi),
+                                         key=lambda e: (e.read_at, e.id)))
 
     q_lo = min([datetime.combine(day, time(9, 25), ET)] + [e.read_at for e in events[:1]])
     quotes = SqliteQuoteSource(store.conn, q_lo, hi)    # lazy: store.conn must stay open
