@@ -266,10 +266,11 @@ none is fitted further on 2026 data, which is development data (section 7).
 - **Variants:** `/10k` and `/1k`, matching `t1_follow`'s funded variants.
 - **Entries:** the governor's checks apply in full (time rules, events, whole-position and overlap check, daily cap,
   no multipliers). Every rejection is logged with its reason.
-- **Entries received before 09:45 ET (owner decision 2026-12-03, ruling R42):** an alert received pre-open, in the
-  first 15 minutes, overnight or over a weekend is not rejected with `first_15_min`; it is held and decided by the
-  governor at 09:45:00 ET of its session (that is the governor's clock), with a 09:55:00 deadline. A channel exit
-  before 09:45 cancels the held entry (`exited_before_decision`). `t1_disciplined` still fills only in regular hours.
+- **Entries received before the open (owner decision 2026-12-03, ruling R42; amended 2026-12-08):** an alert
+  received pre-open, overnight or over a weekend is held and decided by the governor at 09:30:00 ET of its session
+  (that is the governor's clock), with a 09:40:00 deadline (was 09:45/09:55 until 2026-12-08). An alert received
+  from 09:30 is decided at receipt. A channel exit before 09:30 cancels the held entry (`exited_before_decision`).
+  `t1_disciplined` still fills only in regular hours.
 - **Exits:** whichever comes first of:
   - take profit when the cost to close ≤ 60% of the entry credit (that is, 40% of the credit kept)
   - stop when the cost to close ≥ 2× the entry credit
@@ -374,8 +375,8 @@ none is fitted further on 2026 data, which is development data (section 7).
 - **Whole-position check:** before any order, compute the combined position per underlying and expiry. Reject if
   it widens a spread, removes a protecting leg, overlaps a strike already short, or pushes max loss over the cap.
 - **Time rules:**
-  - no entries in the first 15 min of regular hours (for `t1_disciplined`, alerts received before 09:45 are held and
-    decided at 09:45 instead, ruling R42 of 2026-12-03)
+  - ~~no entries in the first 15 min of regular hours~~ removed by the owner 2026-12-08: entries are allowed from
+    09:30 for every book (rc_fade also evaluates from 09:30, was 09:45)
   - no entries from 10 min before to 15 min after a scheduled event: FOMC, CPI, NFP, PCE and GDP, from a dated
     calendar file kept in the repo and refreshed weekly
   - no new 0DTE entries after 15:00 ET

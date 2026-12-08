@@ -5,7 +5,7 @@ Clock: whole seconds from the earlier of 09:30 ET and the first alert's read_at 
 time (close + 15 min). Alerts are applied at their read_at, before that second's tick (R43:
 t1_follow acts on them at receipt at any hour, working a limit at the posted credit for 5 min
 then looking at the market once; R42: t1_disciplined holds those received before
-09:45 ET and decides them at 09:45). Before 09:30, seconds when no book has a working order or a
+09:30 ET and decides them at the open). Before 09:30, seconds when no book has a working order or a
 position are skipped to the next alert. Each tick: (1) try_fill every working
 order, (2) each book's on_tick, (3) settlement at the settlement time, (4) a mark on whole minutes
 (before 09:30 only refreshing an open position's last mark; no ledger point). Every book gets its own fresh account;
@@ -617,7 +617,7 @@ def run_replay(inp: ReplayInput, books: list,
                 if ctx.account.name in carried:
                     _restore(ctx, carried[ctx.account.name], now, inp.day, inp.past_settlements)
             carry_at = None
-        # held R42 alerts are decided at 09:45, so they never need a pre-open tick; a pending
+        # held R42 alerts are decided at 09:30, so they never need a pre-open tick; a pending
         # deferred (screenshot-linked) exit does, so overdue exits keep their time order
         busy = any(ctx.account.working or ctx.account.positions for _, ctx in runs)
         if now < open_ and not any(ctx.deferred for _, ctx in runs) \

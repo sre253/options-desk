@@ -158,7 +158,7 @@ def entry_deadline(received_at: datetime, sessions: Callable = is_session,
             + timedelta(minutes=minutes))
 
 
-DECISION = time(9, 45)
+DECISION = time(9, 30)      # owner 2026-12-08: the open (R42 had 09:45)
 
 
 def _next_session_day(day, sessions: Callable):
@@ -170,9 +170,9 @@ def _next_session_day(day, sessions: Callable):
 
 
 def held_until(received_at: datetime, sessions: Callable = is_session) -> datetime | None:
-    """R42: t1_disciplined decides an entry received before 09:45 ET of a session day (pre-open
-    and 09:30-09:45 included), or after that session's close, overnight or on a non-session day,
-    at 09:45 ET of the next session. None: received 09:45 to the close, decided at receipt."""
+    """R42 (amended 2026-12-08): t1_disciplined decides an entry received before 09:30 ET of a
+    session day (pre-open), or after that session's close, overnight or on a non-session day, at
+    09:30 ET of the next session. None: received 09:30 to the close, decided at receipt."""
     if received_at.tzinfo is None:
         raise ValueError("received_at must be timezone-aware")
     local = received_at.astimezone(ET)

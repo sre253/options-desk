@@ -8,8 +8,8 @@ natural price at once, as t1_disciplined's urgent exits. Trade keys: "{name}:{YY
 entry's index that day.
 
 RcFadeBook (spec 6.2, R53, R56): on one index (XSP by default; the pre-registered 10k accounts
-trade SPX 10-wide, 1 contract, no per-trade or daily cap, as rc_follow - owner 2026-12-08), after
-09:45 ET in regular hours, evaluated once a minute (second 0): the day's move from the open (extreme - open) is >= 0.25 x ATR(14), that
+trade SPX 10-wide, 1 contract, no per-trade or daily cap, as rc_follow - owner 2026-12-08), from
+09:30 ET in regular hours (owner 2026-12-08; was 09:45), evaluated once a minute (second 0): the day's move from the open (extreme - open) is >= 0.25 x ATR(14), that
 extreme was made within the last 30 min, and the price has since retraced >= 0.05 x ATR from it.
 It fades the move with a 0-1 DTE credit spread.
 
@@ -314,7 +314,7 @@ class RcFadeBook(OwnBook):
     product "XSP" (width 2 on 10k, 1 on 1k) or "SPX" (width SPX_WIDTH, strikes on the 5-pt grid)."""
     NAME = "rc_fade"
     UNDERLYING = "XSP"
-    START = time(9, 45)
+    START = time(9, 30)       # owner 2026-12-08: from the open (was 09:45)
     MOVE_ATR = 0.25
     TURN_ATR = 0.05
     RECENT = timedelta(minutes=30)

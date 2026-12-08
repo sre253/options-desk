@@ -93,8 +93,7 @@ def check_entry(account: SimAccount, proposal: Proposal, now: datetime,
     todays = events_on(et.date(), events)
     reasons: list[str] = []
 
-    if time(9, 30) <= t < time(9, 45):
-        reasons.append("first_15_min")
+    # owner 2026-12-08: no first-15-minutes block; entries are allowed from 09:30
     for e in todays:
         start = datetime.combine(e.day, e.time_et, ET) - timedelta(minutes=10)
         end = datetime.combine(e.day, e.time_et, ET) + timedelta(minutes=15)

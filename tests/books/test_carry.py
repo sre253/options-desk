@@ -418,8 +418,11 @@ def test_preopen_clock_skips_idle_seconds_with_results_identical_to_every_second
     [t] = [t for t in f.trades if t.key == KEY]
     assert (t.reason, t.exit, t.closed_at) == ("channel_exit_limit", 7.20, mon(21, 0, 7, day=SUN))
     assert ("T1:9:9:0", ("entry_second_window",)) in codes(f)
-    [d] = fast["t1_disciplined/10k"].trades
+    [d] = [t for t in fast["t1_disciplined/10k"].trades if t.key == KEY]
     assert (d.reason, d.closed_at) == ("stop", mon(9, 30))
+    # the Friday 20:00 entry is decided at Monday's 09:30 open (R42 amended 2026-12-08)
+    assert [t.opened_at for t in fast["t1_disciplined/10k"].trades if t.key != KEY] \
+        in ([], [mon(9, 30, 2)], [mon(9, 30)])
     assert every > 200_000 and ticks < every // 10
 
 

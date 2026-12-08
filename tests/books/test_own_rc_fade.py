@@ -159,11 +159,13 @@ def test_extreme_older_than_30_min_gives_no_trade():
     assert opens(orders) == []
 
 
-def test_same_pattern_at_0940_gives_no_trade():
+def test_same_pattern_at_0940_trades():
+    """Owner 2026-12-08: no 09:45 start; a turn in the first 15 minutes is traded."""
     path = [(OPEN, 740.00), (at(9, 35), 742.10), (at(9, 40), 741.70)]
     ctx, orders = drive(RcFadeBook("10k"), xsp_path(path) + chain(DAY, OPEN, CLOSE), OPEN,
                         at(9, 44, 59))
-    assert opens(orders) == [] and ctx.decisions == []
+    [(ts, o)] = opens(orders)
+    assert ts == at(9, 40) and [l.symbol[-9:] for l in o.legs] == ["C00742000", "C00744000"]
 
 
 def test_overnight_price_gives_no_trade():
@@ -182,9 +184,9 @@ def test_no_atr_gives_no_trade():
     ctx.account.start_day(10000.0)
     _, orders = drive(book, quotes, OPEN, at(10, 26), ctx=ctx)
     assert orders == []
-    # M3: logged once a day, at the first evaluation from 09:45
+    # M3: logged once a day, at the first evaluation from 09:30 (owner 2026-12-08)
     assert [(d.ts, d.key, d.reasons) for d in ctx.decisions] == [
-        (at(9, 45), "rc_fade:20261204:0", ("no_atr",))]
+        (at(9, 30), "rc_fade:20261204:0", ("no_atr",))]
 
 
 def test_pre_open_row_never_becomes_the_open():

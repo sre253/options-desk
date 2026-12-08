@@ -198,8 +198,8 @@ def test_recorder_records_poll_time_as_observation(tmp_path):
 # --- I3: cosmetic edits never re-open an alert ---------------------------------------------
 
 def test_identical_edit_of_governor_rejection_is_ignored():
-    # (was a first_15_min rejection; since R42 a 09:35 alert is held to 09:45, so the governor
-    # rejection used here is 0dte_after_1500)
+    # (was a first_15_min rejection, removed 2026-12-08; the governor rejection used here is
+    # 0dte_after_1500)
     from tests.books.test_followers import at, ev, run, spread
     text = "Sell SPX 7410C n Buy 7430C n collect $730 for today"
     quotes = spread(7410, 7430, at(15, 30), at(15, 32), 7.30, 7.40)
@@ -217,11 +217,11 @@ def test_identical_edit_of_held_entry_that_went_unfilled_is_ignored():
     from tests.books.test_followers import at, ev, run, spread
     text = "Sell SPX 7410C n Buy 7430C n collect $730 for today"
     quotes = spread(7410, 7430, at(10, 30), at(10, 32), 7.30, 7.40)
-    events = [ev(1, text, at(9, 35), msg=7), ev(2, text, at(10, 30), kind="edit", msg=7)]
+    events = [ev(1, text, at(9, 20), msg=7), ev(2, text, at(10, 30), kind="edit", msg=7)]
     res = run(events, quotes, [DisciplinedBook("10k", limits=BIG)])
     d = res["t1_disciplined/10k"]
-    assert ("T1:7:1:0", ("held_until_0945",)) in codes(d)
-    assert any(r.key == "T1:7:1:0" and r.accepted and r.ts == at(9, 45) for r in d.decisions)
+    assert ("T1:7:1:0", ("held_until_open",)) in codes(d)
+    assert any(r.key == "T1:7:1:0" and r.accepted and r.ts == at(9, 30) for r in d.decisions)
     assert ("T1:7:1:0", ("entry_unfilled",)) in codes(d)
     assert ("T1:7:2:0", ("edit_ignored",)) in codes(d) and d.trades == []
 

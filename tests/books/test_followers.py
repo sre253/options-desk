@@ -233,35 +233,37 @@ def test_follow_channel_exit_at_night_fills_at_night():
 
 def test_disciplined_alert_at_2030_does_not_fill_at_night():
     quotes = (spread(7410, 7430, thu(20, 30), thu(20, 45), 7.30, 7.40)
-              + spread(7410, 7430, at(9, 45), at(9, 46), 7.30, 7.40))
+              + spread(7410, 7430, at(9, 30), at(9, 31), 7.30, 7.40))
     res = run([ev(1, ENTRY_FRI, thu(20, 30))], quotes, [DisciplinedBook("10k", limits=BIG)])
     d = res["t1_disciplined/10k"]
-    assert ("T1:1:1:0", ("held_until_0945",)) in codes(d)
-    assert decided(d, "T1:1:1:0") == [at(9, 45)]
+    assert ("T1:1:1:0", ("held_until_open",)) in codes(d)
+    assert decided(d, "T1:1:1:0") == [at(9, 30)]
     [t] = d.trades
-    assert t.opened_at == at(9, 45, 2)
+    assert t.opened_at == at(9, 30, 2)
 
 
-def test_disciplined_0850_alert_decided_at_0945_and_fills_0945_02():
+def test_disciplined_0850_alert_decided_at_the_open_and_fills_0930_02():
     quotes = spread(7410, 7430, at(9, 30), at(9, 50), 7.30, 7.40)
     res = run([ev(1, ENTRY_A, at(8, 50))], quotes,
               [DisciplinedBook("10k", limits=BIG), FollowBook("unlimited")])
     d = res["t1_disciplined/10k"]
-    assert decided(d, "T1:1:1:0") == [at(9, 45)]
+    assert decided(d, "T1:1:1:0") == [at(9, 30)]
     assert all("first_15_min" not in r.reasons for r in d.decisions)
     [t] = d.trades
-    assert t.opened_at == at(9, 45, 2)
+    assert t.opened_at == at(9, 30, 2)
     [ft] = res["t1_follow/unlimited"].trades        # the follower took it at the open
     assert ft.opened_at == at(9, 30, 2)
 
 
-def test_disciplined_0940_alert_decided_at_0945():
-    quotes = spread(7410, 7430, at(9, 40), at(9, 50), 7.30, 7.40)
-    res = run([ev(1, ENTRY_A, at(9, 40))], quotes, [DisciplinedBook("10k", limits=BIG)])
+def test_disciplined_0935_alert_decided_immediately():
+    """Owner 2026-12-08: no 09:30-09:45 block, no hold after the open."""
+    quotes = spread(7410, 7430, at(9, 35), at(9, 50), 7.30, 7.40)
+    res = run([ev(1, ENTRY_A, at(9, 35))], quotes, [DisciplinedBook("10k", limits=BIG)])
     d = res["t1_disciplined/10k"]
-    assert decided(d, "T1:1:1:0") == [at(9, 45)]
+    assert decided(d, "T1:1:1:0") == [at(9, 35)]
+    assert ("T1:1:1:0", ("held_until_open",)) not in codes(d)
     [t] = d.trades
-    assert t.opened_at == at(9, 45, 2)
+    assert t.opened_at == at(9, 35, 2)
 
 
 def test_disciplined_0950_alert_decided_immediately():
@@ -269,23 +271,23 @@ def test_disciplined_0950_alert_decided_immediately():
     res = run([ev(1, ENTRY_A, at(9, 50))], quotes, [DisciplinedBook("10k", limits=BIG)])
     d = res["t1_disciplined/10k"]
     assert decided(d, "T1:1:1:0") == [at(9, 50)]
-    assert ("T1:1:1:0", ("held_until_0945",)) not in codes(d)
+    assert ("T1:1:1:0", ("held_until_open",)) not in codes(d)
     [t] = d.trades
     assert t.opened_at == at(9, 50, 2)
 
 
-def test_held_entry_deadline_is_0955():
-    quotes = spread(7410, 7430, at(9, 55, 1), at(9, 57), 7.30, 7.40)
+def test_held_entry_deadline_is_0940():
+    quotes = spread(7410, 7430, at(9, 40, 1), at(9, 42), 7.30, 7.40)
     res = run([ev(1, ENTRY_A, at(9, 0))], quotes, [DisciplinedBook("10k", limits=BIG)])
     d = res["t1_disciplined/10k"]
     assert d.trades == []
     assert [(r.ts, r.key) for r in d.decisions if r.reasons == ("entry_unfilled",)] \
-        == [(at(9, 55, 1), "T1:1:1:0")]
+        == [(at(9, 40, 1), "T1:1:1:0")]
 
 
-def test_held_entry_exited_before_0945_never_enters():
+def test_held_entry_exited_before_the_open_never_enters():
     quotes = spread(7410, 7430, at(9, 30), at(9, 50), 7.30, 7.40)
-    events = [ev(1, ENTRY_A, at(9, 10)), ev(2, CLOSE_FRI, at(9, 35))]
+    events = [ev(1, ENTRY_A, at(9, 10)), ev(2, CLOSE_FRI, at(9, 25))]
     res = run(events, quotes, [DisciplinedBook("10k", limits=BIG)])
     d = res["t1_disciplined/10k"]
     assert d.trades == []
@@ -294,12 +296,12 @@ def test_held_entry_exited_before_0945_never_enters():
 
 
 def test_material_edit_replaces_a_held_entry():
-    quotes = spread(7410, 7430, at(9, 45), at(9, 46), 7.30, 7.40)
+    quotes = spread(7410, 7430, at(9, 30), at(9, 31), 7.30, 7.40)
     events = [ev(1, "Sell SPX 7410C n Buy 7430C n collect $900 for today", at(9, 0), msg=7),
               ev(2, ENTRY_A, at(9, 20), kind="edit", msg=7)]
     res = run(events, quotes, [DisciplinedBook("10k", limits=BIG)])
     d = res["t1_disciplined/10k"]
-    assert decided(d, "T1:7:1:0") == [] and decided(d, "T1:7:2:0") == [at(9, 45)]
+    assert decided(d, "T1:7:1:0") == [] and decided(d, "T1:7:2:0") == [at(9, 30)]
     [t] = d.trades
     assert t.key == "T1:7:2:0" and t.entry == pytest.approx(7.30)
 
@@ -318,8 +320,8 @@ def test_entry_read_after_close_fills_only_in_next_session_replay():
     n = run_replay(ReplayInput(DAY, events, ListQuoteSource(quotes), {}, {}), books())
     [t] = n["t1_follow/unlimited"].trades
     assert t.opened_at == thu(16, 5, 2)
-    assert ("T1:1:1:0", ("held_until_0945",)) in codes(n["t1_disciplined/10k"])
-    assert decided(n["t1_disciplined/10k"], "T1:1:1:0") == [at(9, 45)]
+    assert ("T1:1:1:0", ("held_until_open",)) in codes(n["t1_disciplined/10k"])
+    assert decided(n["t1_disciplined/10k"], "T1:1:1:0") == [at(9, 30)]
 
 
 def _two_days(events, quotes):

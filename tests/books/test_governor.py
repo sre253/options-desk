@@ -63,10 +63,10 @@ def test_naive_now_rejected():
         check(now=datetime(2026, 12, 4, 10, 30))
 
 
-def test_first_15_min():
-    assert "first_15_min" in check(now=at(9, 30)).reasons
-    assert "first_15_min" in check(now=at(9, 44)).reasons
-    assert "first_15_min" not in check(now=at(9, 45)).reasons
+def test_no_first_15_min_block():
+    """Owner 2026-12-08: entries are allowed from 09:30."""
+    for t in (at(9, 30), at(9, 44), at(9, 45)):
+        assert check(now=t).reasons == ()
 
 
 def test_event_window():
@@ -168,7 +168,7 @@ def test_reasons_collected_in_table_order():
     p = proposal(is_0dte=True, max_loss=150.0, collateral=1500.0)
     d = check(a, p, now=at(9, 35), events=ev, losses={("SPXW", "C"): 2})
     assert not d.ok
-    assert d.reasons == ("first_15_min", "event_window", "per_trade_cap",
+    assert d.reasons == ("event_window", "per_trade_cap",
                          "side_closed_two_losses", "unaffordable")
 
 

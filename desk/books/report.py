@@ -69,9 +69,9 @@ NOTES = [
     "- Ruling R43 (owner, 2026-12-03): t1_follow acts on every alert as it is received, pre- and "
     "after-market included, on live quotes for every leg; if none existed in the 5-minute "
     "window (that market was shut), it gets a second window at the next open + 5 minutes.",
-    "- Ruling R42 (owner, 2026-12-03): t1_disciplined holds entries received before 09:45 ET "
-    "(pre-open, the first 15 minutes, overnight) and decides them at 09:45 ET with a 09:55 "
-    "deadline, so they are no longer rejected with first_15_min; a channel exit before then "
+    "- Ruling R42 (owner, 2026-12-03; amended 2026-12-08): t1_disciplined holds entries "
+    "received before 09:30 ET (pre-open, overnight) and decides them at 09:30 ET with a 09:40 "
+    "deadline. No book is blocked in 09:30-09:45 any more (owner 2026-12-08); a channel exit before then "
     "cancels the held entry (exited_before_decision). It fills in regular hours only.",
     "- Ruling (owner, 2026-12-06): positions carry across days (overnight and weekends) until "
     "exited (channel exit, the book's own exit rules) or expired, with their working closes "

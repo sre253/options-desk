@@ -502,7 +502,7 @@ class _Book:
         raise NotImplementedError
 
     def _linked_exit(self, key, inferred, now, ctx: BookCtx) -> list[Order]:
-        if key in ctx.held:             # R42: exited before its 09:45 decision: never entered
+        if key in ctx.held:             # R42: exited before its 09:30 decision: never entered
             del ctx.held[key]
             ctx.log(now, key, "exited_before_decision")
             return []
@@ -687,15 +687,15 @@ class DisciplinedBook(_Book):
     event exits, and channel exits at the natural price."""
     NAME = "t1_disciplined"
 
-    # R42: an entry received before 09:45 ET of a session (pre-open, 09:30-09:45, overnight,
-    # weekend) is held and decided at 09:45:00 ET with that as the governor's clock
+    # R42 (amended 2026-12-08): an entry received before 09:30 ET of a session (pre-open,
+    # overnight, weekend) is held and decided at 09:30:00 ET with that as the governor's clock
     def _enter(self, key, a, event, now, ctx):
         if self._next_session(key, event, now, ctx):
             return []
         decide = held_until(now)
         if decide is not None and decide > now:
             ctx.held[key] = (a, event, decide)
-            ctx.log(now, key, "held_until_0945")
+            ctx.log(now, key, "held_until_open")
             return []
         return super()._enter(key, a, event, now, ctx)
 
@@ -713,7 +713,7 @@ class DisciplinedBook(_Book):
         return self._release(now, ctx) + super().on_tick(now, ctx)
 
     def entry_window(self, event, now):
-        return now + ENTRY_WINDOW, None     # decided at receipt (in hours) or at 09:45
+        return now + ENTRY_WINDOW, None     # decided at receipt (in hours) or at 09:30
 
     def gate(self, prop, now, ctx):
         acct = ctx.account

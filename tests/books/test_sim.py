@@ -289,17 +289,18 @@ def test_any_hours_order_fills_outside_regular_hours():
     assert try_fill(replace(o, any_hours=True), now, quotes, f=0) == 0.80
 
 
-def test_held_until_0945():
+def test_held_until_the_open():
     from desk.books.sim import held_until
-    d945 = datetime(2026, 12, 3, 9, 45, tzinfo=ET)
-    assert held_until(datetime(2026, 12, 3, 8, 50, tzinfo=ET)) == d945
-    assert held_until(datetime(2026, 12, 3, 9, 44, 59, tzinfo=ET)) == d945
-    assert held_until(d945) is None
+    d930 = datetime(2026, 12, 3, 9, 30, tzinfo=ET)
+    assert held_until(datetime(2026, 12, 3, 8, 50, tzinfo=ET)) == d930
+    assert held_until(datetime(2026, 12, 3, 9, 29, 59, tzinfo=ET)) == d930
+    assert held_until(d930) is None
+    assert held_until(datetime(2026, 12, 3, 9, 35, tzinfo=ET)) is None
     assert held_until(datetime(2026, 12, 3, 15, 59, tzinfo=ET)) is None
-    assert held_until(datetime(2026, 12, 2, 20, 30, tzinfo=ET)) == d945
-    assert held_until(datetime(2026, 12, 3, 16, 5, tzinfo=ET)) == datetime(2026, 12, 4, 9, 45,
+    assert held_until(datetime(2026, 12, 2, 20, 30, tzinfo=ET)) == d930
+    assert held_until(datetime(2026, 12, 3, 16, 5, tzinfo=ET)) == datetime(2026, 12, 4, 9, 30,
                                                                            tzinfo=ET)
-    assert held_until(datetime(2026, 12, 5, 12, 0, tzinfo=ET)) == datetime(2026, 12, 7, 9, 45,
+    assert held_until(datetime(2026, 12, 5, 12, 0, tzinfo=ET)) == datetime(2026, 12, 7, 9, 30,
                                                                            tzinfo=ET)
     with pytest.raises(ValueError):
         held_until(datetime(2026, 12, 3, 9, 0))
