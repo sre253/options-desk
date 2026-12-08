@@ -507,7 +507,88 @@ def test_report_has_an_own_books_section(tmp_path, monkeypatch):
     marked = text[text.index("### Open at replay end (marked, unrealised)"):
                   text.index("### Decisions")]
     # rc_fade time-exits (realised); rc_fade_hold has no XSP settlement value: unsettled,
-    # reported at its mark in the open section only
-    assert "| rc_fade/10k | rc_fade:20261204:0 |" in realised and "time_exit" in realised
-    assert "rc_fade_hold" not in realised
-    assert "| rc_fade_hold/10k | rc_fade_hold:20261204:0 |" in marked and "unsettled" in marked
+    # reported at its mark in the open section only. The 1k accounts trade XSP; the 10k ones
+    # trade SPX, which this day has no data for.
+    assert "| rc_fade/1k | rc_fade:20261204:0 |" in realised and "time_exit" in realised
+    assert "rc_fade_hold" not in realised and "rc_fade/10k" not in realised
+    assert "| rc_fade_hold/1k | rc_fade_hold:20261204:0 |" in marked and "unsettled" in marked
+
+
+# --- SPX (the pre-registered 10k accounts, owner 2026-12-08) ---------------------------------
+SPX_BARS = [DailyBar(date(2026, 11, 1) + timedelta(days=i), 1000, 1040, 960, 1000)
+            for i in range(15)]        # ATR(14) 80: 0.25 x ATR = 20, 0.05 x ATR = 4
+
+
+def spx_path(points):
+    return [Quote("$SPX", q.ts, q.bid * 10, q.ask * 10, last=q.last * 10, seen_first=q.seen_first,
+                  seen_last=q.seen_last)
+            for q in xsp_path([(t, p / 10) for t, p in points])]
+
+
+def spx_chain(expiry, t0, t1, shift=0):
+    """SPXW strikes 7300..7550 (+ shift) every 5, both rights, legs priced so that a 10-wide
+    spread off 7420C or 7380P (+ shift) is (4.80, 5.20), mid 5.00."""
+    from desk.books.schwab import option_root
+    root, _ = option_root("SPX", expiry)
+    out = []
+    for k in range(7300 + shift, 7555 + shift, 5):
+        for right, d in (("C", k - 7420 - shift), ("P", 7380 + shift - k)):
+            m = max(10.0 - 0.5 * d, 0.5)
+            out.append(Quote(occ_schwab(root, expiry, right, k), t0, round(m - 0.1, 6),
+                             round(m + 0.1, 6), seen_first=t0, seen_last=t1))
+    return out
+
+
+def spx_book(**kw):
+    from desk.books.own import SPX_FADE_LIMITS
+    return RcFadeBook("10k", product="SPX", limits=SPX_FADE_LIMITS, **kw)
+
+
+def spx_drive(book, path, t1):
+    quotes = spx_path(path) + spx_chain(DAY, OPEN, CLOSE)
+    ctx = BookCtx(SimAccount(book.account_name, book.limits),
+                  Shared(DAY, ListQuoteSource(quotes), (), settlement_time(DAY), frozenset(), {},
+                         daily={"$SPX": SPX_BARS}))
+    ctx.account.start_day(float(book.limits.balance))
+    return drive(book, quotes, OPEN, t1, ctx=ctx)
+
+
+def test_spx_up_turn_sells_a_10_wide_bear_call_on_the_5_point_grid_uncapped():
+    path = [(OPEN, 7400.0), (at(9, 45), 7400.0), (at(10, 20), 7421.0), (at(10, 25), 7417.0)]
+    ctx, orders = spx_drive(spx_book(), path, at(10, 26))
+    [(t, o)] = opens(orders)
+    assert t == at(10, 25)
+    assert strikes(o) == [("C", 7420.0, "sell"), ("C", 7430.0, "buy")]
+    assert o.legs[0].symbol.startswith("SPXW")
+    assert o.limit == pytest.approx(5.00)
+    [d] = [d for d in ctx.decisions if d.accepted]          # ~$500 max loss: no cap refuses it
+    assert ctx.own["entries"][d.key]["max_loss"] > 200
+
+
+def test_spx_down_turn_sells_a_10_wide_bull_put():
+    path = [(OPEN, 7400.0), (at(9, 45), 7400.0), (at(10, 20), 7379.0), (at(10, 25), 7383.0)]
+    _, orders = spx_drive(spx_book(), path, at(10, 26))
+    [(_, o)] = opens(orders)
+    assert strikes(o) == [("P", 7380.0, "sell"), ("P", 7370.0, "buy")]
+
+
+def test_spx_move_threshold_scales_with_the_spx_atr():
+    path = [(OPEN, 7400.0), (at(9, 45), 7400.0), (at(10, 20), 7419.0), (at(10, 25), 7414.0)]
+    _, orders = spx_drive(spx_book(), path, at(10, 26))     # 19 < 0.25 x 80
+    assert opens(orders) == []
+
+
+def test_unknown_product_is_refused():
+    with pytest.raises(ValueError):
+        RcFadeBook("10k", product="NDX")
+
+
+def test_make_own_books_10k_fade_on_spx_1k_on_xsp():
+    from desk.books.report import make_own_books
+    fade = [b for b in make_own_books() if b.account_name.startswith("rc_fade")]
+    for b in fade:
+        if b.variant == "10k":
+            assert b.products == ("SPX",) and b.width() == 10
+            assert (b.limits.per_trade, b.limits.daily_cap, b.limits.open_risk) == (None,) * 3
+        else:
+            assert b.products == ("XSP",) and b.width() == 1 and b.limits.per_trade == 100

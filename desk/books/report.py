@@ -31,7 +31,7 @@ from pathlib import Path
 
 from desk.books.attribution import attribute, funnel, reconcile
 from desk.books.followers import EM_FRACTION, DisciplinedBook, FollowBook
-from desk.books.own import PremiumBook, RcFadeBook
+from desk.books.own import SPX_FADE_LIMITS, PremiumBook, RcFadeBook
 from desk.books.replay import BookResult, load_replay_input, run_replay
 from desk.books.settings import BooksSettings
 
@@ -104,7 +104,11 @@ def make_own_books() -> list:
     variants = (("rc_fade", dict(tp_keep=0.40, stop_mult=2.0, max_hold_min=60)),
                 ("rc_fade_tp30", dict(tp_keep=0.30, stop_mult=2.0, max_hold_min=60)),
                 ("rc_fade_hold", dict(tp_keep=0.40, stop_mult=2.0, max_hold_min=None)))
-    rc = [RcFadeBook(v, name=name, **kw) for name, kw in variants for v in ("10k", "1k")]
+    # 10k on SPX 10-wide with no per-trade/daily/open-risk cap (as rc_follow); 1k stays on XSP
+    # (owner 2026-12-08)
+    spx = dict(product="SPX", limits=SPX_FADE_LIMITS)
+    rc = [RcFadeBook(v, name=name, **kw, **(spx if v == "10k" else {}))
+          for name, kw in variants for v in ("10k", "1k")]
     premium = [PremiumBook(v, name=name, iv_ratio=r)
                for name, r in (("premium", 1.2), ("premium_iv11", 1.1)) for v in ("10k", "1k")]
     return rc + premium

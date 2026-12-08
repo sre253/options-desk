@@ -14,7 +14,8 @@ from desk.books.store import BooksStore
 from desk.channels import ChannelStore
 from desk.books.sim import ET
 from tests.books.test_followers import spread
-from tests.books.test_own_rc_fade import BARS, CLOSE, OPEN, UP_TURN, chain, xsp_path
+from tests.books.test_own_rc_fade import (BARS, CLOSE, OPEN, SPX_BARS, UP_TURN, chain, spx_chain,
+                                          spx_path, xsp_path)
 
 DAY = date(2026, 12, 4)
 T1, RC = "T1test", "RCtest"
@@ -82,8 +83,9 @@ def settings(tmp_path):
 
 @pytest.fixture
 def desk(tmp_path):
-    """A T1 alert at 10:00 (SPX 7410/7430C, quotes 10:00-10:02, settles 7401) and an XSP up-turn
-    that rc_fade fades at 10:25 (chain live all day)."""
+    """A T1 alert at 10:00 (SPX 7410/7430C, quotes 10:00-10:02, settles 7401), an XSP up-turn
+    that rc_fade/1k fades at 10:25 and an SPX up-turn (7500 -> 7521 -> 7517) that rc_fade/10k
+    fades with 7520/7530C (chains live all day)."""
     cfg = settings(tmp_path)
     cs = ChannelStore(cfg.CHANNELS_DB_PATH)
     t = at(10, 0).astimezone(timezone.utc)
@@ -93,6 +95,9 @@ def desk(tmp_path):
     store.add_quotes(spread(7410, 7430, at(10, 0), at(10, 2), 7.30, 7.40), "schwab")
     store.add_quotes(xsp_path(UP_TURN) + chain(DAY, OPEN, CLOSE), "schwab")
     store.add_daily_bars("$XSP", BARS)
+    spx_up = [(t, p * 10 + 100) for t, p in UP_TURN]
+    store.add_quotes(spx_path(spx_up) + spx_chain(DAY, OPEN, CLOSE, shift=100), "schwab")
+    store.add_daily_bars("$SPX", SPX_BARS)
     store.add_settlement("SPX", DAY, 7401.0, "pm")
     store.add_settlement("XSP", DAY, 740.0, "pm")
     yield cfg, store
@@ -135,7 +140,8 @@ def test_two_runs_with_unchanged_data_send_no_duplicates(desk):
     # name a symbol keeps it: watch is keyed by symbol)
     rows = store.conn.execute("select symbol, reason from watch").fetchall()
     assert {r["reason"] for r in rows} == {"own:rc_fade/10k", "own:rc_fade/1k"}
-    assert len(rows) == 3       # 742C, 743C, 744C
+    assert sorted(r["symbol"][12:] for r in rows) == [
+        "C00742000", "C00743000", "C07520000", "C07530000"]    # XSP 742/743C, SPXW 7520/7530C
     keys = store.sent_keys("2026-12-04|")
     assert any(k.startswith("2026-12-04|rc_fade/1k|rc_fade:20261204:0|decision|") for k in keys)
     assert len(keys) == n

@@ -7,8 +7,9 @@ toward the natural price every 60 s (as FollowBook.manage); stop and time exits 
 natural price at once, as t1_disciplined's urgent exits. Trade keys: "{name}:{YYYYMMDD}:{n}", n the
 entry's index that day.
 
-RcFadeBook (spec 6.2, R53, R56): on XSP, after 09:45 ET in regular hours, evaluated once a
-minute (second 0): the day's move from the open (extreme - open) is >= 0.25 x ATR(14), that
+RcFadeBook (spec 6.2, R53, R56): on one index (XSP by default; the pre-registered 10k accounts
+trade SPX 10-wide, 1 contract, no per-trade or daily cap, as rc_follow - owner 2026-12-08), after
+09:45 ET in regular hours, evaluated once a minute (second 0): the day's move from the open (extreme - open) is >= 0.25 x ATR(14), that
 extreme was made within the last 30 min, and the price has since retraced >= 0.05 x ATR from it.
 It fades the move with a 0-1 DTE credit spread.
 
@@ -18,7 +19,7 @@ fixes its strikes and expiry from that second's spot and waits up to the end of 
 (second 59) for a leg-complete live quote; the credit, the governor and the order then use that
 second. No live chain by then: no_live_chain, and the next minute evaluates afresh.
 
-The spot is the live index last (seen within 5 s; $XSP) or, for an ETF, the live quote mid
+The spot is the live index last (seen within 5 s; $XSP, $SPX) or, for an ETF, the live quote mid
 (SPY). Each product has its own day tracker. The day tracker takes only prints whose
 exchange time is at/after 09:30:00 ET that day, stamped with that time, so the open is never a
 pre-open row carrying the previous close.
@@ -33,7 +34,7 @@ import math
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
-from desk.books.account import parse_occ_schwab
+from desk.books.account import Limits, parse_occ_schwab
 from desk.books.calendar import early_close, is_session, next_session
 from desk.books.costs import commission
 from desk.books.followers import (EPS, FOLLOW_REPRICE, FOLLOW_STEP, MAX_AGE_S, BookCtx,
@@ -50,6 +51,9 @@ from desk.books.vol import RISK_FREE, delta, implied_vol, trading_year_fraction
 ENTRY_DEADLINE = timedelta(minutes=10)
 MIN_CREDIT = 0.10
 CHAIN_WAIT = timedelta(seconds=59)      # a trigger waits for a live chain until second 59
+# rc_fade on SPX (10k, owner 2026-12-08): $10k balance, no per-trade, daily or open-risk cap -
+# rc_follow takes RC's SPX spreads uncapped; a 10-wide SPX spread risks up to ~$1,000.
+SPX_FADE_LIMITS = Limits(10000, None, None, None)
 
 
 def _floor_cent(x: float) -> float:
@@ -306,18 +310,27 @@ class OwnBook(_Book):
 
 
 class RcFadeBook(OwnBook):
-    """rc_fade: fade the day's move on XSP after its first turn (spec 6.2, R53)."""
+    """rc_fade: fade the day's move on one index after its first turn (spec 6.2, R53).
+    product "XSP" (width 2 on 10k, 1 on 1k) or "SPX" (width SPX_WIDTH, strikes on the 5-pt grid)."""
     NAME = "rc_fade"
     UNDERLYING = "XSP"
     START = time(9, 45)
     MOVE_ATR = 0.25
     TURN_ATR = 0.05
     RECENT = timedelta(minutes=30)
+    SPX_WIDTH = 10          # RC's usual SPX spread width (owner 2026-12-08: apples to apples)
 
     def __init__(self, variant: str, *, name: str = "rc_fade", tp_keep: float = 0.40,
-                 stop_mult: float = 2.0, max_hold_min: int | None = 60, limits=None):
+                 stop_mult: float = 2.0, max_hold_min: int | None = 60, limits=None,
+                 product: str = "XSP"):
+        if product not in ("XSP", "SPX"):
+            raise ValueError(f"rc_fade product {product!r}")
         super().__init__(variant, name=name, tp_keep=tp_keep, stop_mult=stop_mult,
-                         max_hold_min=max_hold_min, limits=limits, products=("XSP",))
+                         max_hold_min=max_hold_min, limits=limits, products=(product,))
+        self.product = product
+
+    def width(self) -> int:
+        return self.SPX_WIDTH if self.product == "SPX" else super().width()
 
     @staticmethod
     def expiry(now: datetime) -> date:
@@ -339,7 +352,7 @@ class RcFadeBook(OwnBook):
     def _atr(self, ctx: BookCtx) -> float | None:
         st = self._state(ctx)
         if "atr" not in st:
-            st["atr"] = atr(ctx.shared.daily.get(underlying_symbol(self.UNDERLYING), []), 14)
+            st["atr"] = atr(ctx.shared.daily.get(underlying_symbol(self.product), []), 14)
         return st["atr"]
 
     def decide(self, u: str, now: datetime, spot: float, ctx: BookCtx):
@@ -369,14 +382,14 @@ class RcFadeBook(OwnBook):
         signal = max(signals)[1]        # both: the more recent extreme
         if signal in self._state(ctx)["traded"]:
             return None
-        w = self.width()
+        w, step = self.width(), STEP[u]
         expiry = self.expiry(now)
-        if signal[0] == "up":           # bear call at the smallest strike >= spot
-            short = float(math.ceil(spot - EPS))
+        if signal[0] == "up":           # bear call at the smallest listed strike >= spot
+            short = float(math.ceil(spot / step - EPS) * step)
             why = self._why("up", tr.high - tr.open, tr.high, tr.high_at, tr.high - spot,
                             tr.open, a, spot, f"short {short:g}C >= spot")
             return Entry(signal, u, expiry, (("C", short, short + w),), why)
-        short = float(math.floor(spot + EPS))   # bull put at the largest strike <= spot
+        short = float(math.floor(spot / step + EPS) * step)   # bull put: largest strike <= spot
         why = self._why("down", tr.open - tr.low, tr.low, tr.low_at, spot - tr.low, tr.open, a,
                         spot, f"short {short:g}P <= spot")
         return Entry(signal, u, expiry, (("P", short, short - w),), why)
